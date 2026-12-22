@@ -53,8 +53,8 @@ PR; they must not silently rewrite this file.
 
 ## Milestone 3 — Broader adoption (planned)
 
-- Migrate or retire `autopilot-lab`'s copy into a thin demo that references
-  this upstream (keep it working as a public testbed for now).
+- Migrated `gfx73/autopilot-lab` to the vendored framework + generated overlay
+  (done, 2026-12-23), so it remains a working public demo of a consumer.
 - Additional framework-level agent roles/prompts only when a real project need
   is demonstrated.
 

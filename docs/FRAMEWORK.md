@@ -38,7 +38,7 @@ shared across projects without one-off copies drifting apart.
 |---|---|---|
 | `gfx73/autopilot` | canonical upstream; also self-hosted (runs its own generated files) | repo root: `workflows/`, `agents/`, `prompts/`, `templates/`, `src/autopilot_lane/`, `tests/` |
 | consumer project (e.g. `gfx73/game-trader`) | project overlay + generated files + pinned vendored snapshot | `autopilot/` (snapshot of the upstream repo) |
-| `gfx73/autopilot-lab` | public testbed/demo of the original implementation (not migrated; kept working as-is) | its own copy |
+| `gfx73/autopilot-lab` | public testbed/demo; migrated consumer with its own overlay + pinned vendored snapshot | `autopilot/` (snapshot of the upstream repo) |
 
 ## Consumer layout
 
