@@ -115,8 +115,11 @@ class VendorAndSyncTests(SyncTestBase):
         # Vendored framework is present without VCS data or upstream-only config.
         self.assertTrue((self.consumer / "autopilot" / "VERSION").is_file())
         self.assertFalse((self.consumer / "autopilot" / ".git").exists())
-        self.assertFalse((self.consumer / "autopilot" / "autopilot.config.json").exists())
         self.assertFalse((self.consumer / "autopilot" / "autopilot.lock.json").exists())
+        # The vendored snapshot is self-contained (includes the framework's own config/docs).
+        self.assertTrue((self.consumer / "autopilot" / "autopilot.config.json").is_file())
+        # The project's generated files are rendered from the project's config, not the vendored one.
+        self.assertIn("Demo Project", (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8"))
 
         expected = {
             ".github/workflows/repo-assist.md",

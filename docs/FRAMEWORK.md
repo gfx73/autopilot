@@ -247,9 +247,10 @@ used; nothing secret is printed.
 2. Unless already pinned to that commit, shallow-less clone via
    `gh repo clone <upstream> <tmp> -- --no-checkout` and checkout the commit.
 3. Replace `autopilot/` with the framework tree (excluding `.git`, caches,
-   `.autopilot/`, `.github/aw/logs/`, and the upstream's own
-   `autopilot.config.json`/`autopilot.lock.json`). The previous copy is kept
-   until the new one is fully staged.
+   `.autopilot/`, `.github/aw/logs/`, and any stray `autopilot.lock.json`). The
+   snapshot is self-contained (it keeps the framework's own `autopilot.config.json`
+   and docs, which are never used as the project's config). The previous copy is
+   kept until the new one is fully staged.
 4. Write `autopilot.lock.json` with the new repo/version/commit/tree hash.
 5. Run `sync` (unless `--no-sync`), print changed `autopilot/` files, the
    working-tree status, and next steps (review, check/tests, commit, draft PR).
