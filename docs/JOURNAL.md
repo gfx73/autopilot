@@ -26,8 +26,10 @@ Both lanes and the human append entries. Newest first.
   runtime prompt placeholders; runner reads config for model/agent/timeout/
   branch prefix/labels and resolves prompts from the framework directory.
 - Compiled `repo-assist.lock.yml` + `actions-lock.json` with gh-aw v1.5.4;
-  workflow markdown uses a static generated marker so the compiled lock is
-  identical across projects.
+  workflow markdown uses a static generated marker and an explicit daily cron
+  (04:23 UTC) instead of fuzzy `schedule: daily` (whose scattered per-repo cron
+  made consumer recompiles differ) so the compiled lock is byte-identical across
+  projects.
 - Added tests: `tests/test_sync.py` (temp-dir vendor/update/dry-run/remote via
   fake `gh`, self-hosted sync, drift detection, config validation, runner
   config/render, wrapper CLI) alongside adapted runner/telegram/text tests.

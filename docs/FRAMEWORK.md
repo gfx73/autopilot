@@ -77,6 +77,9 @@ pinned commit. Compiled artifacts (`.github/workflows/repo-assist.lock.yml`,
 the gh-aw hashes and compiled engine body stay identical everywhere. Workflow
 `.md` files therefore use a **static** generated marker (no per-commit SHA);
 the pinned SHA lives in `autopilot.lock.json` and in the other generated files.
+The workflow also pins an explicit daily cron (`23 4 * * *`) instead of gh-aw's
+fuzzy `schedule: daily`: fuzzy schedules are scattered per repository, which
+would make a recompile in a consumer differ from the upstream-compiled lock.
 
 ## Configuration — `autopilot.config.json`
 

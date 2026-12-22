@@ -50,9 +50,14 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   `sync` to `game-trader`, and ran `gh aw validate repo-assist` there.
 - **Result:** validated (2026-12-23): `gh aw validate repo-assist` passes in
   `game-trader` with the upstream-compiled lock; `scripts/autopilot check`
-  passes in both repos.
-- **Decision:** adopt static workflow marker; recompile upstream on any
-  workflow template change.
+  passes in both repos. Finding: with gh-aw's fuzzy `schedule: daily`, the
+  generated cron is scattered per repository (`6 23` in autopilot-lab,
+  `20 3` in autopilot, `49 3` in game-trader), so recompiling in a consumer
+  differed from the upstream lock by the cron line. Fixed by pinning an
+  explicit daily cron (`23 4 * * *`) in the workflow source; recompiling in the
+  framework and in `game-trader` now yields byte-identical locks.
+- **Decision:** adopt static workflow marker + explicit cron; recompile
+  upstream on any workflow template change.
 
 ### H-003 — Cloud Repo Assist can route framework improvements via project issues
 - **Status:** running

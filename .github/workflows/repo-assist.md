@@ -37,7 +37,10 @@ sandbox:
 strict: false
 
 on:
-  schedule: daily
+  # Explicit cron (daily 04:23 UTC) instead of the fuzzy `schedule: daily` so the
+  # compiled lock file is byte-identical across repos and can be shipped by sync.
+  schedule:
+    - cron: "23 4 * * *"
   workflow_dispatch:
     inputs:
       command:

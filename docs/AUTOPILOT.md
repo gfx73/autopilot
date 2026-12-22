@@ -188,7 +188,8 @@ Sources live under `workflows/` in this repo and are generated into
   OpenCode Go: `OPENAI_BASE_URL=https://opencode.ai/inference/go/openai/v1`,
   `OPENAI_API_KEY=${{ secrets.OPENCODE_API_KEY }}`, model
   `openai/deepseek-v4.1-flash`, agent sandbox disabled, `strict: false`,
-  schedule daily + `/repo-assist` slash command + `approved` label command
+  schedule daily at 04:23 UTC (explicit cron so the compiled lock is identical
+  across repos; gh-aw warns about the fixed time) + `/repo-assist` slash command + `approved` label command
   (kept), `reaction: eyes`, 30-minute timeout, at most 2 draft PRs, repo memory
   (`memory/repo-assist-memory`) validated `notes.json`, hybrid lane
   coordination rules, and safe outputs (comments/issues/PRs/labels).
