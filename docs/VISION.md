@@ -39,9 +39,9 @@ tooling that let a single human owner direct AI agents on many repositories.
 4. **Small, safe autonomy.** Draft PRs only, owner merges, human-owned
    vision/roadmap, workflow edits restricted to owner/upstream, secrets never
    committed or printed.
-5. **Privacy by default.** Private upstream; no project-specific secrets,
-   domain data, or private project names in framework templates. The public
-   `autopilot-lab` repo remains a demo/testbed only.
+5. **Public framework, private projects.** The upstream is public and contains
+   no project-specific secrets, domain data, or private project names. Product
+   knowledge lives only in the (possibly private) consumer repositories.
 6. **Proof over claims.** Tests for every behaviour; `check` and workflow
    validation are part of every framework PR.
 
@@ -52,8 +52,8 @@ tooling that let a single human owner direct AI agents on many repositories.
 - No hosted service, package registry, or third-party runtime dependencies.
 - Not a security sandbox: agent permission denies are guardrails; secrets stay
   outside the repository.
-- Not a public/open-source project unless the owner explicitly changes the
-  visibility decision.
+- No product-specific logic, domain data, or private project data in this
+  public repository.
 
 ## Success criteria
 

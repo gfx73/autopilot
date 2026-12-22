@@ -5,7 +5,8 @@ Both lanes and the human append entries. Newest first.
 
 ## 2026-12-23 — Canonical framework extracted; game-trader migrated
 
-- Created private upstream `gfx73/autopilot` and local checkout
+- Created upstream `gfx73/autopilot` (initially private, made public the same
+  day at the owner's request) and local checkout
   `/Users/khuzinja/opencode/autopilot` as the canonical source of the hybrid
   agentic-development framework, extracted from the public `autopilot-lab`
   reference implementation and the `game-trader` copy.

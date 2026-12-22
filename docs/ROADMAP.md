@@ -6,7 +6,7 @@ PR; they must not silently rewrite this file.
 
 ## Milestone 0 — Extract the canonical framework (done, 2026-12-23)
 
-- Created private upstream `gfx73/autopilot` and local checkout
+- Created upstream `gfx73/autopilot` (public) and local checkout
   `/Users/khuzinja/opencode/autopilot` from the `autopilot-lab` reference
   implementation and the `game-trader` copy.
 - Generic sources: `workflows/repo-assist.md` + `workflows/shared/opencode.md`
@@ -43,8 +43,9 @@ PR; they must not silently rewrite this file.
 - Better `update` UX: concise changelog/diff summary between pinned and target
   commits, optional JSON output, clear `--source` review flow.
 - Evaluate a reusable workflow/action or shared template option for the cloud
-  workflow (note GitHub restricts private reusable workflows across repos; a
-  pinned-template mechanism or gh-aw workflow sharing may fit better).
+  workflow (the upstream is public, so GitHub reusable workflows are now an
+  option; a pinned-template mechanism or gh-aw workflow sharing may still fit
+  better).
 - Optional CI drift-check workflow template for consumer projects
   (`scripts/autopilot check` + framework tests on PRs).
 - Optional helper command to forward `autopilot-upstream` issues to the

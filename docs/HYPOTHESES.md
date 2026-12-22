@@ -62,7 +62,8 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
 ### H-003 — Cloud Repo Assist can route framework improvements via project issues
 - **Status:** running
 - **Why it matters:** cloud agents have a single-repository token and cannot
-  open issues/PRs in the private upstream `gfx73/autopilot`.
+  open issues/PRs in the upstream `gfx73/autopilot` (publicly readable, but
+  write access requires auth/permission).
 - **Hypothesis:** an `AGENTS.md` rule plus a structured issue template labelled
   `autopilot-upstream` and prompt-level coordination rules let cloud agents file
   actionable framework proposals in the project without editing `autopilot/` or

@@ -6,9 +6,10 @@ bounded cloud tasks plus a local OpenCode lane on the owner's Mac for research,
 experiments, and long tasks. Both lanes share one rulebook, one task queue
 (GitHub Issues), and draft-PR-only workflows.
 
-The framework is **private** by default. Project-specific knowledge (vision,
-roadmap, hypotheses, journal, research, product code, `AGENTS.md`) stays in
-each project; only the generic machinery lives here.
+The framework is **public** so every project and agent can inspect and reuse
+it. Project-specific knowledge (vision, roadmap, hypotheses, journal, research,
+product code, `AGENTS.md`) stays in each project; only the generic machinery
+lives here. Never commit secrets or private project data to this repository.
 
 See:
 

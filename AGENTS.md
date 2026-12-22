@@ -1,10 +1,13 @@
 # Repository guide for agents — Autopilot Framework
 
-This repository (`gfx73/autopilot`, private) is the **canonical upstream** of
+This repository (`gfx73/autopilot`, public) is the **canonical upstream** of
 the hybrid agentic-development framework shared by projects. It contains only
 generic machinery: workflow/agent/prompt/script/launchd templates, the stdlib
 Python runner and sync CLI, tests, and the framework's own docs. Project
 vision, roadmap, product code, and domain rules live in consumer repositories.
+
+Because this repository is public, never add project-specific secrets, private
+data, domain research, or private project names here.
 
 > **File placement:** this is an existing repository. All files created or
 > modified for this project belong inside this repository; the global OpenCode

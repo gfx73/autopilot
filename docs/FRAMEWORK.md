@@ -5,7 +5,7 @@ shared across projects without one-off copies drifting apart.
 
 ## Goals
 
-1. **One canonical upstream** — `gfx73/autopilot` (private by default). Every
+1. **One canonical upstream** — `gfx73/autopilot` (public). Every
    improvement to the process (workflows, agents, prompts, runner, scripts,
    launchd templates, docs) is made here and reused everywhere.
 2. **Projects keep only their overlay** — `AGENTS.md`, `docs/VISION.md`,
@@ -21,10 +21,11 @@ shared across projects without one-off copies drifting apart.
 
 ## Why vendoring instead of a git submodule
 
-- Cloud agents (Repo Assist in GitHub Actions) check out the repository with a
-  single-repo token. A submodule pointing at a **private** upstream cannot be
-  fetched without extra auth/secret wiring; plain vendored files are always
-  present in the checkout.
+- Cloud agents (Repo Assist in GitHub Actions) check out consumer
+  repositories with a single-repo token. Plain vendored files are always
+  present in that checkout, with no submodule initialization or extra auth;
+  only changes written back by hand would need upstream write access, and the
+  read-only vendored copy can still be inspected freely.
 - The vendored tree is read-only by convention and guarded by hash checks; a
   stray edit is detected immediately by `scripts/autopilot check`.
 - No nested `.git` directory, so git, worktrees, actions/checkout, and review
@@ -321,9 +322,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 ## Safety and privacy
 
-- Upstream is **private**; framework/project prompts and code never leak to the
-  public. Secrets (`OPENCODE_API_KEY`, Telegram tokens, `.env`, service
-  passwords) live only in GitHub secrets or private files under
+- Upstream is **public** and contains only generic framework code; project
+  prompts, domain data, and product code stay in consumer repositories (which
+  may be private). Secrets (`OPENCODE_API_KEY`, Telegram tokens, `.env`,
+  service passwords) live only in GitHub secrets or private files under
   `~/.config/opencode/`; they are never committed, echoed, or included in
   templates/locks.
 - `scripts/autopilot` never prints secret material; it only reads local config,

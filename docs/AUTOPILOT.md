@@ -267,7 +267,7 @@ commit `.env`, tokens, or passwords. `opencode-telegram status` reports the
 
 ## Setting up a new project
 
-1. Create the private repo and local clone. Add project overlay:
+1. Create the product repo (usually private) and local clone. Add project overlay:
    `AGENTS.md` (stack, test commands, boundaries, framework/upstream rules),
    `docs/{VISION,ROADMAP,HYPOTHESES,JOURNAL,ARCHITECTURE,AUTOPILOT}.md`,
    `opencode.jsonc`, product code.
