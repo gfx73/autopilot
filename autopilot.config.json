@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "project": {
+    "name": "Autopilot Framework",
+    "slug": "autopilot"
+  },
+  "upstream": {
+    "repo": "gfx73/autopilot",
+    "ref": "main"
+  },
+  "launchd": {
+    "label_prefix": "com.autopilot.framework",
+    "path": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  },
+  "agent": {
+    "default_agent": "autopilot",
+    "model": "opencode-go/deepseek-v4.1-flash"
+  },
+  "branches": {
+    "local_prefix": "local/",
+    "cloud_prefix": "repo-assist/"
+  },
+  "docs": {
+    "read": [
+      "AGENTS.md",
+      "docs/VISION.md",
+      "docs/ROADMAP.md",
+      "docs/FRAMEWORK.md",
+      "docs/AUTOPILOT.md",
+      "docs/HYPOTHESES.md",
+      "docs/JOURNAL.md"
+    ]
+  },
+  "protected_docs": [
+    "docs/VISION.md",
+    "docs/ROADMAP.md"
+  ],
+  "commands": {
+    "test": [
+      "scripts/autopilot check",
+      "PYTHONPATH=src python3 -m unittest discover -s tests -v"
+    ],
+    "extra": []
+  },
+  "layout": {
+    "workflows": ".github/workflows",
+    "agents": ".opencode/agents",
+    "prompts": "prompts",
+    "scripts": "scripts",
+    "launchd": "ops/launchd",
+    "issue_templates": ".github/ISSUE_TEMPLATE"
+  }
+}

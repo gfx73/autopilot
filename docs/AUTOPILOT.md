@@ -1,0 +1,302 @@
+# Operating guide — hybrid lanes, setup, and the upstream contribution loop
+
+This guide covers how the hybrid agentic-development system runs in a project
+and how framework improvements travel between a project and the canonical
+upstream `gfx73/autopilot`. Architecture/layout details are in
+[`FRAMEWORK.md`](FRAMEWORK.md).
+
+## Two lanes, one rulebook
+
+- **Cloud lane** — gh-aw **Repo Assist** on GitHub Actions with the OpenCode
+  engine (OpenCode Go endpoint, model configured in the workflow). Runs daily on
+  a schedule and on demand via `/repo-assist <instructions>`, the `approved`
+  label command, or manual `workflow_dispatch`. Handles small bounded work:
+  triage, small fixes, docs, tests, routine improvements; opens draft PRs
+  (max 2 per run, 30-minute timeout). Branch prefix `repo-assist/`.
+- **Local lane** — OpenCode CLI on the owner's Mac (`opencode-go` subscription
+  login). Handles long, research-heavy, multi-step work. Driven by
+  `scripts/autopilot-local`, launchd (`queue` every 10 minutes, daily `cycle`),
+  or the Telegram bot. Branch prefix `local/`.
+- **Shared** — `AGENTS.md`, `docs/VISION.md`, `docs/ROADMAP.md`,
+  `docs/ARCHITECTURE.md`, `docs/AUTOPILOT.md`, `docs/HYPOTHESES.md`,
+  `docs/JOURNAL.md`, and GitHub Issues/PRs. Both lanes open draft PRs against
+  `main`; neither merges, pushes to `main`, or force-pushes.
+
+Task protocol (GitHub labels, created by `scripts/setup-labels.sh`):
+
+| Label | Meaning |
+|---|---|
+| `proposal` | Idea/task awaiting human decision |
+| `approved` | Human approved; may be implemented |
+| `local` | Intended for the local long-running lane |
+| `local-wip` | Claimed by the local lane / its PR is open; cloud must not touch |
+| `research` | Research/experiment task; output is a sourced report + hypotheses |
+| `needs-human` | Blocked on an owner answer/decision |
+| `automation`, `repo-assist` | Added by cloud Repo Assist outputs |
+| `autopilot-upstream` | Project-side framework improvement proposal to forward upstream |
+
+Lifecycle: **propose** → **approve** (cloud: `approved` without `local`, or
+`/repo-assist ...`; local: `approved` + `local`, or direct CLI/Telegram) →
+**execute** (fresh lane branch, tests, draft PR linking the issue, comment on
+the issue) → **review/merge by owner** → **reflect** (`JOURNAL.md`, and
+`HYPOTHESES.md`/report for research).
+
+Cloud lane skips issues labelled `local`, `local-wip`, or `research` in
+scheduled/label-triggered runs; local runner claims an issue with `local-wip` +
+comment, keeps the label while the draft PR awaits review/merge, and removes it
+on failure/no-op/blocked.
+
+## Framework files in a project (what is editable)
+
+Project-owned overlay — edit freely in normal project tasks:
+
+- `AGENTS.md`, `opencode.jsonc`, `autopilot.config.json`, `autopilot.lock.json`
+  (the lock only through `scripts/autopilot sync`/`update`), project
+  `docs/*`, `docs/research/*`, `tests/`, product code.
+
+Framework-owned — **never hand-edit in a project**:
+
+- `autopilot/` — vendored upstream snapshot, pinned by `autopilot.lock.json`.
+- Generated files marked `DO NOT EDIT`: `.github/workflows/repo-assist.md`,
+  `.github/workflows/repo-assist.lock.yml`, `.github/workflows/shared/opencode.md`,
+  `.github/aw/actions-lock.json`, `.github/ISSUE_TEMPLATE/autopilot-upstream.md`,
+  `.opencode/agents/*.md`, `prompts/*.md`, `scripts/*`, `ops/launchd/*.plist.template`.
+- `.github/workflows/` is maintained by the owner/upstream; agents never edit
+  workflows or lock files.
+
+```bash
+scripts/autopilot check      # fails on missing/stale generated files, tampered autopilot/, lock mismatch
+scripts/autopilot sync       # regenerate root files from autopilot/ + autopilot.config.json
+scripts/autopilot update     # pull the latest upstream framework commit, update lock, sync
+```
+
+## Upstream contribution protocol
+
+Framework improvements must not live only in a project.
+
+1. **Any agent or human notices a generic framework gap** (workflow, agent
+   template, prompt, runner, sync CLI, launchd/Telegram/labels script, docs).
+2. **Local agents** (and humans) with `gh` access may open an issue or draft PR
+   directly in the upstream repo:
+   ```bash
+   gh issue create --repo gfx73/autopilot \
+     --title "[proposal] <short summary>" --label proposal \
+     --body-file <file>
+   ```
+   Follow the upstream workflow: issue `proposal` → owner adds `approved` →
+   change on `local/*` or `repo-assist/*` → draft PR (tests + `scripts/autopilot
+   sync` + `scripts/autopilot check` + `gh aw validate repo-assist` when
+   workflows changed). The local runner can also pick an upstream issue:
+   `scripts/autopilot-local task N` in the upstream checkout.
+3. **Cloud agents** (Repo Assist in a project) cannot write to another repo
+   with the project's default token. They open a **structured issue in the
+   project** using `.github/ISSUE_TEMPLATE/autopilot-upstream.md` and label
+   `autopilot-upstream` (problem, proposed change, affected framework files,
+   evidence). The generated workflow prompt and `AGENTS.md` state this rule and
+   forbid editing `autopilot/` or generated files in project PRs.
+4. **Forwarding** project `autopilot-upstream` issues upstream (local agent or
+   owner):
+   ```bash
+   gh issue list --repo <project> --label autopilot-upstream --state open
+   gh issue view <N> --repo <project> --json title,body,url
+   gh issue create --repo gfx73/autopilot --label proposal \
+     --title "[from <project>] <title>" --body "<body + source issue URL>"
+   # then comment the upstream link on the project issue and optionally close it
+   ```
+   Once the upstream change is merged, add a comment with the upstream commit
+   so the project issue can be closed after the update PR lands.
+5. **Pulling an improvement into a project**: `scripts/autopilot update`
+   (latest `main` or `--ref <sha/tag>`) vendors the new commit, updates
+   `autopilot.lock.json`, regenerates root files, and prints the diff/next
+   steps. Review, run `scripts/autopilot check` + project tests +
+   `scripts/autopilot-local doctor`, commit and open a draft PR. For workflow
+   changes, the compiled lock ships from upstream; verify with
+   `gh aw validate repo-assist` and (if needed) `gh aw compile repo-assist`.
+
+## Local lane
+
+Agents live in generated `.opencode/agents/`:
+
+| Agent | Mode | Purpose |
+|---|---|---|
+| `autopilot` | primary | Orchestrator: reads `AGENTS.md`/docs, plans, delegates, verifies, writes result |
+| `autopilot-researcher` | subagent | Web/source research and reproducible experiments; repo read-only |
+| `autopilot-engineer` | subagent | Bounded code/docs implementation and check runs |
+| `autopilot-reviewer` | subagent | Read-only review of diff, tests, boundaries, honesty |
+
+Permissions deny reading `.env*`, `~/.config/opencode/autopilot-opencode-key`,
+`service.json`, `telegram-*`; deny editing `.github/workflows/`, `.git/`,
+`autopilot/**`, `docs/VISION.md`, `docs/ROADMAP.md` (configurable via
+`protected_docs`/`protected_paths`); deny `git push`, `gh pr create/merge`,
+`git reset --hard`, `git clean`, `sudo`; the orchestrator may launch only its
+three subagents. These are guardrails, not a security sandbox (shell runs with
+user authority; do not put secrets in the repo). The runner enforces branch,
+push, and PR ownership independently.
+
+`scripts/autopilot-local` wraps `python3 -m autopilot_lane.local_runner --repo
+<project>` (stdlib only). Options come before the subcommand:
+
+```bash
+scripts/autopilot-local doctor
+scripts/autopilot-local cycle
+scripts/autopilot-local task 12            # requires label approved unless --force
+scripts/autopilot-local research "Does X improve Y? Run a small benchmark."
+scripts/autopilot-local prompt "Implement the feature described in ..."
+scripts/autopilot-local queue              # one approved+local issue, if any
+# options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
+#          --opencode-bin PATH --gh-bin PATH --dry-run
+```
+
+Defaults (model, agent, timeout, branch prefix, label names) come from
+`autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
+
+Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
+clean-worktree check; `git fetch origin main`; fresh `local/*` branch from
+`origin/main`; headless `opencode run --standalone --auto --model <model>
+--agent <agent> <prompt>` with `PWD` pinned to the project root (OpenCode V2
+resolves the project from `$PWD`), stdin `/dev/null`, Console API-key env vars
+removed so the local subscription login is used, timeout killed via process
+group; logs under `.autopilot/logs/`; commit as `Autopilot Local` if needed;
+push; draft PR via `gh` labelled `local` with title prefix `[local] `. The
+agent writes `.autopilot/result.json`
+(`{"status":"changed|noop|blocked","title":"...","summary":"..."}`); no
+repository changes means no PR and the branch is cleaned up; on agent failure
+the branch stays checked out for inspection. The agent never pushes/creates
+PRs itself.
+
+Modes:
+
+| Mode | Branch | Prompt template | Notes |
+|---|---|---|---|
+| `cycle` | `local/cycle-YYYYMMDD` | `prompts/local_cycle.md` | proactive research or improvement; one coherent step |
+| `task N` | `local/issue-N-slug-YYYYMMDD` | `local_issue.md` (or `local_research.md` with `research` label) | claims issue via `local-wip` + comment, PR with `Closes #N` |
+| `research "Q"` | `local/research-slug-YYYYMMDD` | `local_research.md` | updates `HYPOTHESES.md`/`JOURNAL.md` (+ report per `AGENTS.md`) |
+| `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
+| `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
+| `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
+
+To release a stuck claim: `gh issue edit N --remove-label local-wip` (remove
+`.autopilot/lock` only if its PID is dead).
+
+## Cloud lane workflow
+
+Sources live under `workflows/` in this repo and are generated into
+`.github/workflows/` with a static `DO NOT EDIT` marker:
+
+- `workflows/repo-assist.md` — Repo Assist (`githubnext/agentics` pinned to
+  `139fa09ef17cde4135e696ff8e7af09bc5ddfa6e`) adapted to the OpenCode engine on
+  OpenCode Go: `OPENAI_BASE_URL=https://opencode.ai/inference/go/openai/v1`,
+  `OPENAI_API_KEY=${{ secrets.OPENCODE_API_KEY }}`, model
+  `openai/deepseek-v4.1-flash`, agent sandbox disabled, `strict: false`,
+  schedule daily + `/repo-assist` slash command + `approved` label command
+  (kept), `reaction: eyes`, 30-minute timeout, at most 2 draft PRs, repo memory
+  (`memory/repo-assist-memory`) validated `notes.json`, hybrid lane
+  coordination rules, and safe outputs (comments/issues/PRs/labels).
+- `workflows/shared/opencode.md` — vendored experimental OpenCode engine
+  definition from `github/gh-aw` pinned to
+  `25d7e08d156b19d0322779766f4b03798e37dca5` (OpenCode CLI 2.0.26).
+
+Compile with **gh-aw v1.5.4** (contains the `push_repo_memory` staged-blob fix;
+the experimental engine is unsupported upstream, so keep the CLI pinned):
+
+```bash
+gh aw compile repo-assist     # writes .github/workflows/repo-assist.lock.yml + .github/aw/actions-lock.json
+gh aw validate repo-assist
+```
+
+Consumers copy the upstream-compiled lock verbatim through `sync`; after any
+workflow change upstream, run `scripts/autopilot sync`, `gh aw compile
+repo-assist`, `scripts/autopilot sync` again, validate, and commit.
+
+## Launchd scheduling
+
+Generated templates live at `ops/launchd/<label_prefix>.{queue,cycle,telegram-bot}.plist.template`
+(label prefix from config, e.g. `com.game-trader`):
+
+- `<prefix>.queue` — every `queue_interval_seconds` (600) runs `queue`; timeout
+  `queue_timeout_minutes` (180), wrapped in `/usr/bin/caffeinate -i`.
+- `<prefix>.cycle` — daily at `cycle_hour:cycle_minute` (10:00) runs `cycle`;
+  timeout `cycle_timeout_minutes` (90), wrapped in `caffeinate -i`.
+- `<prefix>.telegram-bot` — `opencode-telegram start` with `KeepAlive` and
+  `RunAtLoad`.
+
+```bash
+scripts/install-launchd.sh all       # or: queue | cycle | bot
+launchctl list | grep <label_prefix>
+launchctl kickstart -k "gui/$(id -u)/<label_prefix>.cycle"
+scripts/uninstall-launchd.sh
+```
+
+If `~/Library/LaunchAgents` is not writable, `install-launchd.sh` falls back to
+`~/.config/autopilot/launchd/` and loads agents for the current login (they do
+not auto-load after reboot until the directory permissions are fixed). Logs:
+`.autopilot/logs/launchd-*.log` plus per-run logs
+`.autopilot/logs/<timestamp>-<mode>.log`. launchd runs only while the Mac is
+awake and online; missed events coalesce into one catch-up run.
+
+## Telegram control (optional)
+
+`scripts/setup-telegram-bot.sh` configures
+[`grinev/opencode-telegram-bot`](https://github.com/grinev/opencode-telegram-bot)
+(v0.31.0, Node 26, OpenCode V2 service) for the local lane:
+
+1. Create a bot with @BotFather; get your numeric ID from @userinfobot. Put
+   credentials in private files (never in the repo; mode 600):
+   `~/.config/opencode/telegram-bot-token` and
+   `~/.config/opencode/telegram-user-id` (or export `TELEGRAM_BOT_TOKEN`,
+   `TELEGRAM_ALLOWED_USER_ID`).
+2. Run `scripts/setup-telegram-bot.sh` (`--no-install` to only write `.env`).
+   It validates the token/user ID, reads the server password via
+   `opencode service get password`, writes mode-600 `.env` to
+   `~/Library/Application Support/opencode-telegram-bot/.env` (server version
+   `v2`, service mode, API URL `http://127.0.0.1:49374`, model
+   provider/ID from `agent.model`, locale/task limit/timeout/`projects_root`
+   from `telegram.*` in config), and installs/starts the launchd bot agent.
+   Secrets are never echoed. The script does not restart a running bot.
+3. Open the bot in Telegram, press Start, and send `/status` or `/projects`.
+   Useful commands: `/projects`, `/open`, `/new`, `/sessions`, `/models`,
+   `/task` + `/tasklist`, `/goal`, `/commands`, `/worktree`, `/status`,
+   `/usage`; inline buttons approve permissions/questions.
+
+Do not schedule the same job both as a bot `/task` and in launchd `cycle`; the
+bot does not read GitHub labels (use labels + queue for GitHub issues). Never
+commit `.env`, tokens, or passwords. `opencode-telegram status` reports the
+`--daemon` mode only; launchd runs the foreground command, so it can say
+"stopped" while the bot is healthy.
+
+## Setting up a new project
+
+1. Create the private repo and local clone. Add project overlay:
+   `AGENTS.md` (stack, test commands, boundaries, framework/upstream rules),
+   `docs/{VISION,ROADMAP,HYPOTHESES,JOURNAL,ARCHITECTURE,AUTOPILOT}.md`,
+   `opencode.jsonc`, product code.
+2. Copy `autopilot.config.json` as a starting point and set `project.name`,
+   `project.slug`, `launchd.label_prefix`, `upstream.repo`, Go/other paths in
+   `launchd.path`, `docs.read`, `protected_docs`, `commands.test`,
+   `commands.extra`.
+3. Vendor the framework + generate files (run from a framework checkout until
+   the project has its own `scripts/autopilot`):
+   ```bash
+   /path/to/autopilot/scripts/autopilot --repo /path/to/project \
+     update --source /path/to/autopilot
+   # or, once the project is on GitHub and the wrapper exists:
+   scripts/autopilot update
+   ```
+   This creates `autopilot/`, `autopilot.lock.json`, and all generated files.
+   Commit them.
+4. Add `.gitattributes` (`autopilot/** linguist-vendored=true`,
+   `.github/workflows/*.lock.yml linguist-generated=true`) and `.gitignore`
+   entries (`__pycache__/`, `.autopilot/`, `.github/aw/logs/`).
+5. GitHub setup for the new repo:
+   ```bash
+   scripts/setup-labels.sh OWNER/REPO
+   gh secret set OPENCODE_API_KEY --repo OWNER/REPO < ~/.config/opencode/autopilot-opencode-key
+   gh api -X PUT repos/OWNER/REPO/actions/permissions/workflow \
+     -f default_workflow_permissions=write -F can_approve_pull_request_reviews=true
+   gh aw validate repo-assist
+   ```
+6. Local setup: `scripts/autopilot-local doctor`; optional
+   `scripts/install-launchd.sh all`; optional Telegram setup.
+7. Test one small local task and one cloud command run. Do not enable real
+   external side effects until the project's `AGENTS.md` and owner approval
+   allow them.

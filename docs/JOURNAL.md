@@ -1,0 +1,41 @@
+# Development journal
+
+Chronological log of autonomous runs, architectural decisions, and fixes.
+Both lanes and the human append entries. Newest first.
+
+## 2026-12-23 — Canonical framework extracted; game-trader migrated
+
+- Created private upstream `gfx73/autopilot` and local checkout
+  `/Users/khuzinja/opencode/autopilot` as the canonical source of the hybrid
+  agentic-development framework, extracted from the public `autopilot-lab`
+  reference implementation and the `game-trader` copy.
+- Layout: generic sources in `workflows/` (Repo Assist on OpenCode Go, shared
+  OpenCode engine; project names removed, framework rule added to hybrid
+  coordination), `agents/`, `prompts/`, `templates/{scripts,launchd,github}`;
+  Python package renamed `src/autopilot_lane/` (`config`, `local_runner`,
+  `sync`); framework docs + own overlay docs.
+- Vendored pinned model: consumer projects commit `autopilot/` (plain files, no
+  submodule), `autopilot.config.json` overlay, and `autopilot.lock.json`
+  (upstream repo/version/commit, vendored tree hash, per-file generated
+  hashes). Root workflow/agent/prompt/script/launchd/issue-template files are
+  generated and marked `DO NOT EDIT`.
+- Added stdlib CLI `scripts/autopilot` → `sync`, `check`, `update`
+  (`--ref`, `--upstream`, `--source`, `--dry-run`, `--no-sync`). `check` fails
+  on missing/stale generated files, tampered `autopilot/`, or lock mismatches.
+- Config-driven rendering with `{{UPPER_CASE}}` sync variables and lowercase
+  runtime prompt placeholders; runner reads config for model/agent/timeout/
+  branch prefix/labels and resolves prompts from the framework directory.
+- Compiled `repo-assist.lock.yml` + `actions-lock.json` with gh-aw v1.5.4;
+  workflow markdown uses a static generated marker so the compiled lock is
+  identical across projects.
+- Added tests: `tests/test_sync.py` (temp-dir vendor/update/dry-run/remote via
+  fake `gh`, self-hosted sync, drift detection, config validation, runner
+  config/render, wrapper CLI) alongside adapted runner/telegram/text tests.
+- Migrated `/Users/khuzinja/opencode/game-trader`: vendored `autopilot/`,
+  added config + lock, regenerated root files, removed duplicate `src/`/`tests/`
+  copies, added `autopilot-upstream` label + issue template, updated
+  `AGENTS.md`, README and docs. Product vision/roadmap/issues #1–#9 untouched.
+- Upstream repo configured: labels, `OPENCODE_API_KEY` secret, Actions PR
+  creation, compiled workflow, initial framework improvement issues
+  (`proposal`, not `approved`). `autopilot-lab` remains unchanged as the public
+  demo/testbed.

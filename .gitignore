@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+*.egg-info/
+.autopilot/
+.github/aw/logs/
+# The framework repository is the upstream source; it does not vendor itself.
+autopilot.lock.json

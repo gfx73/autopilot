@@ -1,0 +1,12 @@
+#!/bin/sh
+# Thin wrapper for the autopilot sync/check/update CLI.
+# Usage: scripts/autopilot [--repo PATH] <sync|check|update> [options]
+set -eu
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ -f "$REPO_ROOT/autopilot/VERSION" ]; then
+  FW="$REPO_ROOT/autopilot"
+else
+  FW="$REPO_ROOT"
+fi
+exec env PYTHONPATH="$FW/src${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -m autopilot_lane.sync --repo "$REPO_ROOT" "$@"

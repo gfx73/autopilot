@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{{LABEL_PREFIX}}.queue</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string>
+    <string>-i</string>
+    <string>__REPO__/scripts/autopilot-local</string>
+    <string>--timeout-minutes</string>
+    <string>{{QUEUE_TIMEOUT_MINUTES}}</string>
+    <string>queue</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{{LAUNCHD_PATH}}</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PWD</key>
+    <string>__REPO__</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>{{QUEUE_INTERVAL_SECONDS}}</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>__REPO__/.autopilot/logs/launchd-queue.log</string>
+  <key>StandardErrorPath</key>
+  <string>__REPO__/.autopilot/logs/launchd-queue.log</string>
+</dict>
+</plist>
