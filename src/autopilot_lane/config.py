@@ -19,11 +19,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .notifications import (
-    DEFAULT_CHAT_ID_FILE,
+from .job_events import (
     DEFAULT_HEARTBEAT_SECONDS,
     DEFAULT_NOTIFY_MODE,
-    DEFAULT_TOKEN_FILE,
     NOTIFY_MODES,
 )
 
@@ -91,8 +89,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "scheduled_timeout_minutes": 180,
         "notifications": DEFAULT_NOTIFY_MODE,
         "heartbeat_seconds": DEFAULT_HEARTBEAT_SECONDS,
-        "token_file": DEFAULT_TOKEN_FILE,
-        "chat_id_file": DEFAULT_CHAT_ID_FILE,
+        "bot_repo": "gfx73/opencode-telegram-bot",
+        "bot_ref": "v0.31.0-autopilot.1",
+        "job_catchup_minutes": 60,
+        "merge_confirmation": True,
+        "merge_timeout_minutes": 25,
+        "merge_poll_seconds": 15,
     },
     "opencode": {
         "transport": "auto",
@@ -212,13 +214,30 @@ def validate_config(cfg: dict[str, Any]) -> None:
         value = telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             problems.append("telegram.heartbeat_seconds must be a positive number")
-        for key, default_value in (
-            ("token_file", DEFAULT_TOKEN_FILE),
-            ("chat_id_file", DEFAULT_CHAT_ID_FILE),
+        bot_repo = telegram.get("bot_repo", "gfx73/opencode-telegram-bot")
+        if not isinstance(bot_repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", bot_repo or ""):
+            problems.append("telegram.bot_repo must look like OWNER/REPO")
+        bot_ref = telegram.get("bot_ref", "v0.31.0-autopilot.1")
+        if (
+            not isinstance(bot_ref, str)
+            or not bot_ref.strip()
+            or any(ch.isspace() or ord(ch) < 32 for ch in bot_ref)
+        ):
+            problems.append("telegram.bot_ref must be a non-empty ref without whitespace/control characters")
+        for key, default_value, minimum in (
+            ("job_catchup_minutes", 60, 0),
+            ("merge_timeout_minutes", 25, 0),
+            ("merge_poll_seconds", 15, 0),
         ):
             value = telegram.get(key, default_value)
-            if not isinstance(value, str) or not value.strip():
-                problems.append(f"telegram.{key} must be a non-empty path string")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value < minimum
+            ):
+                problems.append(f"telegram.{key} must be a non-negative number")
+        if not isinstance(telegram.get("merge_confirmation", True), bool):
+            problems.append("telegram.merge_confirmation must be true or false")
     opencode = cfg.get("opencode")
     if opencode is not None and not isinstance(opencode, dict):
         problems.append("opencode must be an object")
@@ -248,6 +267,12 @@ def load_config(repo: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ConfigError(f"{path} must contain a JSON object")
     cfg = deep_merge(DEFAULT_CONFIG, raw)
+    telegram = cfg.get("telegram")
+    if isinstance(telegram, dict):
+        # Legacy credential-path keys are accepted from consumer configs but
+        # ignored: the Python runner no longer reads Telegram credentials.
+        telegram.pop("token_file", None)
+        telegram.pop("chat_id_file", None)
     validate_config(cfg)
     return cfg
 
@@ -369,6 +394,13 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "TELEGRAM_TASK_LIMIT": str(telegram.get("task_limit", 10)),
         "TELEGRAM_SCHEDULED_TIMEOUT_MINUTES": str(telegram.get("scheduled_timeout_minutes", 180)),
         "TELEGRAM_NOTIFICATIONS": str(telegram.get("notifications", DEFAULT_NOTIFY_MODE)),
+        "TELEGRAM_BOT_REPO": str(telegram.get("bot_repo", "gfx73/opencode-telegram-bot")),
+        "TELEGRAM_BOT_REF": str(telegram.get("bot_ref", "v0.31.0-autopilot.1")),
+        "TELEGRAM_HEARTBEAT_SECONDS": str(telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)),
+        "TELEGRAM_JOB_CATCHUP_MINUTES": str(telegram.get("job_catchup_minutes", 60)),
+        "TELEGRAM_MERGE_CONFIRMATION": "true" if telegram.get("merge_confirmation", True) else "false",
+        "TELEGRAM_MERGE_TIMEOUT_MINUTES": str(telegram.get("merge_timeout_minutes", 25)),
+        "TELEGRAM_MERGE_POLL_SECONDS": str(telegram.get("merge_poll_seconds", 15)),
         "UPSTREAM_LABEL": str(labels.get("upstream", "autopilot-upstream")),
         "BRANCH_LOCAL_PREFIX": str(branches.get("local_prefix", "local/")),
         "BRANCH_CLOUD_PREFIX": str(branches.get("cloud_prefix", "repo-assist/")),

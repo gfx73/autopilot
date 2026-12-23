@@ -34,8 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from .notifications import (
-    TOOL_FIELD_MAX,
+from .job_events import (
     format_tool_info,
     safe_tool_action,
     sanitize_text,
@@ -576,26 +575,36 @@ def _extract_error_message(error: Any, *, secrets: tuple[str, ...] = ()) -> str:
 class V2EventTranslator:
     """Translate raw OpenCode v2 (and v1-snapshot) events into safe events.
 
-    Output event kinds consumed by the runner/notifier:
+    Output event kinds consumed by the runner/journal:
 
     ``connected``, ``permission``, ``step``, ``text_start``/``text_delta``/
     ``text_snapshot``/``text_end``, ``reasoning_start``/``reasoning_delta``/
-    ``reasoning_snapshot``/``reasoning_end``, ``tool``, ``error``, ``idle``.
+    ``reasoning_snapshot``/``reasoning_end``, ``tool``, ``error``,
+    ``subagent_start``, ``subagent_end`` and ``idle``.
 
-    Synthetic/ignored text parts are dropped; repeated full snapshots are
-    deduplicated against streamed deltas; tool events never carry tool output,
-    content, patches or raw provider metadata (only the compact line/action
-    derived by :func:`format_tool_info` / :func:`safe_tool_action`).
+    Child sessions are linked from ``session.created`` (``parentID``) and task
+    tool metadata (``metadata.sessionID``); known root/child events are relayed
+    with ``session_id``/``subagent_id`` labels while unknown sessions are
+    ignored (with a small pending buffer so a child event arriving before its
+    link is not lost). Synthetic/ignored text parts are dropped; repeated full
+    snapshots are deduplicated against streamed deltas; tool events never carry
+    tool output, content, patches or raw provider metadata (only the compact
+    line/action derived by :func:`format_tool_info` / :func:`safe_tool_action`).
     """
+
+    MAX_PENDING_PER_SESSION = 100
+    MAX_SUBAGENTS = 64
 
     def __init__(
         self,
         session_id: str | None = None,
         *,
         secrets: tuple[str, ...] | list[str] = (),
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.session_id = session_id
         self.secrets = tuple(str(secret) for secret in secrets if secret)
+        self._clock = clock or time.time
         self.step = 0
         self.last_error: str | None = None
         self._connected = False
@@ -607,6 +616,9 @@ class V2EventTranslator:
         self._last_text: str = ""
         self._idle_outcome: str | None = None
         self._idle_sent = False
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._pending_events: dict[str, list[dict[str, Any]]] = {}
+        self._pending_creates: list[dict[str, Any]] = []
 
     @property
     def final_text(self) -> str:
@@ -615,6 +627,15 @@ class V2EventTranslator:
     @property
     def idle_outcome(self) -> str | None:
         return self._idle_outcome
+
+    @property
+    def subagents(self) -> dict[str, dict[str, Any]]:
+        return {key: dict(value) for key, value in self._sessions.items()}
+
+    def belongs_to_job(self, session_id: str | None) -> bool:
+        if not session_id or not self.session_id:
+            return True
+        return session_id == self.session_id or session_id in self._sessions
 
     def _data(self, event: Mapping[str, Any]) -> dict[str, Any]:
         data = event.get("data")
@@ -627,11 +648,18 @@ class V2EventTranslator:
 
     def _event_session_id(self, event: Mapping[str, Any]) -> str | None:
         data = self._data(event)
+        info = data.get("info") if isinstance(data.get("info"), dict) else {}
+        part = data.get("part") if isinstance(data.get("part"), dict) else {}
+        props = event.get("properties") if isinstance(event.get("properties"), dict) else {}
         for candidate in (
             data.get("sessionID"),
             data.get("sessionId"),
-            (data.get("info") or {}).get("sessionID") if isinstance(data.get("info"), dict) else None,
-            (data.get("part") or {}).get("sessionID") if isinstance(data.get("part"), dict) else None,
+            info.get("sessionID"),
+            info.get("id") if info else None,
+            part.get("sessionID"),
+            part.get("sessionId"),
+            props.get("sessionID"),
+            props.get("sessionId"),
         ):
             if isinstance(candidate, str) and candidate:
                 return candidate
@@ -641,7 +669,7 @@ class V2EventTranslator:
         if not self.session_id:
             return True
         sid = self._event_session_id(event)
-        return sid is None or sid == self.session_id
+        return sid is None or self.belongs_to_job(sid)
 
     def _sanitize(self, text: str, max_length: int = 200) -> str:
         return sanitize_text(text, max_length=max_length, secrets=self.secrets)
@@ -653,6 +681,15 @@ class V2EventTranslator:
             ordinal = 0
         return f"{message_id}:{kind}:{ordinal}"
 
+    @staticmethod
+    def _context_fields(session_id: str | None, subagent_id: str | None) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if session_id:
+            fields["session_id"] = session_id
+        if subagent_id:
+            fields["subagent_id"] = subagent_id
+        return fields
+
     def _handle_block(
         self,
         kind: str,
@@ -662,55 +699,94 @@ class V2EventTranslator:
         delta: str | None = None,
         text: str | None = None,
         ended: bool = False,
+        session_id: str | None = None,
+        subagent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
+        context = self._context_fields(session_id, subagent_id)
         block = self._blocks.get(key)
         if block is not None and block["ended"]:
             return events
         if block is None:
             if not started and delta is None and text is None and not ended:
                 return events
-            block = {"kind": kind, "id": key, "text": "", "ended": False}
+            block = {
+                "kind": kind,
+                "id": key,
+                "text": "",
+                "ended": False,
+                "session_id": session_id,
+                "subagent_id": subagent_id,
+            }
             self._blocks[key] = block
             self._block_order.append(key)
-            events.append({"kind": f"{kind}_start", "id": key})
+            events.append({"kind": f"{kind}_start", "id": key, **context})
         if delta is not None and isinstance(delta, str) and delta:
             block["text"] = str(block["text"]) + delta
-            events.append({"kind": f"{kind}_delta", "id": key, "delta": delta})
+            events.append({"kind": f"{kind}_delta", "id": key, "delta": delta, **context})
         if text is not None:
             full = str(text)
             if full != block["text"]:
                 if block["text"] == "":
                     block["text"] = full
                     if not ended and full:
-                        events.append({"kind": f"{kind}_delta", "id": key, "delta": full})
+                        events.append({"kind": f"{kind}_delta", "id": key, "delta": full, **context})
                 elif full.startswith(str(block["text"])):
                     suffix = full[len(str(block["text"])):]
                     block["text"] = full
                     if suffix:
-                        events.append({"kind": f"{kind}_delta", "id": key, "delta": suffix})
+                        events.append({"kind": f"{kind}_delta", "id": key, "delta": suffix, **context})
                 else:
                     block["text"] = full
-                    events.append({"kind": f"{kind}_snapshot", "id": key, "text": full})
+                    events.append({"kind": f"{kind}_snapshot", "id": key, "text": full, **context})
         if ended:
             block["ended"] = True
-            events.append({"kind": f"{kind}_end", "id": key, "text": block["text"]})
-            if kind == "text" and str(block["text"]).strip():
+            events.append({"kind": f"{kind}_end", "id": key, "text": block["text"], **context})
+            if (
+                kind == "text"
+                and not subagent_id
+                and str(block["text"]).strip()
+            ):
                 self._last_text = str(block["text"])
         return events
 
-    def _close_open_blocks(self) -> list[dict[str, Any]]:
+    def _close_open_blocks(
+        self,
+        *,
+        session_id: str | None = None,
+        subagent_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         for key in self._block_order:
             block = self._blocks.get(key)
             if block is None or block["ended"]:
                 continue
+            if session_id is not None and block.get("session_id") != session_id:
+                continue
+            if subagent_id is not None and block.get("subagent_id") != subagent_id:
+                continue
             block["ended"] = True
             kind = block["kind"]
-            events.append({"kind": f"{kind}_end", "id": key, "text": block["text"]})
-            if kind == "text" and str(block["text"]).strip():
+            context = self._context_fields(
+                block.get("session_id"), block.get("subagent_id")
+            )
+            events.append({"kind": f"{kind}_end", "id": key, "text": block["text"], **context})
+            if (
+                kind == "text"
+                and not block.get("subagent_id")
+                and str(block["text"]).strip()
+            ):
                 self._last_text = str(block["text"])
         return events
+
+    @staticmethod
+    def _tool_state(status: Any) -> str:
+        value = str(status or "").lower()
+        if value in ("failed", "error", "rejected"):
+            return "error"
+        if value in ("completed", "success", "succeeded", "done"):
+            return "completed"
+        return "running"
 
     def _emit_tool(
         self,
@@ -721,6 +797,8 @@ class V2EventTranslator:
         status: str,
         *,
         raw_part: Mapping[str, Any] | None = None,
+        session_id: str | None = None,
+        subagent_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if raw_part is not None:
             part = raw_part
@@ -742,24 +820,31 @@ class V2EventTranslator:
             return []
         line = sanitize_text(line or action or "tool", max_length=160, secrets=self.secrets)
         action = sanitize_text(action or line, max_length=160, secrets=self.secrets)
+        state = self._tool_state(status)
         previous = self._tools.get(call_id)
-        if previous is not None and previous.get("emitted_line") == line and previous.get("emitted_action") == action:
+        if (
+            previous is not None
+            and previous.get("emitted_line") == line
+            and previous.get("emitted_action") == action
+            and previous.get("emitted_state") == state
+        ):
             return []
         if previous is None:
             previous = {}
             self._tools[call_id] = previous
         previous["emitted_line"] = line
         previous["emitted_action"] = action
+        previous["emitted_state"] = state
         previous["status"] = status
-        return [
-            {
-                "kind": "tool",
-                "call_id": call_id,
-                "line": line,
-                "action": action,
-                "state": status,
-            }
-        ]
+        event: dict[str, Any] = {
+            "kind": "tool",
+            "call_id": call_id,
+            "line": line,
+            "action": action,
+            "state": state,
+        }
+        event.update(self._context_fields(session_id, subagent_id))
+        return [event]
 
     def _finish(self, outcome: str, error: str | None = None) -> list[dict[str, Any]]:
         if self._idle_sent:
@@ -775,6 +860,226 @@ class V2EventTranslator:
         events.append({"kind": "idle", "outcome": outcome})
         return events
 
+    # -- child/subagent tracking ------------------------------------------
+
+    def _register_child(
+        self,
+        child_id: Any,
+        parent_id: Any,
+        *,
+        description: Any = "",
+        agent: Any = None,
+        model: Any = None,
+        source: str = "",
+    ) -> list[dict[str, Any]]:
+        child = str(child_id or "").strip()
+        parent = str(parent_id or "").strip()
+        if not child or not parent or not self.session_id:
+            return []
+        if child == self.session_id or child in self._sessions:
+            return []
+        if len(self._sessions) >= self.MAX_SUBAGENTS:
+            return []
+        if parent != self.session_id and parent not in self._sessions:
+            return []
+        parent_info = self._sessions.get(parent) or {}
+        root_id = str(parent_info.get("root_id") or self.session_id)
+        depth = int(parent_info.get("depth") or 0) + 1 if parent != self.session_id else 1
+        if parent == self.session_id:
+            root_id = self.session_id
+        agent_text = ""
+        if isinstance(agent, str):
+            agent_text = self._sanitize(agent, 80)
+        elif isinstance(agent, Mapping):
+            agent_text = self._sanitize(str(agent.get("name") or agent.get("id") or ""), 80)
+        model_text = ""
+        if isinstance(model, str):
+            model_text = self._sanitize(model, 120)
+        elif isinstance(model, Mapping):
+            provider = str(model.get("providerID") or model.get("provider") or "")
+            model_id = str(model.get("id") or model.get("modelID") or model.get("name") or "")
+            model_text = self._sanitize(f"{provider}/{model_id}".strip("/"), 120)
+        description_text = self._sanitize(str(description or ""), 200)
+        if not description_text:
+            description_text = agent_text or f"subagent {child[:12]}"
+        started = float(self._clock())
+        info = {
+            "parent_id": parent,
+            "root_id": root_id,
+            "description": description_text,
+            "agent": agent_text,
+            "model": model_text,
+            "depth": depth,
+            "status": "running",
+            "started_ts": started,
+            "ended_ts": None,
+            "source": source,
+        }
+        self._sessions[child] = info
+        event: dict[str, Any] = {
+            "kind": "subagent_start",
+            "subagent_id": child,
+            "parent_session_id": parent,
+            "root_session_id": root_id,
+            "description": description_text,
+            "depth": depth,
+            "session_id": root_id,
+        }
+        if agent_text:
+            event["agent"] = agent_text
+        if model_text:
+            event["model"] = model_text
+        events = [event]
+        pending = self._pending_events.pop(child, [])
+        for pending_event in pending:
+            events.extend(self.feed(pending_event))
+        if self._pending_creates:
+            deferred: list[dict[str, Any]] = []
+            ready: list[dict[str, Any]] = []
+            for pending_data in self._pending_creates:
+                info = (
+                    pending_data.get("info")
+                    if isinstance(pending_data.get("info"), Mapping)
+                    else pending_data
+                )
+                pending_parent = (
+                    info.get("parentID")
+                    or info.get("parentId")
+                    or info.get("parent_id")
+                    or pending_data.get("parentID")
+                    or pending_data.get("parentId")
+                )
+                if str(pending_parent or "") in ([self.session_id, child] + list(self._sessions)):
+                    ready.append(pending_data)
+                else:
+                    deferred.append(pending_data)
+            self._pending_creates = deferred
+            for pending_data in ready:
+                events.extend(self._handle_session_created(pending_data))
+        return events
+
+    def _handle_session_created(self, data: Mapping[str, Any]) -> list[dict[str, Any]]:
+        info = data.get("info") if isinstance(data.get("info"), Mapping) else data
+        child = info.get("id") or info.get("sessionID") or data.get("sessionID")
+        parent = (
+            info.get("parentID")
+            or info.get("parentId")
+            or info.get("parent_id")
+            or data.get("parentID")
+            or data.get("parentId")
+        )
+        if not child or not parent:
+            return []
+        if str(child) == str(self.session_id):
+            return []
+        parent_text = str(parent)
+        if (
+            parent_text != self.session_id
+            and parent_text not in self._sessions
+        ):
+            if len(self._pending_creates) < self.MAX_SUBAGENTS:
+                self._pending_creates.append(dict(data))
+            return []
+        return self._register_child(
+            child,
+            parent,
+            description=info.get("title") or info.get("description") or data.get("title") or "",
+            agent=info.get("agent") or data.get("agent"),
+            model=info.get("model") or data.get("model"),
+            source="session.created",
+        )
+
+    def _link_task_tool(
+        self,
+        name: Any,
+        input_data: Any,
+        metadata: Any,
+        parent_session: str | None,
+        data: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        tool_name = _map_tool_name(name)
+        if tool_name not in ("task", "subagent"):
+            return []
+        meta = metadata if isinstance(metadata, Mapping) else {}
+        info = input_data if isinstance(input_data, Mapping) else {}
+        child = (
+            meta.get("sessionID")
+            or meta.get("sessionId")
+            or meta.get("childSessionID")
+            or meta.get("subagentSessionID")
+            or (data or {}).get("childSessionID")
+        )
+        if not isinstance(child, str) or not child:
+            return []
+        normalized = _normalize_tool_input(tool_name, info)
+        description = (
+            normalized.get("description")
+            or normalized.get("title")
+            or meta.get("description")
+            or normalized.get("subagent_type")
+            or ""
+        )
+        agent = (
+            normalized.get("subagent_type")
+            or normalized.get("agent")
+            or meta.get("agent")
+            or ""
+        )
+        model = meta.get("model") or meta.get("modelID") or ""
+        return self._register_child(
+            child,
+            parent_session or self.session_id,
+            description=description,
+            agent=agent,
+            model=model,
+            source="task.tool",
+        )
+
+    def _finish_child(self, session_id: str, outcome: str, error: str | None = None) -> list[dict[str, Any]]:
+        info = self._sessions.get(session_id)
+        if info is None or info.get("status") != "running":
+            return []
+        info["status"] = outcome
+        closed = self._close_open_blocks(
+            session_id=session_id, subagent_id=session_id
+        )
+        # Also close blocks recorded for the child with only subagent_id set.
+        if not closed:
+            closed = self._close_open_blocks(subagent_id=session_id)
+        if outcome == "failed":
+            status = "error"
+        elif outcome == "interrupted":
+            status = "interrupted"
+        else:
+            status = "completed"
+        ended = float(self._clock())
+        info["ended_ts"] = ended
+        started = info.get("started_ts")
+        elapsed = None
+        if isinstance(started, (int, float)) and ended >= started:
+            elapsed = round(max(0.0, ended - float(started)), 1)
+        event: dict[str, Any] = {
+            "kind": "subagent_end",
+            "subagent_id": session_id,
+            "status": status,
+            "session_id": info.get("root_id") or self.session_id,
+        }
+        if status == "error":
+            cleaned = self._sanitize(error or "subagent failed", 240) or "subagent failed"
+            event["error"] = cleaned
+        if elapsed is not None:
+            event["elapsed_seconds"] = elapsed
+        return [*closed, event]
+
+    def _buffer_unknown(self, session_id: str, event: Mapping[str, Any]) -> None:
+        if len(self._pending_events) >= self.MAX_SUBAGENTS * 4 and session_id not in self._pending_events:
+            return
+        pending = self._pending_events.setdefault(session_id, [])
+        if len(pending) < self.MAX_PENDING_PER_SESSION:
+            pending.append(dict(event))
+
+    # -- feed -------------------------------------------------------------
+
     def feed(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(event, Mapping):
             return []
@@ -782,8 +1087,27 @@ class V2EventTranslator:
         if not event_type:
             return []
         data = self._data(event)
-        if event_type not in ("server.connected", "server.heartbeat") and not self._belongs(event):
-            return []
+        if event_type == "session.created":
+            return self._handle_session_created(data)
+        if event_type not in ("server.connected", "server.heartbeat"):
+            sid = self._event_session_id(event)
+            if (
+                self.session_id
+                and sid
+                and sid != self.session_id
+                and sid not in self._sessions
+                and (
+                    event_type.startswith("session.")
+                    or event_type.startswith("message.")
+                    or event_type in ("permission.asked", "session.error")
+                )
+            ):
+                self._buffer_unknown(sid, event)
+                return []
+            if not self._belongs(event):
+                return []
+        sid, subagent_id = self._detect_context(event)
+        context = self._context_fields(sid, subagent_id)
 
         if event_type == "server.heartbeat":
             return []
@@ -793,7 +1117,7 @@ class V2EventTranslator:
             return [{"kind": "connected", "reconnected": reconnected}]
         if event_type == "permission.asked":
             request_id = data.get("id") or event.get("id")
-            session_id = data.get("sessionID") or self.session_id
+            session_id = data.get("sessionID") or sid or self.session_id
             if not request_id:
                 return []
             return [
@@ -808,18 +1132,36 @@ class V2EventTranslator:
             key = self._block_key("text", data)
             self._part_kinds[key] = "text"
             if event_type.endswith(".started"):
-                return self._handle_block("text", key, started=True)
+                return self._handle_block(
+                    "text", key, started=True,
+                    session_id=sid, subagent_id=subagent_id,
+                )
             if event_type.endswith(".delta"):
-                return self._handle_block("text", key, started=True, delta=data.get("delta"))
-            return self._handle_block("text", key, started=True, text=data.get("text"), ended=True)
+                return self._handle_block(
+                    "text", key, started=True, delta=data.get("delta"),
+                    session_id=sid, subagent_id=subagent_id,
+                )
+            return self._handle_block(
+                "text", key, started=True, text=data.get("text"), ended=True,
+                session_id=sid, subagent_id=subagent_id,
+            )
         if event_type in ("session.reasoning.started", "session.reasoning.delta", "session.reasoning.ended"):
             key = self._block_key("reasoning", data)
             self._part_kinds[key] = "reasoning"
             if event_type.endswith(".started"):
-                return self._handle_block("reasoning", key, started=True)
+                return self._handle_block(
+                    "reasoning", key, started=True,
+                    session_id=sid, subagent_id=subagent_id,
+                )
             if event_type.endswith(".delta"):
-                return self._handle_block("reasoning", key, started=True, delta=data.get("delta"))
-            return self._handle_block("reasoning", key, started=True, text=data.get("text"), ended=True)
+                return self._handle_block(
+                    "reasoning", key, started=True, delta=data.get("delta"),
+                    session_id=sid, subagent_id=subagent_id,
+                )
+            return self._handle_block(
+                "reasoning", key, started=True, text=data.get("text"), ended=True,
+                session_id=sid, subagent_id=subagent_id,
+            )
         if event_type == "session.tool.input.started":
             call_id = str(data.get("id") or "")
             if call_id:
@@ -827,6 +1169,8 @@ class V2EventTranslator:
                     "name": str(data.get("name") or data.get("tool") or ""),
                     "input": {},
                     "metadata": {},
+                    "session_id": sid,
+                    "subagent_id": subagent_id,
                 }
             return []
         if event_type == "session.tool.input.delta":
@@ -841,9 +1185,23 @@ class V2EventTranslator:
             name = str(data.get("name") or record.get("name") or data.get("tool") or "")
             record["name"] = name
             record["input"] = data.get("input") if isinstance(data.get("input"), Mapping) else {}
-            record["metadata"] = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+            metadata = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+            incoming_metadata = data.get("metadata")
+            if isinstance(incoming_metadata, Mapping):
+                metadata = {**metadata, **incoming_metadata}
+            record["metadata"] = metadata
+            record.setdefault("session_id", sid)
+            record.setdefault("subagent_id", subagent_id)
             self._tools[call_id] = record
-            return self._emit_tool(call_id, name, record["input"], record["metadata"], "running")
+            parent_session = record.get("session_id") or sid
+            linked = self._link_task_tool(
+                name, record.get("input"), record.get("metadata"), parent_session, data
+            )
+            return linked + self._emit_tool(
+                call_id, name, record["input"], record["metadata"], "running",
+                session_id=parent_session,
+                subagent_id=record.get("subagent_id") or subagent_id,
+            )
         if event_type in ("session.tool.progress", "session.tool.success", "session.tool.failed"):
             call_id = str(data.get("id") or "")
             record = self._tools.get(call_id)
@@ -858,53 +1216,96 @@ class V2EventTranslator:
             status = {
                 "session.tool.progress": "running",
                 "session.tool.success": "completed",
-                "session.tool.failed": "error",
+                "session.tool.failed": "failed",
             }[event_type]
-            return self._emit_tool(
+            parent_session = record.get("session_id") or sid
+            linked = self._link_task_tool(
+                name, record.get("input"), metadata, parent_session, data
+            )
+            return linked + self._emit_tool(
                 call_id,
                 name,
                 record.get("input") or {},
                 metadata,
                 status,
+                session_id=parent_session,
+                subagent_id=record.get("subagent_id") or subagent_id,
             )
         if event_type == "session.step.started":
             self.step += 1
-            return [{"kind": "step", "step": self.step}]
+            return [{"kind": "step", "step": self.step, **context}]
         if event_type == "session.step.ended":
             return []
         if event_type == "session.step.failed":
             error = _extract_error_message(data.get("error"), secrets=self.secrets)
-            return [{"kind": "error", "message": error}]
-        if event_type == "session.execution.succeeded":
+            return [{"kind": "error", "message": error, **context}]
+        if event_type in (
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+            "session.idle",
+        ):
+            target_sid = sid or self.session_id
+            if target_sid and target_sid in self._sessions:
+                if event_type == "session.execution.failed":
+                    outcome = "failed"
+                    error = _extract_error_message(data.get("error"), secrets=self.secrets)
+                elif event_type in ("session.execution.interrupted", "session.idle"):
+                    interrupted = event_type == "session.execution.interrupted" or bool(
+                        data.get("interrupted")
+                    )
+                    outcome = "interrupted" if interrupted else "succeeded"
+                    error = None
+                else:
+                    outcome = "succeeded"
+                    error = None
+                return self._finish_child(target_sid, outcome, error)
+            if event_type == "session.execution.failed":
+                error = _extract_error_message(data.get("error"), secrets=self.secrets)
+                return self._finish("failed", error)
+            if event_type in ("session.execution.interrupted", "session.idle"):
+                interrupted = event_type == "session.execution.interrupted" or bool(
+                    data.get("interrupted")
+                )
+                return self._finish("interrupted" if interrupted else "succeeded")
             return self._finish("succeeded")
-        if event_type == "session.execution.failed":
-            error = _extract_error_message(data.get("error"), secrets=self.secrets)
-            return self._finish("failed", error)
-        if event_type == "session.execution.interrupted":
-            return self._finish("interrupted")
-        if event_type == "session.idle":
-            interrupted = bool(data.get("interrupted"))
-            return self._finish("interrupted" if interrupted else "succeeded")
         if event_type == "session.status":
             return []
         if event_type == "session.error":
             error = _extract_error_message(data.get("error"), secrets=self.secrets)
-            return [{"kind": "error", "message": error}]
+            return [{"kind": "error", "message": error, **context}]
         if event_type == "session.synthetic":
             return []
         if event_type == "message.updated":
             info = data.get("info")
             if isinstance(info, dict) and info.get("error"):
                 error = _extract_error_message(info.get("error"), secrets=self.secrets)
-                return [{"kind": "error", "message": error}]
+                return [{"kind": "error", "message": error, **context}]
             return []
         if event_type == "message.part.updated":
-            return self._handle_v1_part_updated(data)
+            return self._handle_v1_part_updated(
+                data, session_id=sid, subagent_id=subagent_id
+            )
         if event_type == "message.part.delta":
-            return self._handle_v1_part_delta(data)
+            return self._handle_v1_part_delta(
+                data, session_id=sid, subagent_id=subagent_id
+            )
         return []
 
-    def _handle_v1_part_updated(self, props: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _detect_context(self, event: Mapping[str, Any]) -> tuple[str | None, str | None]:
+        sid = self._event_session_id(event)
+        if not sid:
+            sid = self.session_id
+        subagent_id = sid if sid and sid in self._sessions else None
+        return sid, subagent_id
+
+    def _handle_v1_part_updated(
+        self,
+        props: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+        subagent_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         part = props.get("part")
         if not isinstance(part, dict):
             return []
@@ -915,6 +1316,7 @@ class V2EventTranslator:
             if isinstance(part_id, str) and part_id:
                 self._synthetic_parts.add(part_id)
             return []
+        context = self._context_fields(session_id, subagent_id)
         ptype = str(part.get("type") or "")
         if ptype in ("text", "reasoning"):
             key = str(part_id or self._block_key(ptype, {
@@ -936,6 +1338,8 @@ class V2EventTranslator:
                 delta=delta if delta else None,
                 text=text,
                 ended=ended,
+                session_id=session_id,
+                subagent_id=subagent_id,
             )
         if ptype == "tool":
             state = part.get("state")
@@ -948,15 +1352,33 @@ class V2EventTranslator:
             name = str(part.get("tool") or part.get("name") or "")
             if not call_id:
                 call_id = name or "tool"
-            return self._emit_tool(call_id, name, {}, {}, status, raw_part=part)
+            events = self._emit_tool(
+                call_id,
+                name,
+                {},
+                {},
+                status,
+                raw_part=part,
+                session_id=session_id,
+                subagent_id=subagent_id,
+            )
+            if not events:
+                return []
+            return events
         if ptype == "step-start":
             self.step += 1
-            return [{"kind": "step", "step": self.step}]
+            return [{"kind": "step", "step": self.step, **context}]
         if ptype == "step-finish":
-            return self._close_open_blocks()
+            return self._close_open_blocks(session_id=session_id)
         return []
 
-    def _handle_v1_part_delta(self, props: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _handle_v1_part_delta(
+        self,
+        props: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+        subagent_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         part = props.get("part") if isinstance(props.get("part"), dict) else {}
         part_id = part.get("id") or props.get("partID")
         if not isinstance(part_id, str) or not part_id:
@@ -972,7 +1394,14 @@ class V2EventTranslator:
         if kind not in ("text", "reasoning"):
             kind = "reasoning" if ":reasoning:" in part_id else "text"
         self._part_kinds[part_id] = kind
-        return self._handle_block(kind, part_id, started=True, delta=delta)
+        return self._handle_block(
+            kind,
+            part_id,
+            started=True,
+            delta=delta,
+            session_id=session_id,
+            subagent_id=subagent_id,
+        )
 
 
 @dataclass
@@ -1125,7 +1554,7 @@ def run_server_agent(
                     except Exception as exc:
                         log_line(f"permission auto-approval failed: {type(exc).__name__}")
                 continue
-            if kind_name == "error":
+            if kind_name == "error" and not safe_event.get("subagent_id"):
                 error_message = str(safe_event.get("message") or error_message or "")
             if on_event is not None:
                 try:

@@ -136,10 +136,14 @@ defaults live in `src/autopilot_lane/config.py`.
   "telegram": {
     "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
     "scheduled_timeout_minutes": 180,
-    "notifications": "full",           // full | compact | slim | off
-    "heartbeat_seconds": 45,           // silent heartbeat for compact
-    "token_file": "~/.config/opencode/telegram-bot-token",     // path override
-    "chat_id_file": "~/.config/opencode/telegram-user-id"      // path override
+    "notifications": "full",           // bot preset: full | compact | slim | off
+    "heartbeat_seconds": 45,           // bot compact heartbeat threshold
+    "bot_repo": "gfx73/opencode-telegram-bot",       // pinned fork (M0/M4)
+    "bot_ref": "v0.31.0-autopilot.1",                // fork tag/commit pin
+    "job_catchup_minutes": 60,         // bot final-only catch-up window (0 off)
+    "merge_confirmation": true,       // bot /merge inline confirm button
+    "merge_timeout_minutes": 25,       // bot /merge runner timeout
+    "merge_poll_seconds": 15           // bot /merge check poll interval
   },
   "opencode": {
     "transport": "auto",               // auto (server then CLI fallback) | server | cli
@@ -194,6 +198,7 @@ the config, framework version, and layout:
 | `BRANCH_LOCAL_PREFIX`, `BRANCH_CLOUD_PREFIX` | `branches.*` |
 | `DISPATCH_COMMAND`, `DISPATCH_INTENT_PREFIX`, `DISPATCH_DEFAULT_ROUTE`, `DISPATCH_WORKTREE_ROOT`, `DISPATCH_AUTO_ISSUE` | `dispatch.*` |
 | `TELEGRAM_PROJECTS_ROOT`, `TELEGRAM_LOCALE`, `TELEGRAM_TASK_LIMIT`, `TELEGRAM_SCHEDULED_TIMEOUT_MINUTES`, `TELEGRAM_NOTIFICATIONS` | `telegram.*` |
+| `TELEGRAM_BOT_REPO`, `TELEGRAM_BOT_REF`, `TELEGRAM_HEARTBEAT_SECONDS`, `TELEGRAM_JOB_CATCHUP_MINUTES`, `TELEGRAM_MERGE_CONFIRMATION`, `TELEGRAM_MERGE_TIMEOUT_MINUTES`, `TELEGRAM_MERGE_POLL_SECONDS` | `telegram.*` (fork pin/bot job/merge settings) |
 
 Unknown `{{UPPER_CASE}}` placeholders are a hard error. Lowercase placeholders
 (`{{repo}}`, `{{branch}}`, `{{date}}`, `{{issue_number}}`, `{{issue_title}}`,
@@ -362,27 +367,23 @@ fresh-process sync automatically.
   are ignored and delta/snapshot repeats deduplicated. If the server route is
   unavailable in `auto` transport mode, the runner falls back to
   `opencode run --format json` (no reasoning deltas there).
-- `JobNotifier` streams modes as feature presets: `full` (reasoning HTML
-  `<blockquote expandable>` blocks + assistant text blocks + grouped compact
-  tool-call message + final), `compact` (text blocks + final, optional silent
-  heartbeat), `slim` (final message only with the agent's final answer/summary
-  and PR/status/error), `off` (silent). One active reasoning/text block is
-  streamed at a time (send on start, progressive throttled edits 1s/2s/5s/10s,
-  final flush on end); consecutive tool calls group into one editable message.
-  All intermediate sends/edits use `disable_notification: true`; only the
-  single final result message notifies. A per-job serialized operation queue
-  orders sends/edits; messages are sanitized/redacted/truncated under
-  Telegram's 4096 limit; tool lines are compact (e.g.
-  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`) with no contents, outputs,
-  patches, raw inputs or provider metadata. Jobs record phases, elapsed time,
-  a safe compact `last_action`, `session_id`, and a concise local report
-  `.autopilot/jobs/<id>.md` (phase timeline, tools/commands, tests observed,
-  changed files, branch/worktree, PR URL, session id, log paths). Telegram
-  credentials come from `AUTOPILOT_TELEGRAM_BOT_TOKEN`/
-  `AUTOPILOT_TELEGRAM_CHAT_ID` (or `TELEGRAM_BOT_TOKEN`/
-  `TELEGRAM_ALLOWED_USER_ID`) or private files under `~/.config/opencode/`
-  (paths overridable via `telegram.token_file`/`telegram.chat_id_file`);
-  missing credentials or network errors only warn.
+- The runner no longer talks to Telegram; it writes a durable sanitized job
+  journal under `dispatch.job_root` per [`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md):
+  `<id>.json` (atomic status/phase/session/`notify`/`final_answer`/
+  `journal_final_written`), `<id>.events.jsonl` (schema 1, monotonic `seq`,
+  `id`, `phase`/`block_start|delta|snapshot|end`/`tool`/`step`/`subagent_start|
+  end`/`error`/one `final`) and `<id>.md` report (phase timeline, tools,
+  subagents, tests/checks, changed files, result). Notification presets
+  `full`/`compact`/`slim`/`off` are persisted in job JSON and rendered by the
+  separate TypeScript bot fork (M1/M3; see `docs/JOB_JOURNAL.md` for the
+  contract, rendering rules and remaining fork milestones). The translator
+  tracks child sessions/subagents (`session.created.parentID`, task tool
+  `metadata.sessionID`, nested root/parent/depth) and emits labeled child
+  events plus `subagent_start`/`subagent_end`; child failures never finish the
+  root job. All journal text is sanitized/redacted (server secrets included)
+  and capped; tool lines are compact safe metadata only; the runner has no
+  Bot API/credential/HTML/throttle code and ignores legacy
+  `telegram.token_file`/`chat_id_file` config keys.
 - `merge TARGET` is the owner-confirmed interactive merge path (never used by
   automated/dispatched runs). `TARGET` is a PR number (`16`/`#16`), PR URL,
   branch name, or detached job id (resolved from `.autopilot/jobs/<id>.json`).
@@ -503,24 +504,24 @@ In `gfx73/autopilot`:
   failure handling, unapproved rejection, queue, doctor, lock behavior,
   isolated worktree success/no-op/blocked/failure/timeout/dirty checkout,
   detach jobs, dispatch routes and auto-created issues).
-- `test_notifications.py` — offline tests for notification mode/config/CLI
-  parsing (default `full`, legacy modes rejected), sanitization/truncation,
-  safe OpenCode CLI JSON event parsing (fallback), fake Telegram transport
-  with silent flags/retry/error handling, credential resolution and
-  missing-credential fallback, streaming notifier (block send + progressive
-  throttled edits + final flush, grouped tool message, one active block,
-  expandable reasoning HTML escaping/windowing, no message >4096, silent
-  interim ops vs notifying final, no double final), mode presets
-  (`full`/`compact`/`slim`/`off`), final PR URL/failure summaries, and
-  detached job phase/events/last_action/session/report state.
+- `test_job_events.py` — offline tests for job journal schema/seq/id resume,
+  torn/corrupt lines, long-delta splitting, sanitization/redaction/caps,
+  legacy phase events, subagent events/report, CLI fallback parser, config
+  validation (old token keys ignored, new fork/merge keys), CLI `--notify`
+  parsing, and runner integration (journal + `final` + report + no Telegram
+  network/modules/credential reads, detached job seq resume/failure, notify-preset
+  persistence).
 - `test_opencode_server.py` — offline tests for server discovery/config
   overrides and secret-safe repr, SSE parsing, HTTP client request shapes with
   a fake urlopen, v2 event translation (text/reasoning deltas, synthetic text
   ignored, tool compaction without content/output/patch leaks, delta vs
-  snapshot dedupe, ordering/completion, permission events, session filtering),
-  and `run_server_agent` completion/permission/timeout/abort behavior.
-- `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
-  echoed, mode 600, validation errors).
+  snapshot dedupe, child/subagent linking via parentID/task metadata/nested
+  depth, pending late child events, child completion/error/interrupt), runner
+  journal integration with fake server events (full/compact/slim/off, timeout,
+  failure, secret redaction, subagent report section), and `run_server_agent`
+  completion/permission (root+child)/timeout/abort behavior.
+- `test_telegram_setup.py` — secret handling and `.env` generation for the
+  legacy setup script (no secrets echoed, mode 600, validation errors).
 - `test_versioning.py` — offline tests for the self-hosted pre-merge VERSION
   bump planning and merge-gate logic (strict semver parse/bumps, `bump:*`
   label default/precedence/unknown-label errors, bot commit recognition,

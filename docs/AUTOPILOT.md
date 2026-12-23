@@ -160,12 +160,12 @@ scripts/autopilot-local worktree "Implement ..."   # isolated worktree from orig
 scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
 scripts/autopilot-local worktree --base 15 "..."   # stack on a parent PR/branch/job ref
 scripts/autopilot-local worktree --detach "..."    # background job, prints job id
-scripts/autopilot-local worktree --notify compact "..."   # text blocks + final only
-scripts/autopilot-local worktree --notify slim "..."      # final result only
-scripts/autopilot-local worktree --notify off "..."       # silence Telegram for this job
+scripts/autopilot-local worktree --notify compact "..."   # bot preset: text blocks + final
+scripts/autopilot-local worktree --notify slim "..."      # bot preset: final result only
+scripts/autopilot-local worktree --notify off "..."       # bot preset: no messages for this job
 scripts/autopilot-local job <job-id>               # show job status/phase/progress/session/report/result
 scripts/autopilot-local dispatch "..."             # default local worktree route
-scripts/autopilot-local dispatch --notify compact "..."   # text blocks + final only
+scripts/autopilot-local dispatch --notify compact "..."   # bot preset: text blocks + final
 scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
 scripts/autopilot-local dispatch --route queue --base 15 "..."  # stacked issue; base persisted in issue metadata
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
@@ -181,7 +181,7 @@ scripts/autopilot-local queue              # one approved+local issue, if any
 ```
 
 Defaults (model, agent, timeout, branch prefix, label names, dispatch
-settings, Telegram notification mode/credentials paths) come from
+settings, Telegram bot notification preset and fork pin) come from
 `autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
@@ -364,21 +364,24 @@ Isolated worktree and dispatch behaviour:
   with `Closes #N`, keeps `local-wip` while the PR is open, and releases it on
   no-op/blocked/failure.
 - `--detach` starts the same isolated run as a background process with a job
-  id; status/progress/log files live under `dispatch.job_root` (default
-  `.autopilot/jobs/`): `<id>.json` (structured phases, elapsed, last safe
-  action, notify mode, `session_id`, `report` path, PR URL, message, logs),
-  optional `<id>.events.jsonl` (phase transition events with
-  timestamps/elapsed) and `<id>.md` (concise human-readable report: phase
-  timeline, tool/command summary, tests/checks observed, changed files,
-  branch/worktree, PR URL, session id, raw log paths; local/gitignored). Poll
-  with `scripts/autopilot-local job <id>` (or `--json`) to get `status`,
-  `phase`, `elapsed_seconds`, `last_action`, `notify`, `session_id`, `report`,
-  `url`, `message`, `log`, `run_log`, `events_file`; no Telegram token is
-  exposed to repo scripts.
-- `--notify {full,compact,slim,off}` on `worktree`/`dispatch` selects
-  Telegram notifications for that job (persisted as `notify` in job state;
-  default `telegram.notifications`, default `full`). See
-  [Telegram notifications (live streaming)](#telegram-notifications-live-streaming).
+  id; status/journal/log files live under `dispatch.job_root` (default
+  `.autopilot/jobs/`): `<id>.json` (`schema: 1`, canonical `repo`, phases,
+  elapsed, last safe action, notify preset, `session_id`, `final_answer`,
+  `journal_final_written`/`final_seq`, `report` path, PR URL, message, logs),
+  `<id>.events.jsonl` (schema-1 normalized journal events with monotonic `seq`,
+  blocks/tools/steps/subagents/errors and exactly one `final`) and `<id>.md`
+  (concise human-readable report: phase timeline, tools, subagents,
+  tests/checks observed, changed files, branch/worktree, PR URL, session id,
+  raw log paths; local/gitignored). Poll with `scripts/autopilot-local job
+  <id>` (or `--json`) to get `status`, `phase`, `elapsed_seconds`,
+  `last_action`, `notify`, `session_id`, `final_answer`, `report`, `url`,
+  `message`, `log`, `run_log`, `events_file`; no Telegram token is exposed to
+  repo scripts or read by the runner.
+- `--notify {full,compact,slim,off}` on `worktree`/`dispatch` selects the bot
+  notification preset persisted as `notify` in job state (default
+  `telegram.notifications` or `AUTOPILOT_NOTIFY`/`AUTOPILOT_NOTIFY_MODE`,
+  default `full`). See
+  [Job journal (bot delivery contract)](#job-journal-bot-delivery-contract).
 - `dispatch` is the dispatcher entry point for interactive sessions; the
   generated orchestrator agent is instructed to keep the shared checkout
   read-only and call this command for formal tasks. Automatic issue creation
@@ -603,9 +606,21 @@ awake and online; missed events coalesce into one catch-up run.
 
 ## Telegram control (optional)
 
+**Current status (2026-12-23):** the Python runner no longer talks to Telegram
+and instead writes the durable job journal described below
+([`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md)). The Telegram bot consolidation plan
+(H-006 / issue #30) moves all Telegram rendering/transport/commands into a
+separate TypeScript fork of `grinev/opencode-telegram-bot`; that fork repo
+(`gfx73/opencode-telegram-bot`) is not created yet, so the existing setup
+script still installs upstream `@grinev/opencode-telegram-bot@0.31.0` and it
+will not consume the new journal until the fork milestones M0/M1 are completed.
+Job state/reports/events remain available via `scripts/autopilot-local job`
+meanwhile. Setup:
+
 `scripts/setup-telegram-bot.sh` configures
 [`grinev/opencode-telegram-bot`](https://github.com/grinev/opencode-telegram-bot)
-(v0.31.0, Node 26, OpenCode V2 service) for the local lane:
+(v0.31.0, Node 26, OpenCode V2 service) for the local lane (legacy bot; the
+script will be repointed to the fork install/wrapper in M4):
 
 1. Create a bot with @BotFather; get your numeric ID from @userinfobot. Put
    credentials in private files (never in the repo; mode 600):
@@ -642,8 +657,9 @@ Telegram-first dispatch (no manual GitHub issues/labels):
   `origin/main` on a new `local/*` branch and returns the draft PR link (or a
   clear `blocked`/`failed`/`timeout`/`noop` status). Use `--detach` for a
   background job, report the returned job id, and poll
-  `scripts/autopilot-local job <id>` for completion/PR URL; the bot process can
-  send the final status to Telegram without repo scripts handling tokens.
+  `scripts/autopilot-local job <id>` for completion/PR URL; the job journal
+  (`.autopilot/jobs/<id>.json` + `.events.jsonl` + `.md`) is what the bot fork
+  consumes, and repo scripts never handle Telegram tokens.
 - If the owner explicitly says "through GitHub" / "local queue", the dispatcher
   uses `--route queue` and creates the GitHub issue itself with `approved` +
   `local` (plus `research` when requested), then reports the issue URL. For
@@ -653,55 +669,60 @@ Telegram-first dispatch (no manual GitHub issues/labels):
   generated agents still cannot run `git push`/`gh pr create`, and the shared
   checkout stays clean because worktree tasks never touch it.
 
-### Telegram notifications (live streaming)
+### Job journal (bot delivery contract)
 
-Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) can
-report to Telegram. Live progress comes from the OpenCode v2 server event
-stream (the same source the interactive Telegram bot uses), so reasoning and
-assistant text blocks stream like the bot chat: a message is sent once when a
-block starts and edited in place on a progressive throttle (1s base, 2s after
-1 minute, 5s after 5 minutes, 10s after 15 minutes), with a final flush when
-the block ends. Modes are presets of feature flags selected with `--notify`
-(or config `telegram.notifications`, default `full`):
+Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) no
+longer send Telegram messages or read Telegram credentials. The runner emits a
+durable, sanitized journal under `dispatch.job_root` (default
+`.autopilot/jobs/`), defined in [`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md):
 
-| Mode | Behaviour |
+- `<id>.json` — atomic status/phase snapshot (`schema: 1`, canonical `repo`,
+  `notify`, `session_id`, `final_answer`, `journal_final_written`,
+  `final_seq`, report/log/event paths, PR/issue URL, last safe action).
+- `<id>.events.jsonl` — append-only normalized events with common envelope
+  `schema`, monotonic `seq`, stable `id`, `time`, `ts`, `job_id`, `kind`,
+  `session_id`/`subagent_id` where relevant and sanitized `data`.
+  Kinds: `phase`, `block_start`/`block_delta`/`block_snapshot`/`block_end`
+  (`text`/`reasoning`), `tool`, `step`, `subagent_start`/`subagent_end`,
+  `error`, and exactly one `final` per job.
+- `<id>.md` — local report (phase timeline, tools, subagents, tests/checks,
+  changed files, result). The bot only shows its path, never uploads files.
+
+Notification presets are persisted per job (`--notify full|compact|slim|off`,
+default `telegram.notifications`/`AUTOPILOT_NOTIFY`/`AUTOPILOT_NOTIFY_MODE`,
+default `full`) and rendered by the bot fork; the runner writes the same
+journal for every mode so CLI/launchd/offline inspection and catch-up remain
+possible:
+
+| Mode | Bot rendering |
 |---|---|
-| `full` | default: live reasoning blocks (expandable HTML quote), live assistant text blocks, grouped compact tool-call blocks (consecutive calls in one editable message, one line per call), and the single final result message |
-| `compact` | live assistant text blocks only (no reasoning, no tool-call blocks) + the final result; optional silent `⏳ still working…` heartbeat only after `telegram.heartbeat_seconds` (default 45s) of silence |
-| `slim` | only the single final result message (agent final answer/summary, PR/status link or error) |
-| `off` | no Telegram messages (silent/kill switch; job state/logs still record phases) |
-
-Notifications and silence: every intermediate/new message and every edit is
-sent with `disable_notification: true`; only the single final result message
-per job notifies normally. Failures, timeouts, blocked and noop outcomes are
-final and notify. The agent's final assistant text, if streamed in `full` or
-`compact`, stays silent; the runner's final result message is the one
-notifying message (status, elapsed, job id, summary, PR URL/error, log tail).
-In `slim` it is the only message and includes the useful final answer/summary
-plus the PR/status link or error. No double finals or double notifications.
+| `full` | live assistant text blocks, expandable reasoning quote (native entity, tail-windowed under 4096), grouped compact tool lines (subagent cards), one notifying final |
+| `compact` | live text blocks only + silent `⏳ still working…` heartbeat after `telegram.heartbeat_seconds` (default 45s) + final (no final answer) |
+| `slim` | only the single notifying final including `final_answer` |
+| `off` | nothing sent; journal/state/report still written |
 
 Streaming mechanics and safety:
 
-- Per-job serialized Telegram operation queue keeps sends/edits ordered; one
-  active reasoning or text block at a time (start → throttled edits → final
-  flush → next block). Consecutive tool calls are grouped into one editable
-  message; an intervening text/reasoning block closes the group.
-- Reasoning is sanitized (it may contain code/secrets) and rendered as
-  `<blockquote expandable>…</blockquote>` with HTML escaping, bounded and
-  tail-windowed to stay under Telegram's 4096-character limit. Text/tool
-  messages are sanitized/redacted/truncated safely under the same limit.
-- Tool events become compact human-readable lines such as `📖 read AGENTS.md`,
-  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`, `🔎 grep <pattern> <path>`,
-  `📝 write path (+N lines)`, `🤖 task: <description>` or a safe fallback
-  `🔧 <tool> <target>` (fields truncated to ~128 chars; edit/write line counts
-  come from metadata patches/content only). File contents, patches/diffs, tool
-  outputs, raw JSON inputs, provider metadata and prompts are never sent.
-- Synthetic/ignored text parts are dropped; delta and final-snapshot updates
-  are deduplicated; stream reconnects continue without duplicating blocks.
-- The v2 server events raw log is written to the local run log under
-  `.autopilot/logs/`; job JSON keeps a safe compact `last_action`, `step`,
-  `session_id`, and `report` path. Telegram API/rate-limit errors (429
-  `retry_after` retried) are handled gracefully and never fail the job.
+- Server events come from the OpenCode v2 HTTP/SSE API; `V2EventTranslator`
+  records root and child sessions (`session.created.parentID`, task tool
+  `metadata.sessionID`, nested parent/root/depth, small pending buffer for
+  late links) and emits child blocks/tools with `session_id`/`subagent_id`
+  plus `subagent_start`/`subagent_end`; child `session.execution.*` ends only
+  the subagent, never the root job. Headless auto-approval replies `once` to
+  `permission.asked` for root or known child sessions.
+- The CLI fallback (`opencode run --format json`, no reasoning deltas) emits
+  step/tool/completed-text/error events into the same journal.
+- Every journal string is sanitized (ANSI/control chars removed, BotFather/
+  GitHub/`sk-`/Bearer/key-value secrets redacted, registered server secrets
+  redacted) and capped; tool lines are compact safe metadata only (no file
+  contents, outputs, diffs, prompts or raw provider metadata); final
+  `log_lines` are max 3 × 160 chars; message/answer caps stay under 4096.
+- `job` JSON keeps a safe compact `last_action`, `step`, `session_id`,
+  `final_answer`, `events_file` and `report` path. Raw server events are
+  written to the local run log (redacted with known secrets). The runner has
+  no Bot API code, no Telegram token/chat credential resolution and no
+  `notifications.py` module; `telegram.token_file`/`chat_id_file` legacy config
+  keys are tolerated but ignored.
 
 OpenCode v2 server discovery/configuration: `opencode.transport` (`auto`
 default, `server`, `cli`), env overrides `AUTOPILOT_OPENCODE_URL` /
@@ -718,17 +739,9 @@ CLI streaming path (`opencode run --format json`; no reasoning deltas there);
 `once` to `permission.asked` for the job session (equivalent to `--auto`,
 without widening explicitly denied rules).
 
-Telegram credentials resolve from the environment first
-(`AUTOPILOT_TELEGRAM_BOT_TOKEN`, `AUTOPILOT_TELEGRAM_CHAT_ID`; also accepts
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`), then the private files used
-by setup (`~/.config/opencode/telegram-bot-token`,
-`~/.config/opencode/telegram-user-id`); override the paths in config with
-`telegram.token_file` / `telegram.chat_id_file`. Tokens and chat IDs are never
-printed, stored in job JSON, or logged. If credentials are missing or the
-network fails, notifications are skipped with a one-line warning and the job
-continues normally. In chat, the generated orchestrator translates owner
-wording: default is `full`, «тихо»/compact → `--notify compact`, «только
-финал»/slim → `--notify slim`, and silence/«выключи» → `--notify off`.
+In chat, the generated orchestrator translates owner wording: default is
+`full`, «тихо»/compact → `--notify compact`, «только финал»/slim →
+`--notify slim`, and silence/«выключи» → `--notify off`.
 
 ## Setting up a new project
 

@@ -135,20 +135,17 @@ prompt), the shared working tree is **read-only**:
   - owner asks "cloud" / "repo-assist": add `--route cloud` (issue with
     approved label only)
   - research routed to GitHub: add `--research` with `--route queue`
-  - Telegram notifications stream live from the OpenCode v2 server event
-    stream (config `telegram.notifications`, currently
-    `full`): live reasoning blocks (expandable quote),
-    live assistant text blocks, grouped compact tool-call lines, and one
-    silent-to-notifying final result message. Add `--notify full|compact|
-    slim|off` to `dispatch`/`worktree` (`full` is the default: reasoning +
-    text + grouped tools + final; `compact`: text blocks + final; `slim`:
-    final message only; `off`: silent). Intermediate messages/edits are
-    silent; only the final result notifies. Translate owner wording:
-    «тихо»/compact → `--notify compact`, «только финал»/slim →
-    `--notify slim`, silence/«выключи» → `--notify off`.
-    Notifications are skipped with a warning when Telegram credentials are
-    missing; never print, ask for, or store tokens/chat ids in chat or repo
-    files.
+  - Jobs emit a durable sanitized journal under `.autopilot/jobs/`
+    (`<id>.json`, `<id>.events.jsonl`, `<id>.md`) that the separate Telegram
+    bot fork renders; the runner never talks to Telegram or reads bot
+    credentials. Add `--notify full|compact|slim|off` to `dispatch`/`worktree`
+    to persist the preset for the bot (`full` is the default: reasoning +
+    text + grouped tools + final; `compact`: text blocks + heartbeat + final;
+    `slim`: final only with final answer; `off`: no bot messages). Current
+    default config `telegram.notifications` is `full`.
+    Translate owner wording: «тихо»/compact → `--notify compact`, «только
+    финал»/slim → `--notify slim`, silence/«выключи» → `--notify off`.
+    Never print, ask for, or store tokens/chat ids in chat or repo files.
 - Owner-requested merge (interactive only): when the owner explicitly asks in
   this chat to merge a specific PR (for example «мержи PR #16», `/merge 16`),
   run `scripts/autopilot-local merge <PR number|URL|branch|job id>` (add

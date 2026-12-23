@@ -3,6 +3,43 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Issue #30 M2: Python job journal emitter, child tracking, Telegram removal
+
+- Replaced `src/autopilot_lane/notifications.py` with
+  `src/autopilot_lane/job_events.py` (safe sanitization/redaction, compact tool
+  formatting, CLI fallback parser, durable `JobJournal` append writer:
+  schema 1, monotonic `seq`/stable `id`, resume after torn lines, file lock,
+  long-delta splitting, field caps, one `final`, `read_events`).
+- Runner now emits the full job journal (`.autopilot/jobs/<id>.json` with
+  `schema`/`repo`/`final_answer`/`journal_final_written`/`final_seq`,
+  `<id>.events.jsonl` with `phase`/`block_*`/`tool`/`step`/`subagent_*`/
+  `error`/`final`, and `<id>.md` including a `## Subagents` section) for all
+  modes; removed Bot API transport, credential resolution, notifier, HTML
+  rendering, progressive throttle and `telegram.token_file`/`chat_id_file`
+  config handling from Python (legacy keys tolerated/ignored). `--notify`
+  presets persist in job JSON for the bot fork; orchestration, queue,
+  dispatch, OpenCode server/CLI control, locks and owner-confirmed `merge`
+  unchanged. `opencode_server.py` now tracks child sessions via
+  `session.created.parentID` and task tool `metadata.sessionID` (nested
+  parent/root/depth, pending late links), labels child blocks/tools, emits
+  `subagent_start`/`subagent_end`, auto-approves child `permission.asked`
+  `once`, and ignores child errors for root failure.
+- Config adds fork pin/job/merge defaults (`telegram.bot_repo`, `bot_ref`,
+  `job_catchup_minutes`, `merge_confirmation`, `merge_timeout_minutes`,
+  `merge_poll_seconds`) and template variables; docs updated
+  (`docs/JOB_JOURNAL.md` contract + remaining fork milestones M0/M1/M3–M5,
+  `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `README.md`, H-006 note).
+  Tests: new `tests/test_job_events.py` (journal schema/seq/torn lines/delta
+  split/sanitization/config/CLI/runner journal + no-Telegram/no-network/
+  no-credential-read regression), updated `tests/test_opencode_server.py`
+  (child/subagent permissions/errors, journal integration, subagent report);
+  `tests/test_notifications.py` deleted. Checks: `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+- Not done here (blocked): M0 fork repo `gfx73/opencode-telegram-bot`
+  creation/CI/release tag and M1 fork TS modules/tests require creating/pushing
+  a separate repository, forbidden in task mode; legacy setup script/plist
+  still install upstream bot until M4.
+
 ## 2026-12-23 — Research: automatic branch deletion after PR merge
 
 - Researched GitHub's **Automatically delete head branches**
