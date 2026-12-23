@@ -71,16 +71,20 @@ shared across projects without one-off copies drifting apart.
   ops/launchd/<label_prefix>.telegram-bot.plist.template
 ```
 
-Shell scripts, plist templates, agent files, prompts, issue templates, and
-workflow `.md` files contain a `DO NOT EDIT` marker naming the upstream repo and
-pinned commit. Compiled artifacts (`.github/workflows/repo-assist.lock.yml`,
+All generated project files (shell scripts, plist templates, agent files,
+prompts, issue templates, and workflow `.md` files) carry a **static**
+`DO NOT EDIT` marker with no upstream commit SHA or framework version; the
+exact pin lives only in `autopilot.lock.json` (and `autopilot/VERSION`). Because
+the marker is static, generated hashes are deterministic and framework
+commit/version bumps do not churn unchanged generated files in consumer update
+PRs. Compiled artifacts (`.github/workflows/repo-assist.lock.yml`,
 `.github/aw/actions-lock.json`) are copied byte-for-byte from the upstream so
 the gh-aw hashes and compiled engine body stay identical everywhere. Workflow
-`.md` files therefore use a **static** generated marker (no per-commit SHA);
-the pinned SHA lives in `autopilot.lock.json` and in the other generated files.
-The workflow also pins an explicit daily cron (`23 4 * * *`) instead of gh-aw's
-fuzzy `schedule: daily`: fuzzy schedules are scattered per repository, which
-would make a recompile in a consumer differ from the upstream-compiled lock.
+`.md` files also use a static marker (no per-commit SHA) so the compiled lock
+stays portable. The workflow also pins an explicit daily cron (`23 4 * * *`)
+instead of gh-aw's fuzzy `schedule: daily`: fuzzy schedules are scattered per
+repository, which would make a recompile in a consumer differ from the
+upstream-compiled lock.
 
 ## Configuration — `autopilot.config.json`
 
@@ -235,8 +239,9 @@ it resolves `src/`.
    `autopilot.lock.json`; refuses to sync a tampered `autopilot/` (restore it
    or run `update`).
 4. Renders every expected file from the framework templates + config, applying
-   the generated header for its kind (script shebang, YAML frontmatter, HTML
-   comment, XML comment, issue-template body; verbatim for compiled artifacts).
+   the static generated marker for its kind (script shebang, YAML frontmatter,
+   HTML comment, XML comment, issue-template body; verbatim for compiled
+   artifacts). Headers never embed the upstream commit or version.
 5. Writes only changed files, `chmod 755` scripts, and rewrites the `generated`
    section of `autopilot.lock.json`.
 6. Prints the list of updated files and a one-line summary.
@@ -277,12 +282,19 @@ used; nothing secret is printed.
    vendored `autopilot/src` first on `PYTHONPATH`, so rendering uses the new
    framework code (new `{{UPPER_CASE}}` variables, templates, and generated
    files) rather than modules already imported from the old vendored copy in
-   this process. Then print changed `autopilot/` files, the working-tree
-   status, and next steps (review, check/tests, commit, draft PR). If this sync
-   fails, `update` exits with an error that says `autopilot/` and
-   `autopilot.lock.json` were updated and how to recover (fix the cause and run
-   `scripts/autopilot sync`, or restore both from git and re-run `update`).
-6. `--dry-run` resolves and diffs the target tree without writing anything.
+   this process. Then print a concise `update summary:` — upstream repo with
+   old→new commits and versions, a GitHub compare URL
+   (`https://github.com/<repo>/compare/<old>...<new>`) when both commits are
+   known, counts of vendored vs generated files changed
+   (added/changed/removed), and a capped list of changed paths — followed by a
+   capped working-tree status and next steps (review, check/tests, commit,
+   draft PR). If this sync fails, `update` exits with an error that says
+   `autopilot/` and `autopilot.lock.json` were updated and how to recover (fix
+   the cause and run `scripts/autopilot sync`, or restore both from git and
+   re-run `update`).
+6. `--dry-run` resolves and diffs the target tree without writing anything and
+   prints the same summary fields for vendored changes (generated counts are
+   reported as not computed since sync does not run).
 7. If the lock already pins the target commit, prints `already up to date` and
    still runs `sync` in the same fresh-process way (repairs generated drift).
 
@@ -358,9 +370,12 @@ In `gfx73/autopilot`:
 - `test_sync.py` — temp-dir tests for vendoring/update (`--source`, fake `gh`
   remote path, `--dry-run`, `--no-sync`, fresh-process sync after an update
   adds a new template variable/generated file, sync-failure recovery guidance,
-  already-up-to-date drift repair), self-hosted sync, generated headers,
-  config validation, runner config/render integration, drift detection (stale
-  or missing files, tampered vendored tree, missing lock entry), wrapper CLI.
+  already-up-to-date drift repair, concise update summary with compare
+  URL/counts/capped path list), static generated headers (no commit/version)
+  and version-only updates not churning generated files/hashes, self-hosted
+  sync, config validation, runner config/render integration, drift detection
+  (stale or missing files, tampered vendored tree, missing lock entry), wrapper
+  CLI.
 - `test_local_runner.py` — runner tests against a temp git repo with fake
   `opencode`/`gh` binaries (claim, commit, push, draft PR, no-op cleanup,
   failure handling, unapproved rejection, queue, doctor, lock behavior,

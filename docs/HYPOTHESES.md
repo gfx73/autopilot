@@ -77,6 +77,28 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   still to be confirmed.
 - **Decision:** pending live verification.
 
+### H-004 — Static generated headers eliminate mechanical update churn
+- **Status:** validated
+- **Why it matters:** embedding the upstream commit/version in every generated
+  file's `DO NOT EDIT` header made consumer `scripts/autopilot update` PRs
+  touch dozens of files even when generated content was unchanged.
+- **Hypothesis:** moving the pin exclusively to `autopilot.lock.json` and using
+  a static marker (no commit/version) for all generated files keeps lock
+  hashing deterministic and makes version-only or framework-commit-only
+  updates leave generated files untouched, while template changes still
+  regenerate only affected files.
+- **Method:** `GENERATED_HEADER` static marker in `src/autopilot_lane/sync.py`;
+  regression tests in `tests/test_sync.py`
+  (`test_generated_headers_are_static_and_contain_no_commit_or_version`,
+  `test_version_only_bump_does_not_churn_generated_files`, update summary
+  compare URL/counts/capped-list tests, self-hosted static header check).
+- **Result:** validated (2026-12-23): a version-only upstream bump reports
+  `generated files changed: 0` and identical generated files/hashes; a template
+  edit updates only that generated file; `sync`/`check`/`update` remain
+  deterministic and all tests pass offline.
+- **Decision:** adopt static headers for all generated files; compile the
+  upstream pin only in `autopilot.lock.json`.
+
 ## Active hypotheses
 
 (none beyond the above)
