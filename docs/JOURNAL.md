@@ -3,6 +3,12 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Centralize default Telegram bot fork pin
+
+- Added `DEFAULT_TELEGRAM_BOT_REPO` / `DEFAULT_TELEGRAM_BOT_REF` constants in `src/autopilot_lane/config.py` and reused them in `DEFAULT_CONFIG`, config validation fallbacks, and `template_variables`, so the default fork pin has a single literal in code.
+- Updated `tests/test_sync.py`, `tests/test_job_events.py`, and `tests/test_telegram_setup.py` to assert against the constants instead of repeating the tag/repo literals, and added a regression test that the self-hosted `autopilot.config.json` pin matches the defaults.
+- Verified: `scripts/autopilot check`, `PYTHONPATH=src python3 -m unittest discover -s tests -v`. No behaviour change; docs still name the current pinned tag in prose.
+
 ## 2026-12-23 — Bump default Telegram bot pin to v0.31.0-autopilot.3
 
 - Raised the default `telegram.bot_ref` from `v0.31.0-autopilot.1` to `v0.31.0-autopilot.3` (fork release auto-published after PR #7): updated `autopilot.config.json`, `src/autopilot_lane/config.py` (defaults, validation fallback, template variables), synced `scripts/setup-telegram-bot.sh`, test expectations, and current-default docs (`AGENTS.md`, `README.md`, `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `docs/JOB_JOURNAL.md`); left historical journal/research/hypotheses entries and the “since `v0.31.0-autopilot.1`” note unchanged. Bumped `VERSION` to `0.5.7`.

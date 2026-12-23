@@ -9,7 +9,14 @@ from pathlib import Path
 from unittest import mock
 
 from autopilot_lane import sync as sync_mod
-from autopilot_lane.config import ConfigError, load_config, render_template, template_variables
+from autopilot_lane.config import (
+    ConfigError,
+    DEFAULT_TELEGRAM_BOT_REF,
+    DEFAULT_TELEGRAM_BOT_REPO,
+    load_config,
+    render_template,
+    template_variables,
+)
 from autopilot_lane.local_runner import LocalRunner, RunnerError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -300,8 +307,8 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn("create autopilot-upstream", setup_labels)
 
         setup_bot = (self.consumer / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8")
-        self.assertIn("BOT_REPO='gfx73/opencode-telegram-bot'", setup_bot)
-        self.assertIn("BOT_REF='v0.31.0-autopilot.3'", setup_bot)
+        self.assertIn(f"BOT_REPO='{DEFAULT_TELEGRAM_BOT_REPO}'", setup_bot)
+        self.assertIn(f"BOT_REF='{DEFAULT_TELEGRAM_BOT_REF}'", setup_bot)
         self.assertIn("PROJECTS_ROOT='~/opencode'", setup_bot)
         self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"full\"", setup_bot)
         self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"45.0\"", setup_bot)
@@ -393,8 +400,8 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["DISPATCH_DEFAULT_ROUTE"], "local")
         self.assertEqual(variables["DISPATCH_WORKTREE_ROOT"], ".autopilot/worktrees")
         self.assertEqual(variables["DISPATCH_AUTO_ISSUE"], "true")
-        self.assertEqual(variables["TELEGRAM_BOT_REPO"], "gfx73/opencode-telegram-bot")
-        self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.3")
+        self.assertEqual(variables["TELEGRAM_BOT_REPO"], DEFAULT_TELEGRAM_BOT_REPO)
+        self.assertEqual(variables["TELEGRAM_BOT_REF"], DEFAULT_TELEGRAM_BOT_REF)
         self.assertEqual(variables["TELEGRAM_HEARTBEAT_SECONDS"], "45.0")
         self.assertEqual(variables["TELEGRAM_JOB_CATCHUP_MINUTES"], "60")
         self.assertEqual(variables["TELEGRAM_MERGE_CONFIRMATION"], "true")
@@ -420,8 +427,8 @@ class VendorAndSyncTests(SyncTestBase):
         cfg = load_config(self.consumer)
         self.assertNotIn("token_file", cfg["telegram"])
         self.assertNotIn("chat_id_file", cfg["telegram"])
-        self.assertEqual(cfg["telegram"]["bot_repo"], "gfx73/opencode-telegram-bot")
-        self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.3")
+        self.assertEqual(cfg["telegram"]["bot_repo"], DEFAULT_TELEGRAM_BOT_REPO)
+        self.assertEqual(cfg["telegram"]["bot_ref"], DEFAULT_TELEGRAM_BOT_REF)
 
         # Invalid fork pin/bot settings are rejected with clear field messages.
         self.write_config(
@@ -589,6 +596,13 @@ class DriftDetectionTests(SyncTestBase):
         self.assertIn("dispatch.worktree_root", message)
         self.assertIn("dispatch.worktree_ttl_hours", message)
         self.assertIn("dispatch.auto_issue", message)
+
+
+class DefaultBotPinTests(unittest.TestCase):
+    def test_self_hosted_config_matches_default_fork_pin(self) -> None:
+        cfg = load_config(ROOT)
+        self.assertEqual(cfg["telegram"]["bot_repo"], DEFAULT_TELEGRAM_BOT_REPO)
+        self.assertEqual(cfg["telegram"]["bot_ref"], DEFAULT_TELEGRAM_BOT_REF)
 
 
 class AgentProfileTests(SyncTestBase):

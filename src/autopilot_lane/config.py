@@ -39,6 +39,9 @@ DEFAULT_LAYOUT: dict[str, str] = {
     "issue_templates": ".github/ISSUE_TEMPLATE",
 }
 
+DEFAULT_TELEGRAM_BOT_REPO = "gfx73/opencode-telegram-bot"
+DEFAULT_TELEGRAM_BOT_REF = "v0.31.0-autopilot.3"
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
     "project": {"name": "", "slug": ""},
@@ -91,8 +94,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "scheduled_timeout_minutes": 180,
         "notifications": DEFAULT_NOTIFY_MODE,
         "heartbeat_seconds": DEFAULT_HEARTBEAT_SECONDS,
-        "bot_repo": "gfx73/opencode-telegram-bot",
-        "bot_ref": "v0.31.0-autopilot.3",
+        "bot_repo": DEFAULT_TELEGRAM_BOT_REPO,
+        "bot_ref": DEFAULT_TELEGRAM_BOT_REF,
         "job_catchup_minutes": 60,
         "merge_confirmation": True,
         "merge_timeout_minutes": 25,
@@ -230,10 +233,10 @@ def validate_config(cfg: dict[str, Any]) -> None:
         value = telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             problems.append("telegram.heartbeat_seconds must be a positive number")
-        bot_repo = telegram.get("bot_repo", "gfx73/opencode-telegram-bot")
+        bot_repo = telegram.get("bot_repo", DEFAULT_TELEGRAM_BOT_REPO)
         if not isinstance(bot_repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", bot_repo or ""):
             problems.append("telegram.bot_repo must look like OWNER/REPO")
-        bot_ref = telegram.get("bot_ref", "v0.31.0-autopilot.3")
+        bot_ref = telegram.get("bot_ref", DEFAULT_TELEGRAM_BOT_REF)
         if not isinstance(bot_ref, str) or not re.fullmatch(r"[A-Za-z0-9._/@+-]+", bot_ref or ""):
             problems.append(
                 "telegram.bot_ref must be a non-empty ref without whitespace/control characters "
@@ -430,8 +433,8 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "TELEGRAM_TASK_LIMIT": str(telegram.get("task_limit", 10)),
         "TELEGRAM_SCHEDULED_TIMEOUT_MINUTES": str(telegram.get("scheduled_timeout_minutes", 180)),
         "TELEGRAM_NOTIFICATIONS": str(telegram.get("notifications", DEFAULT_NOTIFY_MODE)),
-        "TELEGRAM_BOT_REPO": str(telegram.get("bot_repo", "gfx73/opencode-telegram-bot")),
-        "TELEGRAM_BOT_REF": str(telegram.get("bot_ref", "v0.31.0-autopilot.3")),
+        "TELEGRAM_BOT_REPO": str(telegram.get("bot_repo", DEFAULT_TELEGRAM_BOT_REPO)),
+        "TELEGRAM_BOT_REF": str(telegram.get("bot_ref", DEFAULT_TELEGRAM_BOT_REF)),
         "TELEGRAM_HEARTBEAT_SECONDS": str(telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)),
         "TELEGRAM_JOB_CATCHUP_MINUTES": str(telegram.get("job_catchup_minutes", 60)),
         "TELEGRAM_MERGE_CONFIRMATION": "true" if telegram.get("merge_confirmation", True) else "false",
