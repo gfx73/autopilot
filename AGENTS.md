@@ -174,6 +174,19 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   interactive capabilities. These are guardrails, not a security sandbox (shell
   runs with user authority; do not put secrets in the repo). The runner
   enforces branch, push, and PR ownership independently.
+- Task sessions on the local OpenCode v2 server carry optional generic
+  `sessionUi` metadata (`{"sessionUi":{"origin"?: "ses_...",
+  "interactive"?: false, "tags"?: [...]}}`, validated with
+  unknown/invalid fields ignored; see `docs/AUTOPILOT.md`). Issue tasks get
+  `Issue #N: <title>` and `["queue","issue:N"(+"research")]` tags; direct
+  worktree tasks get `Task:`/`Research:` titles and `["cli"(+"research")]`
+  tags. `dispatch --route queue` records `OPENCODE_SESSION_ID` as
+  `origin_session_id` in the issue marker next to `base`; after finalizing an
+  issue task with an origin marker, the runner best-effort posts a synthetic
+  `Issue #N <status>: <PR URL | no changes | error>` message to the local
+  OpenCode API (`resume` from validated `dispatch.notify_origin_resume`, default
+  false). Failures are logged sanitized and never fail the task; direct CLI
+  runs never notify.
 - Owner-confirmed interactive merge: only when the owner explicitly asks in
   chat to merge a specific PR may the interactive `autopilot` agent run
   `scripts/autopilot-local merge <PR number|URL|branch|job id>` (`--base`,

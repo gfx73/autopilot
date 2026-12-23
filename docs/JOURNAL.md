@@ -3,6 +3,55 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-24 — Issue #38: sessionUi metadata, session titles, issue origin marker, synthetic notification
+
+- Added the optional generic OpenCode session metadata contract namespace
+  `sessionUi` (`{"sessionUi": {"origin"?: "ses_...", "interactive"?: false,
+  "tags"?: [...]}}`) in `src/autopilot_lane/opencode_server.py` with
+  untrusted-input validation (`sanitize_session_metadata`: valid short session
+  ids, boolean interactive, at most 8 unique tags of 32 chars without control
+  characters; unknown/invalid fields ignored, empty metadata omitted as an
+  ordinary session). Extended `OpenCodeV2Client.create_session(metadata=...)`
+  to send validated `metadata` on `POST /api/session`, added
+  `send_synthetic(session_id, text, *, metadata=None, delivery=None,
+  resume=None)` for `POST /api/session/{id}/synthetic` with only provided
+  fields, and extended `run_server_agent(..., title=None, metadata=None)` to
+  forward them; server errors stay sanitized.
+- Runner (`src/autopilot_lane/local_runner.py`): task sessions on the server
+  path now set titles and metadata. Issue-driven tasks (`worktree --issue N`,
+  `task N`/queue) parse the issue `autopilot-meta` marker for both `base` and
+  optional `origin_session_id` (unknown/invalid origin ignored, marker stripped
+  from prompt) and create a session titled `Issue #N: <issue title>` with tags
+  `["queue","issue:N"]` (+ `research`). Direct worktree tasks get
+  `Task: <first line>` / `Research: <first line>` titles, tags `["cli"]`
+  (+ `research`), and no origin. CLI fallback (`opencode run`) ignores
+  title/metadata unchanged. `dispatch --route queue` captures a valid
+  `OPENCODE_SESSION_ID` into the issue marker as `origin_session_id` next to
+  `base` (cloud issues never store it). After finalizing an issue task with an
+  origin marker (PR URL, noop, blocked, failure, timeout), the runner
+  best-effort calls local `send_synthetic` via the same
+  `resolve_server_config` discovery with `Issue #N <status>: <PR URL | no
+  changes | error>` and `resume` from new config `dispatch.notify_origin_resume`
+  (boolean default `false`, validated in `config.py`); missing server/send
+  failures are logged sanitized and never fail the task, and direct/non-origin
+  runs never notify.
+- Tests: `tests/test_opencode_server.py` adds metadata sanitizer limits, create
+  body/omission, synthetic request bodies and sanitized errors, `run_server_agent`
+  forwarding, plus server integration coverage for issue title/metadata/origin
+  notification, research tags, direct Task/Research metadata without origin,
+  noop/blocked/failure notifications and graceful synthetic failures;
+  `tests/test_local_runner.py` adds marker roundtrip with base+origin, invalid
+  origin/base handling, queue dispatch origin env marker (base-only/invalid/
+  cloud cases) and CLI fallback with origin marker skipping notification
+  gracefully; `tests/test_sync.py` validates `dispatch.notify_origin_resume`
+  default/false/bool/invalid. Docs updated: `docs/AUTOPILOT.md` (contract,
+  titles, marker, synthetic behavior), `docs/FRAMEWORK.md`, `AGENTS.md`,
+  `autopilot.config.json` example key.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (273 tests OK). No
+  `.github/workflows/`, VISION/ROADMAP, vendored `autopilot/`, or generated-file
+  hand edits.
+
 ## 2026-12-23 — Centralize default Telegram bot fork pin
 
 - Added `DEFAULT_TELEGRAM_BOT_REPO` / `DEFAULT_TELEGRAM_BOT_REF` constants in `src/autopilot_lane/config.py` and reused them in `DEFAULT_CONFIG`, config validation fallbacks, and `template_variables`, so the default fork pin has a single literal in code.

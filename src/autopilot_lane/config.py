@@ -86,6 +86,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "job_root": ".autopilot/jobs",
         "worktree_ttl_hours": 72,
         "auto_issue": True,
+        "notify_origin_resume": False,
     },
     "telegram": {
         "projects_root": "~/opencode",
@@ -221,6 +222,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
             problems.append("dispatch.worktree_ttl_hours must be a non-negative number")
         if not isinstance(dispatch.get("auto_issue", True), bool):
             problems.append("dispatch.auto_issue must be true or false")
+        if not isinstance(dispatch.get("notify_origin_resume", False), bool):
+            problems.append("dispatch.notify_origin_resume must be true or false")
     telegram = cfg.get("telegram")
     if telegram is not None and not isinstance(telegram, dict):
         problems.append("telegram must be an object")

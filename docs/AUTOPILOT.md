@@ -268,6 +268,39 @@ Modes:
 | `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
 
+### Session metadata, titles, and origin notifications
+
+Runner-created task sessions on the local OpenCode v2 server carry an optional
+generic metadata contract under the `sessionUi` namespace:
+
+```json
+{"sessionUi": {"origin"?: "ses_...", "interactive"?: false,
+               "tags"?: ["queue", "issue:16", "research", "cli"]}}
+```
+
+Metadata is untrusted: `origin` must be a valid short `ses_...` session id,
+`interactive` a boolean, and `tags` an array of unique short strings (at most
+8 tags, 32 chars each, no control characters). Unknown fields/namespaces and
+invalid values are ignored; omitted/invalid metadata creates an ordinary
+session. Issue-driven tasks (`worktree --issue N` / `task N`) get the title
+`Issue #N: <issue title>` (truncated) and tags `["queue", "issue:N"]` (+
+`"research"` when the issue has the research label or `--research` is passed);
+direct `worktree` runs get
+`Task: <first line>` or `Research: <first line>` and tags `["cli"]` (+
+`"research"` with `--research`). Only issue tasks created by
+`dispatch --route queue` carry an `origin` (`OPENCODE_SESSION_ID` captured into
+the issue's `autopilot-meta` marker, alongside `base` when present; absent or
+invalid origin ids are ignored and the marker is always stripped from the
+prompt). The CLI fallback (`opencode run`) ignores metadata/titles.
+
+After finalizing an issue-driven task with an origin marker (PR opened, no-op,
+blocked, failure, or timeout), the runner best-effort sends a concise synthetic
+message to the originating local session via `POST /api/session/{origin}/synthetic`
+(`Issue #N <status>: <PR URL | no changes | error>`) using the same local server
+discovery/`resolve_server_config` as task execution. `dispatch.notify_origin_resume`
+(boolean, default `false`) is passed as `resume`. Discovery/send failures are
+logged sanitized and never fail the task; direct CLI runs never notify.
+
 ### Stacked task bases (`--base`)
 
 `worktree`, `dispatch` (local and queue routes), and `task` accept
@@ -290,8 +323,10 @@ Modes:
   `local-wip` released, log written).
 - `dispatch --route queue --base REF` persists the reference in the created
   issue as a machine-readable HTML-comment marker
-  (`<!-- autopilot-meta {"base":"..."} -->`, hyphen-escaped JSON). The runner
-  parses it at execution time (the base may not exist when the issue is
+  (`<!-- autopilot-meta {"base":"..."} -->`, hyphen-escaped JSON). The same
+  marker also stores `origin_session_id` (`OPENCODE_SESSION_ID`) for queue
+  dispatch when available; unknown/invalid origin values are ignored. The
+  runner parses it at execution time (the base may not exist when the issue is
   created — the queue is serial and oldest-issue-first, so the parent task
   finishes first) and strips the marker from the issue body shown to the agent.
   `queue` and `worktree --issue` both honor the marker; an explicit `--base`

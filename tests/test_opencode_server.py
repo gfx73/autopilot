@@ -12,18 +12,20 @@ from pathlib import Path
 from unittest import mock
 
 from autopilot_lane.job_events import JOURNAL_SCHEMA, read_events
-from autopilot_lane.local_runner import LocalRunner, main
+from autopilot_lane.local_runner import LocalRunner, encode_issue_metadata, main
 from autopilot_lane.opencode_server import (
     DEFAULT_SERVER_URL,
     OpenCodeServerError,
     OpenCodeV2Client,
     ServerConfig,
     V2EventTranslator,
+    is_valid_session_id,
     parse_model_ref,
     parse_sse_lines,
     resolve_server_config,
     resolve_transport,
     run_server_agent,
+    sanitize_session_metadata,
 )
 
 
@@ -265,6 +267,158 @@ class SseAndClientTests(unittest.TestCase):
         responses.append(urllib.error.URLError("boom http://127.0.0.1:49374"))
         with self.assertRaises(OpenCodeServerError) as ctx:
             client.health()
+        self.assertNotIn("SECRET_SERVER_PASSWORD", str(ctx.exception))
+
+    def test_session_metadata_contract_is_validated_and_sent(self) -> None:
+        self.assertTrue(is_valid_session_id("ses_abc123"))
+        for bad in ("", "ses_", "abc", "ses_bad id", "ses_x\ny", "ses_" + "a" * 65, 123, None):
+            self.assertFalse(is_valid_session_id(bad), bad)
+
+        self.assertEqual(sanitize_session_metadata(None), {})
+        self.assertEqual(sanitize_session_metadata("nope"), {})
+        self.assertEqual(sanitize_session_metadata({"unknown": {"x": 1}}), {})
+        self.assertEqual(sanitize_session_metadata({"sessionUi": "bad"}), {})
+        self.assertEqual(
+            sanitize_session_metadata({"sessionUi": {"origin": "bad", "interactive": "no", "tags": "x"}}),
+            {},
+        )
+        tags = [f"t{i}" for i in range(12)]
+        cleaned = sanitize_session_metadata({
+            "sessionUi": {
+                "origin": "ses_origin_1",
+                "interactive": True,
+                "tags": ["ok", "ok", "", "bad\x07tag", "x" * 33, "x" * 32, *tags],
+                "unknown": "ignored",
+            },
+            "other": {"keep": False},
+        })
+        self.assertEqual(cleaned["sessionUi"]["origin"], "ses_origin_1")
+        self.assertIs(cleaned["sessionUi"]["interactive"], True)
+        self.assertEqual(
+            cleaned["sessionUi"]["tags"],
+            ["ok", "x" * 32, "t0", "t1", "t2", "t3", "t4", "t5"],
+        )
+        self.assertNotIn("unknown", cleaned["sessionUi"])
+        self.assertNotIn("other", cleaned)
+
+        calls: list[dict] = []
+        responses: list[object] = []
+
+        def fake_urlopen(request, timeout=None):
+            calls.append({
+                "method": request.get_method(),
+                "url": request.full_url,
+                "body": json.loads(request.data.decode("utf-8")) if request.data else None,
+            })
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        client = OpenCodeV2Client(
+            ServerConfig(url="http://127.0.0.1:49374", password="SECRET_SERVER_PASSWORD"),
+            urlopen=fake_urlopen,
+            timeout=3.0,
+        )
+        responses.append(FakeResponse(json.dumps({"data": {"id": "ses_abc"}}).encode()))
+        self.assertEqual(
+            client.create_session(
+                "/tmp/wt",
+                title="Task: demo",
+                metadata={
+                    "sessionUi": {
+                        "origin": "ses_origin_1",
+                        "interactive": False,
+                        "tags": ["queue", "issue:16", "research", "queue", "bad\x07"],
+                    },
+                    "ignored": {"secret": "x"},
+                },
+            ),
+            "ses_abc",
+        )
+        create_body = calls[-1]["body"]
+        self.assertEqual(create_body["title"], "Task: demo")
+        self.assertEqual(
+            create_body["metadata"],
+            {"sessionUi": {
+                "origin": "ses_origin_1",
+                "interactive": False,
+                "tags": ["queue", "issue:16", "research"],
+            }},
+        )
+        self.assertNotIn("SECRET_SERVER_PASSWORD", json.dumps(calls))
+
+        # Invalid/empty metadata is omitted (ordinary session).
+        responses.append(FakeResponse(json.dumps({"data": {"id": "ses_plain"}}).encode()))
+        self.assertEqual(
+            client.create_session(
+                "/tmp/wt",
+                metadata={"sessionUi": {"origin": "bad id", "tags": ["bad\x01"]}},
+            ),
+            "ses_plain",
+        )
+        self.assertNotIn("metadata", calls[-1]["body"])
+
+        # Synthetic sends only the fields that were provided.
+        responses.append(FakeResponse(json.dumps({"data": {"id": "syn_1"}}).encode()))
+        self.assertEqual(client.send_synthetic("ses_abc", "hello"), {"id": "syn_1"})
+        self.assertEqual(calls[-1]["url"], "http://127.0.0.1:49374/api/session/ses_abc/synthetic")
+        self.assertEqual(calls[-1]["body"], {"text": "hello"})
+
+        responses.append(FakeResponse(b""))
+        client.send_synthetic(
+            "ses_abc",
+            "done",
+            metadata={"sessionUi": {"tags": ["cli"], "interactive": False}},
+            delivery="queue",
+            resume=True,
+        )
+        self.assertEqual(
+            calls[-1]["body"],
+            {
+                "text": "done",
+                "metadata": {"sessionUi": {"tags": ["cli"], "interactive": False}},
+                "delivery": "queue",
+                "resume": True,
+            },
+        )
+        self.assertEqual(calls[-1]["url"], "http://127.0.0.1:49374/api/session/ses_abc/synthetic")
+
+        responses.append(FakeResponse(b""))
+        client.send_synthetic("ses_abc", "no fields", resume=False)
+        self.assertEqual(calls[-1]["body"], {"text": "no fields", "resume": False})
+
+    def test_send_synthetic_errors_are_sanitized(self) -> None:
+        responses: list[object] = [
+            urllib.error.HTTPError(
+                "http://127.0.0.1:49374/api/session/ses_abc/synthetic",
+                500,
+                "boom",
+                {},
+                io.BytesIO(json.dumps({
+                    "message": "synthetic failed SECRET_SERVER_PASSWORD",
+                }).encode()),
+            ),
+            urllib.error.URLError("down SECRET_SERVER_PASSWORD"),
+        ]
+
+        def fake_urlopen(request, timeout=None):
+            item = responses.pop(0)
+            raise item
+
+        client = OpenCodeV2Client(
+            ServerConfig(url="http://127.0.0.1:49374", password="SECRET_SERVER_PASSWORD"),
+            urlopen=fake_urlopen,
+        )
+        with self.assertRaises(OpenCodeServerError) as ctx:
+            client.send_synthetic("ses_abc", "hello")
+        message = str(ctx.exception)
+        self.assertIn("HTTP 500", message)
+        self.assertNotIn("SECRET_SERVER_PASSWORD", message)
+
+        with self.assertRaises(OpenCodeServerError) as ctx:
+            client.send_synthetic("ses_abc", "hello")
+        self.assertIn("request failed", str(ctx.exception))
         self.assertNotIn("SECRET_SERVER_PASSWORD", str(ctx.exception))
 
     def test_client_stream_events_parses_sse_and_closes(self) -> None:
@@ -1061,11 +1215,13 @@ class V2ChildSessionTests(unittest.TestCase):
 class FakeServerClient:
     def __init__(self, *, events: list[dict] | None = None, mode: str = "changed",
                  hang: bool = False, fail_create: bool = False,
+                 fail_synthetic: bool = False,
                  secrets: tuple[str, ...] = ()) -> None:
         self.events = events if events is not None else []
         self.mode = mode
         self.hang = hang
         self.fail_create = fail_create
+        self.fail_synthetic = fail_synthetic
         self.created: dict | None = None
         self.prompt_text: str | None = None
         self.interrupted = False
@@ -1074,6 +1230,8 @@ class FakeServerClient:
         self.secrets = tuple(secrets)
         self.directory: Path | None = None
         self.session_info: dict = {}
+        self.synthetics: list[dict] = []
+        self.synthetic_attempts = 0
 
     def get_session(self, session_id: str) -> dict:
         return dict(self.session_info)
@@ -1082,7 +1240,8 @@ class FakeServerClient:
         self.health_called += 1
         return {"version": "2.2.5-fake", "pid": 1}
 
-    def create_session(self, directory, *, agent=None, model=None, title=None, permissions=None) -> str:
+    def create_session(self, directory, *, agent=None, model=None, title=None,
+                       permissions=None, metadata=None) -> str:
         if self.fail_create:
             raise OpenCodeServerError("create failed")
         self.created = {
@@ -1091,9 +1250,24 @@ class FakeServerClient:
             "model": model,
             "title": title,
             "permissions": permissions,
+            "metadata": metadata,
         }
         self.directory = Path(directory)
         return "ses_fake_123"
+
+    def send_synthetic(self, session_id: str, text: str, *, metadata=None,
+                       delivery=None, resume=None) -> dict:
+        self.synthetic_attempts += 1
+        if self.fail_synthetic:
+            raise OpenCodeServerError("synthetic failed SIMULATED_SECRET")
+        self.synthetics.append({
+            "session_id": session_id,
+            "text": text,
+            "metadata": metadata,
+            "delivery": delivery,
+            "resume": resume,
+        })
+        return {"id": "synthetic_1"}
 
     def stream_events(self, stop_event=None):
         yield {"id": "e0", "type": "server.connected", "data": {}}
@@ -1255,6 +1429,7 @@ class RunServerAgentTests(unittest.TestCase):
         self.assertEqual(client.created["directory"], str(self.worktree))
         self.assertEqual(client.created["agent"], "autopilot")
         self.assertEqual(client.created["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertIsNone(client.created["metadata"])
         self.assertEqual(client.permissions, [("ses_fake_123", "perm_1", "once")])
         self.assertTrue(any(event["kind"] == "reasoning_delta" for event in safe_events))
         self.assertTrue(any(event["kind"] == "text_end" and event["text"] == "Final answer text" for event in safe_events))
@@ -1262,6 +1437,21 @@ class RunServerAgentTests(unittest.TestCase):
         self.assertTrue(any(event["kind"] == "idle" for event in safe_events))
         self.assertTrue(raw_events)
         self.assertGreaterEqual(ticks[0], 1)
+
+    def test_run_server_agent_forwards_title_and_metadata(self) -> None:
+        client = FakeServerClient(events=server_events())
+        metadata = {"sessionUi": {"interactive": False, "tags": ["cli"]}}
+        result = run_server_agent(
+            client,
+            directory=str(self.worktree),
+            prompt="Do the task",
+            title="Task: Do the task",
+            metadata=metadata,
+            timeout_seconds=5.0,
+        )
+        self.assertEqual(result.outcome, "succeeded")
+        self.assertEqual(client.created["title"], "Task: Do the task")
+        self.assertEqual(client.created["metadata"], metadata)
 
     def test_run_server_agent_failure_reports_sanitized_error(self) -> None:
         client = FakeServerClient(events=server_events(fail=True))
@@ -1442,12 +1632,19 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         self.fake_gh = self.bin_dir / "gh"
         self.fake_gh.write_text(
             "#!/usr/bin/env python3\n"
-            "import sys\n"
+            "import json, os, sys\n"
             "args = sys.argv[1:]\n"
             "if args[:2] == ['pr', 'create']:\n"
             "    print('https://example.test/pull/77')\n"
             "elif args[:2] == ['issue', 'view']:\n"
-            "    print('{}')\n"
+            "    labels = json.loads(os.environ.get('FAKE_ISSUE_LABELS', '[\"approved\", \"local\"]'))\n"
+            "    print(json.dumps({'number': int(args[2]),\n"
+            "        'title': os.environ.get('FAKE_ISSUE_TITLE', 'Add widget tests'),\n"
+            "        'body': os.environ.get('FAKE_ISSUE_BODY', 'Add tests for the widget.'),\n"
+            "        'labels': [{'name': name} for name in labels], 'comments': [], 'state': 'OPEN'}))\n"
+            "elif args[:2] == ['issue', 'list']:\n"
+            "    print(json.dumps([{'number': 7, 'title': os.environ.get('FAKE_ISSUE_TITLE', 'Add widget tests'),\n"
+            "        'labels': [{'name': 'approved'}, {'name': 'local'}]}]))\n"
             "elif args[:2] in (['issue', 'edit'], ['issue', 'comment']):\n"
             "    print('')\n"
             "elif args[:2] == ['auth', 'status']:\n"
@@ -1496,6 +1693,7 @@ class RunnerServerIntegrationTests(unittest.TestCase):
             "AUTOPILOT_TELEGRAM_CHAT_ID": "",
             "TELEGRAM_BOT_TOKEN": "",
             "TELEGRAM_ALLOWED_USER_ID": "",
+            "OPENCODE_SESSION_ID": "",
             **extra,
         }
 
@@ -1808,6 +2006,240 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         self.assertIn("child boom", report)
         self.assertIn("📖 read b/child.py", report)
         self.assertNotIn("CHILD_SECRET", report)
+
+    def test_server_worktree_issue_sets_title_metadata_and_notifies_origin(self) -> None:
+        marker = encode_issue_metadata({"origin_session_id": "ses_origin_1"})
+        body = f"Implement widget tests.\n\n{marker}\n"
+        client = FakeServerClient(events=server_events())
+        runner = self.make_runner(client)
+        runner.notify_origin_resume = True
+        env = self.env(FAKE_ISSUE_BODY=body, FAKE_ISSUE_TITLE="Add widget tests")
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree(
+                "Implement widget tests", issue=7, job_id="server-issue-origin"
+            )
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(outcome.url, "https://example.test/pull/77")
+        self.assertEqual(client.created["title"], "Issue #7: Add widget tests")
+        self.assertEqual(
+            client.created["metadata"],
+            {"sessionUi": {
+                "origin": "ses_origin_1",
+                "interactive": False,
+                "tags": ["queue", "issue:7"],
+            }},
+        )
+        self.assertNotIn("autopilot-meta", client.prompt_text or "")
+        self.assertIn("Implement widget tests.", client.prompt_text or "")
+        self.assertEqual(len(client.synthetics), 1)
+        self.assertEqual(client.synthetics[0]["session_id"], "ses_origin_1")
+        self.assertEqual(
+            client.synthetics[0]["text"],
+            "Issue #7 changed: https://example.test/pull/77",
+        )
+        self.assertIs(client.synthetics[0]["resume"], True)
+        self.assertIsNone(client.synthetics[0]["delivery"])
+        self.assertIsNone(client.synthetics[0]["metadata"])
+
+    def test_server_issue_research_tags_no_origin_no_notification(self) -> None:
+        client = FakeServerClient(events=server_events())
+        runner = self.make_runner(client)
+        env = self.env(
+            FAKE_ISSUE_BODY="Does the widget improve?",
+            FAKE_ISSUE_TITLE="Widget research",
+            FAKE_ISSUE_LABELS='["approved", "local", "research"]',
+        )
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Does the widget improve?", issue=7)
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(client.created["title"], "Issue #7: Widget research")
+        self.assertEqual(
+            client.created["metadata"],
+            {"sessionUi": {
+                "interactive": False,
+                "tags": ["queue", "issue:7", "research"],
+            }},
+        )
+        self.assertEqual(client.synthetics, [])
+
+    def test_server_task_queue_issue_notifies_origin_and_sets_metadata(self) -> None:
+        marker = encode_issue_metadata({"origin_session_id": "ses_origin_queue"})
+        body = f"Implement widget tests.\n\n{marker}\n"
+        client = FakeServerClient(events=server_events())
+        runner = self.make_runner(client)
+        env = self.env(FAKE_ISSUE_BODY=body, FAKE_ISSUE_TITLE="Queue issue")
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            url = runner.task(7)
+        self.assertEqual(url, "https://example.test/pull/77")
+        self.assertEqual(client.created["title"], "Issue #7: Queue issue")
+        self.assertEqual(
+            client.created["metadata"],
+            {"sessionUi": {
+                "origin": "ses_origin_queue",
+                "interactive": False,
+                "tags": ["queue", "issue:7"],
+            }},
+        )
+        self.assertNotIn("autopilot-meta", client.prompt_text or "")
+        self.assertEqual(len(client.synthetics), 1)
+        self.assertEqual(client.synthetics[0]["session_id"], "ses_origin_queue")
+        self.assertEqual(
+            client.synthetics[0]["text"],
+            "Issue #7 changed: https://example.test/pull/77",
+        )
+
+    def test_origin_notification_uses_local_server_discovery(self) -> None:
+        runner = self.make_runner(FakeServerClient(events=server_events()))
+        runner.opencode_client = None
+        sent: list[dict] = []
+
+        def fake_send(self, session_id, text, **kwargs):
+            sent.append({
+                "url": self.server.url,
+                "session_id": session_id,
+                "text": text,
+                **kwargs,
+            })
+            return {"id": "syn"}
+
+        server_cfg = ServerConfig(
+            url="http://127.0.0.1:49374",
+            username="opencode",
+            password="LOCAL_SERVER_PW",
+        )
+        with mock.patch(
+            "autopilot_lane.local_runner.resolve_server_config", return_value=server_cfg
+        ) as resolve, mock.patch(
+            "autopilot_lane.local_runner.OpenCodeV2Client.send_synthetic", new=fake_send
+        ):
+            log = runner._open_log("notify-discovery")
+            try:
+                runner._notify_origin_session(
+                    log,
+                    issue=7,
+                    origin_session_id="ses_origin_3",
+                    status="changed",
+                    url="https://example.test/pull/1",
+                )
+            finally:
+                log.close()
+        resolve.assert_called_once_with(runner.opencode_config)
+        self.assertEqual(
+            sent,
+            [{
+                "url": "http://127.0.0.1:49374",
+                "session_id": "ses_origin_3",
+                "text": "Issue #7 changed: https://example.test/pull/1",
+                "resume": False,
+            }],
+        )
+        log_text = log.path.read_text(encoding="utf-8")
+        self.assertIn("notified origin session ses_origin_3", log_text)
+        self.assertNotIn("LOCAL_SERVER_PW", log_text)
+
+    def test_server_direct_worktree_titles_and_tags_without_origin(self) -> None:
+        client = FakeServerClient(events=server_events())
+        runner = self.make_runner(client)
+        env = self.env(OPENCODE_SESSION_ID="ses_env_should_not_be_used")
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Implement widget tests")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(client.created["title"], "Task: Implement widget tests")
+        self.assertEqual(
+            client.created["metadata"],
+            {"sessionUi": {"interactive": False, "tags": ["cli"]}},
+        )
+        self.assertEqual(client.synthetics, [])
+
+        research_client = FakeServerClient(events=server_events())
+        research_runner = self.make_runner(research_client)
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = research_runner.worktree(
+                "Does the widget improve speed?\nMore details", research=True
+            )
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(
+            research_client.created["title"], "Research: Does the widget improve speed?"
+        )
+        self.assertEqual(
+            research_client.created["metadata"],
+            {"sessionUi": {"interactive": False, "tags": ["cli", "research"]}},
+        )
+        self.assertEqual(research_client.synthetics, [])
+
+    def test_server_origin_notification_covers_noop_blocked_and_failure(self) -> None:
+        marker = encode_issue_metadata({"origin_session_id": "ses_origin_2"})
+        body = f"Task with origin marker.\n\n{marker}\n"
+
+        for mode, expected in (
+            ("noop", "Issue #7 noop: no changes"),
+            ("blocked", "Issue #7 blocked: Need owner decision."),
+        ):
+            with self.subTest(mode=mode):
+                client = FakeServerClient(events=server_events(), mode=mode)
+                runner = self.make_runner(client)
+                env = self.env(FAKE_ISSUE_BODY=body)
+                with mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    outcome = runner.worktree("Task with origin marker", issue=7)
+                self.assertEqual(outcome.status, mode)
+                self.assertEqual(outcome.url, None)
+                self.assertEqual(len(client.synthetics), 1)
+                self.assertEqual(client.synthetics[0]["session_id"], "ses_origin_2")
+                self.assertEqual(client.synthetics[0]["text"], expected)
+                self.assertIs(client.synthetics[0]["resume"], False)
+
+        failing_send = FakeServerClient(
+            events=server_events(fail=True),
+            fail_synthetic=True,
+            secrets=("SIMULATED_SECRET",),
+        )
+        runner = self.make_runner(failing_send)
+        env = self.env(FAKE_ISSUE_BODY=body)
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Task with origin marker", issue=7)
+        self.assertEqual(outcome.status, "failed")
+        self.assertEqual(failing_send.synthetic_attempts, 1)
+        run_log = Path(outcome.log).read_text(encoding="utf-8")
+        self.assertIn("origin session notification failed", run_log)
+        self.assertNotIn("SIMULATED_SECRET", run_log)
+
+        failed_agent = FakeServerClient(events=server_events(fail=True))
+        runner = self.make_runner(failed_agent)
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Task with origin marker", issue=7)
+        self.assertEqual(outcome.status, "failed")
+        self.assertEqual(len(failed_agent.synthetics), 1)
+        self.assertEqual(failed_agent.synthetics[0]["session_id"], "ses_origin_2")
+        self.assertTrue(failed_agent.synthetics[0]["text"].startswith("Issue #7 failed: "))
+        self.assertIn("boom", failed_agent.synthetics[0]["text"])
+
+        timed_out = FakeServerClient(hang=True)
+        runner = self.make_runner(timed_out, timeout_minutes=0.002)
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Task with origin marker", issue=7)
+        self.assertEqual(outcome.status, "timeout")
+        self.assertTrue(timed_out.interrupted)
+        self.assertEqual(len(timed_out.synthetics), 1)
+        self.assertEqual(timed_out.synthetics[0]["session_id"], "ses_origin_2")
+        self.assertTrue(timed_out.synthetics[0]["text"].startswith("Issue #7 timeout: "))
 
     def test_server_transport_missing_config_fails_instead_of_cli(self) -> None:
         runner = LocalRunner(
