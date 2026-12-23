@@ -302,11 +302,53 @@ scripts/autopilot-local merge TARGET [--base BRANCH] [--squash] [--no-wait]
   `--squash` swaps `--merge` for `--squash`. `--admin` and force are never
   passed and checks/rules are never bypassed. On success the merge commit and
   PR URL are printed.
+- **Stacked-base / branch-deletion caveat:** `--delete-branch` asks `gh` to
+  delete the local and remote head branch. The current command does not yet
+  check whether an open child PR uses that head branch as its base; a future
+  hardening should merge without `--delete-branch` (and warn) when any open PR
+  references the branch as head or base. Framework child PRs target `main` and
+  carry parent commits in their ancestry, so deleting a merged parent head
+  branch does not break an already-open child PR, but a later queued task that
+  uses `--base <branch-name>` fails once the branch is gone — prefer `--base
+  <PR number|URL>` for stacked tasks.
 - Consumer projects: after updating the framework, add a short note to the
   project's own `AGENTS.md` interactive section stating that the interactive
   agent may run `scripts/autopilot-local merge ...` only for an explicit
   owner-requested PR merge, never in dispatched task mode/automated flows,
   and never via raw `gh pr merge`.
+
+### Branch deletion and stale-branch cleanup
+
+GitHub's repository setting **Automatically delete head branches**
+(`delete_branch_on_merge`) is disabled by default and is recommended as the
+baseline for every project (framework and consumers):
+
+- It deletes the head branch when a PR is **merged** (not when closed
+  unmerged), across all merge paths (GitHub UI, `gh pr merge`, cloud-lane
+  `repo-assist/*` PRs). Branch protection/rules can prevent deletion; fork PRs
+  use the fork repository's setting and require the merger to have write access
+  to the fork. `main` and `memory/repo-assist-memory` (not PR head branches) are
+  unaffected.
+- Check: `gh api repos/OWNER/REPO --jq .delete_branch_on_merge` or
+  `gh repo view OWNER/REPO --json deleteBranchOnMerge --jq .deleteBranchOnMerge`.
+- Enable (owner/admin): `gh repo edit OWNER/REPO --delete-branch-on-merge` (or
+  `gh api --method PATCH repos/OWNER/REPO -F delete_branch_on_merge=true`).
+- Docs: [Managing the automatic deletion of
+  branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-the-automatic-deletion-of-branches)
+  and [Deleting and restoring branches in a pull
+  request](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-branches-in-your-repository/deleting-and-restoring-branches-in-a-pull-request).
+
+Stale branches still remain from closed-unmerged PRs, failed local worktrees
+(kept until `dispatch.worktree_ttl_hours` pruning), and historical merges when
+the setting was off. Recommended follow-up design (not yet implemented, see
+`docs/research/2026-12-23-automatic-branch-deletion.md` and H-007): an explicit
+owner-run cleanup command — not `sync` or a mutating `doctor` — that deletes
+only merged-PR branches scoped to `branches.local_prefix`/`cloud_prefix`,
+skips any branch referenced by an open PR as head or base (stacked-child
+protection), skips branches with extra post-merge commits, reports
+closed-unmerged branches instead of deleting them, and never touches `main`,
+protected branches, `memory/*`, the current branch, or a branch checked out in a
+worktree.
 
 Isolated worktree and dispatch behaviour:
 
@@ -711,12 +753,15 @@ wording: default is `full`, «тихо»/compact → `--notify compact`, «то�
 4. Add `.gitattributes` (`autopilot/** linguist-vendored=true`,
    `.github/workflows/*.lock.yml linguist-generated=true`) and `.gitignore`
    entries (`__pycache__/`, `.autopilot/`, `.github/aw/logs/`).
-5. GitHub setup for the new repo:
+5. GitHub setup for the new repo (also enable automatic deletion of merged PR
+   head branches — recommended; check with
+   `gh api repos/OWNER/REPO --jq .delete_branch_on_merge`):
    ```bash
    scripts/setup-labels.sh OWNER/REPO
    gh secret set OPENCODE_API_KEY --repo OWNER/REPO < ~/.config/opencode/autopilot-opencode-key
    gh api -X PUT repos/OWNER/REPO/actions/permissions/workflow \
      -f default_workflow_permissions=write -F can_approve_pull_request_reviews=true
+   gh repo edit OWNER/REPO --delete-branch-on-merge
    gh aw validate repo-assist
    ```
 6. Local setup: `scripts/autopilot-local doctor`; optional

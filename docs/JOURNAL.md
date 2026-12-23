@@ -3,6 +3,43 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Research: automatic branch deletion after PR merge
+
+- Researched GitHub's **Automatically delete head branches**
+  (`delete_branch_on_merge`, default `false`, admin-only): deletes head branches
+  when PRs are **merged** (not closed-unmerged), is affected by branch
+  protection/rules, and for fork PRs uses the fork's setting plus write access
+  to the fork. Check with `gh api repos/OWNER/REPO --jq
+  .delete_branch_on_merge` / `gh repo view ... --json deleteBranchOnMerge`;
+  enable with `gh repo edit OWNER/REPO --delete-branch-on-merge` or REST
+  `PATCH repos/OWNER/REPO -F delete_branch_on_merge=true`. GitHub docs also
+  state branches associated with open PRs / referenced by other open PRs cannot
+  be deleted.
+- Read-only repo inspection (2026-12-23, 05:02 UTC): `delete_branch_on_merge=false`;
+  `origin` had 11 `local/*` branches — **10 from merged PRs**, 1 closed-unmerged
+  (#14), 0 open; stale local merged branches (`issue-5`, `issue-16`, `issue-17`,
+  `issue-18`) also present; no stale worktrees. PR #23 merged during the
+  research (04:58 UTC) and its branch was also left behind. One merged PR branch
+  (#15) advanced with a post-merge VERSION bump commit (`28ab216`), so ancestry
+  checks alone are insufficient; PR state must be consulted.
+- Current framework: `scripts/autopilot-local merge` already runs
+  `gh pr merge ... --merge|--squash --delete-branch`, but lacks stacked-base
+  checks for open child PRs based on the head branch and post-merge remote
+  branch verification; cloud-lane `repo-assist/*` PRs rely solely on the repo
+  setting; local worktree cleanup and TTL pruning cover local branches only.
+- Recommendation recorded in `docs/research/2026-12-23-automatic-branch-deletion.md`
+  and H-007 in `docs/HYPOTHESES.md`: enable `delete_branch_on_merge` for
+  `gfx73/autopilot` and recommend it in `docs/AUTOPILOT.md` setup; keep
+  `merge --delete-branch` and add open-PR/stacked-base safeguards; add an
+  explicit conservative owner-run cleanup command (not in `sync`/`doctor`) that
+  deletes only merged-PR lane branches with no open PR referencing them and no
+  extra post-merge commits, reports closed-unmerged branches instead of deleting
+  them, protects `main`/`memory/*`/active worktrees; future read-only `doctor`
+  warning. No repo settings changed, no branches deleted, no code changes.
+- Docs updated: `docs/AUTOPILOT.md` (branch deletion/cleanup guidance + setup
+  step), `docs/HYPOTHESES.md` (H-007), this entry, and the research report.
+  Checks: `scripts/autopilot check` and full unittest suite.
+
 ## 2026-12-23 — Review GitHub Actions workflows: gh-aw triggers and VERSION bumps
 
 - Audited `.github/workflows/` runs/logs and the sources/templates. Confirmed
