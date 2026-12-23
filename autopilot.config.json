@@ -38,7 +38,7 @@
     "notifications": "full",
     "heartbeat_seconds": 45.0,
     "bot_repo": "gfx73/opencode-telegram-bot",
-    "bot_ref": "v0.31.0-autopilot.1",
+    "bot_ref": "v0.31.0-autopilot.3",
     "job_catchup_minutes": 60,
     "merge_confirmation": true,
     "merge_timeout_minutes": 25,

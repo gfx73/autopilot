@@ -572,7 +572,7 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertNotIn("token_file", cfg["telegram"])
             self.assertNotIn("chat_id_file", cfg["telegram"])
             self.assertEqual(cfg["telegram"]["bot_repo"], "gfx73/opencode-telegram-bot")
-            self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.1")
+            self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.3")
             self.assertEqual(cfg["telegram"]["job_catchup_minutes"], 60)
             self.assertTrue(cfg["telegram"]["merge_confirmation"])
             self.assertEqual(cfg["telegram"]["merge_timeout_minutes"], 25)
@@ -659,7 +659,7 @@ class ConfigAndCliTests(unittest.TestCase):
             cfg = load_config(root)
             variables = template_variables(cfg, root)
             self.assertEqual(variables["TELEGRAM_NOTIFICATIONS"], "full")
-            self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.1")
+            self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.3")
 
     def test_runner_notify_env_override_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

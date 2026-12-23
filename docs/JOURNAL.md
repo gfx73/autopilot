@@ -3,6 +3,12 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Bump default Telegram bot pin to v0.31.0-autopilot.3
+
+- Raised the default `telegram.bot_ref` from `v0.31.0-autopilot.1` to `v0.31.0-autopilot.3` (fork release auto-published after PR #7): updated `autopilot.config.json`, `src/autopilot_lane/config.py` (defaults, validation fallback, template variables), synced `scripts/setup-telegram-bot.sh`, test expectations, and current-default docs (`AGENTS.md`, `README.md`, `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `docs/JOB_JOURNAL.md`); left historical journal/research/hypotheses entries and the “since `v0.31.0-autopilot.1`” note unchanged. Bumped `VERSION` to `0.5.7`.
+- Installed `gfx73/opencode-telegram-bot@v0.31.0-autopilot.3` (commit `daecf632`) via `scripts/setup-telegram-bot.sh --restart`; app-home `.env` merged without printing secrets. After `bootout`, the first `launchctl bootstrap` hit the known transient `Input/output error`; a retry succeeded. Agent running; log shows `Starting OpenCode Telegram Bot v0.31.0-autopilot.3` and `Bot @opencode_gfx73_bot started!`.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`, `PYTHONPATH=src python3 -m unittest discover -s tests -v` (258 tests OK).
+
 ## 2026-12-23 — Variant C: split local-lane agents into interactive ask orchestrator + strict headless worker
 
 - Verified OpenCode v2.2.5 permission schema in the local binary: `Permission.Effect` = `allow|deny|ask`, `Permission.Rule` = `{action, resource, effect}`, and `opencode debug agents` parses the generated frontmatter accordingly (interactive `ask` rules parsed as `ask`; worker rules as `deny`). `ask` is the permission prompt the Telegram bot fork renders with inline approve/deny buttons.

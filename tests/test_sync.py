@@ -301,7 +301,7 @@ class VendorAndSyncTests(SyncTestBase):
 
         setup_bot = (self.consumer / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8")
         self.assertIn("BOT_REPO='gfx73/opencode-telegram-bot'", setup_bot)
-        self.assertIn("BOT_REF='v0.31.0-autopilot.1'", setup_bot)
+        self.assertIn("BOT_REF='v0.31.0-autopilot.3'", setup_bot)
         self.assertIn("PROJECTS_ROOT='~/opencode'", setup_bot)
         self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"full\"", setup_bot)
         self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"45.0\"", setup_bot)
@@ -394,7 +394,7 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["DISPATCH_WORKTREE_ROOT"], ".autopilot/worktrees")
         self.assertEqual(variables["DISPATCH_AUTO_ISSUE"], "true")
         self.assertEqual(variables["TELEGRAM_BOT_REPO"], "gfx73/opencode-telegram-bot")
-        self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.1")
+        self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.3")
         self.assertEqual(variables["TELEGRAM_HEARTBEAT_SECONDS"], "45.0")
         self.assertEqual(variables["TELEGRAM_JOB_CATCHUP_MINUTES"], "60")
         self.assertEqual(variables["TELEGRAM_MERGE_CONFIRMATION"], "true")
@@ -421,7 +421,7 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertNotIn("token_file", cfg["telegram"])
         self.assertNotIn("chat_id_file", cfg["telegram"])
         self.assertEqual(cfg["telegram"]["bot_repo"], "gfx73/opencode-telegram-bot")
-        self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.1")
+        self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.3")
 
         # Invalid fork pin/bot settings are rejected with clear field messages.
         self.write_config(

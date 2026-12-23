@@ -33,7 +33,7 @@ SKIP_BUILD=0
 REINSTALL=0
 RESTART=0
 BOT_REPO='gfx73/opencode-telegram-bot'
-BOT_REF='v0.31.0-autopilot.1'
+BOT_REF='v0.31.0-autopilot.3'
 
 usage() {
   cat <<'EOF'

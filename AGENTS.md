@@ -207,7 +207,7 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   prompt.
 - Telegram architecture: one TypeScript bot fork
   (`gfx73/opencode-telegram-bot`, pinned by `telegram.bot_repo`/`telegram.bot_ref`,
-  default `v0.31.0-autopilot.1`) owns all Telegram transport, streaming,
+  default `v0.31.0-autopilot.3`) owns all Telegram transport, streaming,
   credentials and commands (`/status`, `/jobs`, `/job`, `/merge`, `/ship`,
   `/settings` plus upstream commands). The Python runner never talks to
   Telegram or reads `TELEGRAM_*`/token files; it only writes the durable

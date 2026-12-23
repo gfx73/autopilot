@@ -726,10 +726,11 @@ streaming, credentials and commands live in the TypeScript fork
 (package `@gfx73/opencode-telegram-bot`, bin `opencode-telegram-autopilot`),
 pinned by `telegram.bot_repo` and `telegram.bot_ref` in
 `autopilot.config.json` (defaults `gfx73/opencode-telegram-bot` and
-`v0.31.0-autopilot.1`). Fork milestones M0–M3b (journal reader/renderer/modes,
+`v0.31.0-autopilot.3`). Fork milestones M0–M3b (journal reader/renderer/modes,
 `/jobs`, `/job`, native `/merge`, `/ship`, `/settings`, i18n) were delivered in
-fork PRs #2–#5 (including V1 contract fixtures in PR #3), and release tag
-`v0.31.0-autopilot.1` is published with a source/built tarball + sha256.
+fork PRs #2–#5 (including V1 contract fixtures in PR #3); release tags are
+published with a source/built tarball + sha256 and newer fork tags are cut
+automatically by the fork workflow on merges to `main`.
 Setup (`scripts/setup-telegram-bot.sh`) installs/builds that pinned ref into
 `~/.local/share/autopilot/opencode-telegram-bot` with a wrapper; launchd runs
 the wrapper (`KeepAlive`/`RunAtLoad`) and no longer uses the legacy global
@@ -888,13 +889,13 @@ repository after this framework change merges):
    ```jsonc
    "telegram": {
      "bot_repo": "gfx73/opencode-telegram-bot",   // default if omitted
-     "bot_ref": "v0.31.0-autopilot.1",            // default release tag
+     "bot_ref": "v0.31.0-autopilot.3",            // default release tag
      "notifications": "full"                      // full | compact | slim | off
      // projects_root, heartbeat_seconds, job_catchup_minutes, merge_* ...
    }
    ```
    Defaults apply when omitted: `bot_repo` `gfx73/opencode-telegram-bot`,
-   `bot_ref` `v0.31.0-autopilot.1`. Legacy `telegram.token_file`/
+   `bot_ref` `v0.31.0-autopilot.3`. Legacy `telegram.token_file`/
    `chat_id_file` keys from older configs still load but are ignored/unused by
    the runner; remove them if convenient. Run `scripts/autopilot sync` after
    config edits.
@@ -1038,7 +1039,7 @@ longer send Telegram messages or read Telegram credentials. The runner emits a
 durable, sanitized journal under `dispatch.job_root` (default
 `.autopilot/jobs/`), defined in [`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md). The
 TypeScript bot fork `gfx73/opencode-telegram-bot` (released
-`v0.31.0-autopilot.1`) tails these journals, renders the selected notify
+`v0.31.0-autopilot.3`) tails these journals, renders the selected notify
 preset, and exposes `/jobs`, `/job <id>`, `/merge <target>` (owner-confirmed),
 `/ship`, `/settings` and `/status`; job root/child sessions are suppressed from
 interactive permission prompts/background notices (the runner auto-approves job

@@ -5,7 +5,7 @@ project's `dispatch.job_root` (default `.autopilot/jobs/`). All Telegram
 transport, credentials, rendering, throttling and message delivery live in the
 separate TypeScript fork [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot),
 a fork of [`grinev/opencode-telegram-bot`](https://github.com/grinev/opencode-telegram-bot)
-(released tag `v0.31.0-autopilot.1`); the Python runner never reads `TELEGRAM_*`
+(released tag `v0.31.0-autopilot.3`); the Python runner never reads `TELEGRAM_*`
 credentials or calls the Bot API. Research and rationale:
 [`docs/research/01-telegram-bot-consolidation.md`](research/01-telegram-bot-consolidation.md)
 (H-006 in `docs/HYPOTHESES.md`).
@@ -144,7 +144,7 @@ job permissions `once`).
   (inline buttons invoking `scripts/autopilot-local merge` without task-mode
   markers, never raw `gh`), `/ship` forwarding, `/settings` job-updates toggle,
   `/status`; i18n across upstream locales and Vitest suites. Release tag
-  `v0.31.0-autopilot.1` is published with a source/built tarball + sha256 and
+  `v0.31.0-autopilot.3` is published with a source/built tarball + sha256 and
   is the framework's default `telegram.bot_ref`.
 - **Python M2 (framework PRs #32/#33):**
   - `src/autopilot_lane/job_events.py`: safe formatting/sanitization, CLI
@@ -170,7 +170,7 @@ job permissions `once`).
     (subagent/translator/runner journal integration).
 - **M4 (framework PR #34):** `setup-telegram-bot.sh` installs/builds
   `telegram.bot_repo@telegram.bot_ref` (default
-  `gfx73/opencode-telegram-bot@v0.31.0-autopilot.1`) into the per-user install
+  `gfx73/opencode-telegram-bot@v0.31.0-autopilot.3`) into the per-user install
   dir with wrapper/`.installed-ref`/`.prev`, merges the app-home `.env`
   preserving unknown keys/state, and the launchd plist points at the wrapper
   (`KeepAlive`/`RunAtLoad`); see `docs/AUTOPILOT.md` setup/migration/consumer/

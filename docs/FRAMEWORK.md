@@ -39,7 +39,7 @@ shared across projects without one-off copies drifting apart.
 | `gfx73/autopilot` | canonical upstream; also self-hosted (runs its own generated files) | repo root: `workflows/`, `agents/`, `prompts/`, `templates/`, `src/autopilot_lane/`, `tests/` |
 | consumer project (e.g. `gfx73/game-trader`) | project overlay + generated files + pinned vendored snapshot | `autopilot/` (snapshot of the upstream repo) |
 | `gfx73/autopilot-lab` | public testbed/demo; migrated consumer with its own overlay + pinned vendored snapshot | `autopilot/` (snapshot of the upstream repo) |
-| `gfx73/opencode-telegram-bot` | separate TypeScript fork of `grinev/opencode-telegram-bot`; all Telegram transport, streaming, credentials and commands; not vendored into projects | release tags (default pin `v0.31.0-autopilot.1`), installed under `~/.local/share/autopilot/opencode-telegram-bot` |
+| `gfx73/opencode-telegram-bot` | separate TypeScript fork of `grinev/opencode-telegram-bot`; all Telegram transport, streaming, credentials and commands; not vendored into projects | release tags (default pin `v0.31.0-autopilot.3`), installed under `~/.local/share/autopilot/opencode-telegram-bot` |
 
 ## Consumer layout
 
@@ -142,7 +142,7 @@ defaults live in `src/autopilot_lane/config.py`.
     "notifications": "full",           // default bot job notify: full | compact | slim | off
     "heartbeat_seconds": 45,           // bot compact heartbeat threshold
     "bot_repo": "gfx73/opencode-telegram-bot",       // pinned TS bot fork
-    "bot_ref": "v0.31.0-autopilot.1",                // fork release tag/commit pin
+    "bot_ref": "v0.31.0-autopilot.3",                // fork release tag/commit pin
     "job_catchup_minutes": 60,         // bot final-only catch-up window (0 off)
     "merge_confirmation": true,        // bot /merge inline confirm button
     "merge_timeout_minutes": 25,       // bot /merge runner timeout
@@ -408,7 +408,7 @@ fresh-process sync automatically.
   subagents, tests/checks, changed files, result). Notification presets
   `full`/`compact`/`slim`/`off` are persisted in job JSON and rendered by the
   separate TypeScript bot fork `gfx73/opencode-telegram-bot` (released tag
-  `v0.31.0-autopilot.1` with tarball + sha256; fork PRs #2–#5 cover M0–M3b:
+  `v0.31.0-autopilot.3` with tarball + sha256; fork PRs #2–#5 cover M0–M3b:
   job monitor/renderer/modes, `/jobs`, `/job`, owner-confirmed native
   `/merge`, `/ship`, `/settings`, contract fixtures). The translator
   tracks child sessions/subagents (`session.created.parentID`, task tool
@@ -426,7 +426,7 @@ fresh-process sync automatically.
   plus upstream commands),
   journal delivery modes `full`/`compact`/`slim`/`off`, and job-session
   suppression. Framework pins `telegram.bot_repo`/`telegram.bot_ref` (defaults
-  `gfx73/opencode-telegram-bot` / `v0.31.0-autopilot.1`); M4
+  `gfx73/opencode-telegram-bot` / `v0.31.0-autopilot.3`); M4
   `scripts/setup-telegram-bot.sh` installs/builds the pinned ref into
   `~/.local/share/autopilot/opencode-telegram-bot` with wrapper/`.installed-ref`/
   `.prev`, merges app-home `.env` (`AUTOPILOT_*` keys) preserving state, and

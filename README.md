@@ -55,7 +55,7 @@ autopilot.config.json      this repository's own config (self-hosted)
 The TypeScript Telegram bot fork lives in the separate public repository
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
 (MIT fork of `grinev/opencode-telegram-bot`, pinned release
-`v0.31.0-autopilot.1`); it is not vendored into projects. It owns all Telegram
+`v0.31.0-autopilot.3`); it is not vendored into projects. It owns all Telegram
 transport/streaming/credentials/commands and renders the runner's job journal.
 
 The framework repository is **self-hosted**: the root files
@@ -184,7 +184,7 @@ credentials. They write a durable sanitized job journal under
 monotonic `seq`, one `final` event, child/subagent events, and `<id>.md`
 report) for the separate TypeScript Telegram bot fork
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
-(release `v0.31.0-autopilot.1`, tarball + sha256) to render; notification
+(release `v0.31.0-autopilot.3`, tarball + sha256) to render; notification
 presets `full`/`compact`/`slim`/`off` are persisted per job (`--notify`,
 `telegram.notifications`, default `full`). The fork owns all Telegram transport,
 streaming, credentials, and commands (`/status`, `/jobs`, `/job`, owner-confirmed
@@ -195,7 +195,7 @@ are redacted and never printed). See [`docs/JOB_JOURNAL.md`](docs/JOB_JOURNAL.md
 for the contract and [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-control-optional)
 for runner behaviour. `scripts/setup-telegram-bot.sh` installs/builds the
 pinned fork (`telegram.bot_repo`/`telegram.bot_ref`, defaults
-`gfx73/opencode-telegram-bot`/`v0.31.0-autopilot.1`) under
+`gfx73/opencode-telegram-bot`/`v0.31.0-autopilot.3`) under
 `~/.local/share/autopilot/opencode-telegram-bot`, merges the bot app-home
 `.env`, and `scripts/install-launchd.sh bot` points launchd at its wrapper
 (`KeepAlive`/`RunAtLoad`); see the setup, migration, consumer, and rollback

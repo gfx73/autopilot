@@ -226,7 +226,7 @@ class TelegramSetupTests(unittest.TestCase):
         self.assertTrue((self.install_dir / "dist" / "cli.js").is_file())
         stamp = (self.install_dir / ".installed-ref").read_text(encoding="utf-8")
         self.assertIn("repo=gfx73/opencode-telegram-bot\n", stamp)
-        self.assertIn("ref=v0.31.0-autopilot.1\n", stamp)
+        self.assertIn("ref=v0.31.0-autopilot.3\n", stamp)
         self.assertIn(f"commit={FAKE_COMMIT}\n", stamp)
         self.assertRegex(stamp, r"date=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\n")
         self.assertFalse((self.install_dir.parent / "opencode-telegram-bot.prev").exists())
@@ -239,7 +239,7 @@ class TelegramSetupTests(unittest.TestCase):
 
         calls = self.log_text()
         self.assertIn("git clone", calls)
-        self.assertIn("--branch v0.31.0-autopilot.1", calls)
+        self.assertIn("--branch v0.31.0-autopilot.3", calls)
         self.assertIn("https://github.com/gfx73/opencode-telegram-bot.git", calls)
         self.assertIn("npm ci --no-audit --no-fund", calls)
         self.assertIn("npm run build", calls)
