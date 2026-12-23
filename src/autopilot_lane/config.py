@@ -19,6 +19,15 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .notifications import (
+    DEFAULT_CHAT_ID_FILE,
+    DEFAULT_HEARTBEAT_SECONDS,
+    DEFAULT_NOTIFY_MODE,
+    DEFAULT_TOKEN_FILE,
+    DEFAULT_VERBOSE_UPDATE_SECONDS,
+    NOTIFY_MODES,
+)
+
 CONFIG_FILENAME = "autopilot.config.json"
 LOCK_FILENAME = "autopilot.lock.json"
 VERSION_FILENAME = "VERSION"
@@ -81,6 +90,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "locale": "ru",
         "task_limit": 10,
         "scheduled_timeout_minutes": 180,
+        "notifications": DEFAULT_NOTIFY_MODE,
+        "heartbeat_seconds": DEFAULT_HEARTBEAT_SECONDS,
+        "verbose_update_seconds": DEFAULT_VERBOSE_UPDATE_SECONDS,
+        "token_file": DEFAULT_TOKEN_FILE,
+        "chat_id_file": DEFAULT_CHAT_ID_FILE,
     },
     "docs": {
         "read": [
@@ -181,6 +195,29 @@ def validate_config(cfg: dict[str, Any]) -> None:
             problems.append("dispatch.worktree_ttl_hours must be a non-negative number")
         if not isinstance(dispatch.get("auto_issue", True), bool):
             problems.append("dispatch.auto_issue must be true or false")
+    telegram = cfg.get("telegram")
+    if telegram is not None and not isinstance(telegram, dict):
+        problems.append("telegram must be an object")
+    elif isinstance(telegram, dict):
+        notifications = telegram.get("notifications", DEFAULT_NOTIFY_MODE)
+        if notifications not in NOTIFY_MODES:
+            problems.append(
+                "telegram.notifications must be one of " + ", ".join(NOTIFY_MODES)
+            )
+        for key, default_value in (
+            ("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS),
+            ("verbose_update_seconds", DEFAULT_VERBOSE_UPDATE_SECONDS),
+        ):
+            value = telegram.get(key, default_value)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                problems.append(f"telegram.{key} must be a positive number")
+        for key, default_value in (
+            ("token_file", DEFAULT_TOKEN_FILE),
+            ("chat_id_file", DEFAULT_CHAT_ID_FILE),
+        ):
+            value = telegram.get(key, default_value)
+            if not isinstance(value, str) or not value.strip():
+                problems.append(f"telegram.{key} must be a non-empty path string")
     if problems:
         raise ConfigError("invalid " + CONFIG_FILENAME + ": " + "; ".join(problems))
 
@@ -316,6 +353,7 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "TELEGRAM_LOCALE": str(telegram.get("locale", "ru")),
         "TELEGRAM_TASK_LIMIT": str(telegram.get("task_limit", 10)),
         "TELEGRAM_SCHEDULED_TIMEOUT_MINUTES": str(telegram.get("scheduled_timeout_minutes", 180)),
+        "TELEGRAM_NOTIFICATIONS": str(telegram.get("notifications", DEFAULT_NOTIFY_MODE)),
         "UPSTREAM_LABEL": str(labels.get("upstream", "autopilot-upstream")),
         "BRANCH_LOCAL_PREFIX": str(branches.get("local_prefix", "local/")),
         "BRANCH_CLOUD_PREFIX": str(branches.get("cloud_prefix", "repo-assist/")),

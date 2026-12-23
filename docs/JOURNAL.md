@@ -3,6 +3,44 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Telegram progress notifications for local jobs
+
+- Added `src/autopilot_lane/notifications.py` (stdlib only): one editable
+  Telegram message per worktree/dispatch job with modes `off`, `quiet`
+  (start + final), `progress` (default: phase edits + ~45s heartbeat) and
+  `verbose` (rate-limited step/tool detail). Safe progress is parsed from
+  `opencode run --format json` (step count, tool name + file basename/first
+  simple command token only; reasoning/assistant text/prompts/arguments never
+  sent), heartbeat/tool updates are throttled, and messages are sanitized
+  (control chars, token/secret redaction) and truncated to Telegram limits.
+- Delivery uses the Telegram Bot API via `urllib.request` with `sendMessage`
+  + `editMessageText` on the stored message id; 429 `retry_after` is retried
+  once and API/network errors are warned safely without failing the job.
+  Credentials resolve from env (`AUTOPILOT_TELEGRAM_BOT_TOKEN`,
+  `AUTOPILOT_TELEGRAM_CHAT_ID`, with `TELEGRAM_BOT_TOKEN` /
+  `TELEGRAM_ALLOWED_USER_ID` fallbacks) or private files
+  `~/.config/opencode/telegram-bot-token` / `telegram-user-id` (paths
+  configurable via `telegram.token_file` / `telegram.chat_id_file`); tokens and
+  chat ids are never printed or stored in job state.
+- Runner/job state: `--notify {off,quiet,progress,verbose}` on
+  `worktree`/`dispatch` (persisted as `notify` in `.autopilot/jobs/<id>.json`),
+  config `telegram.notifications` default `progress` plus
+  `heartbeat_seconds`/`verbose_update_seconds` and validation. Job JSON now
+  records `phase`, timestamps, `elapsed_seconds`, `last_action`, `step`,
+  `events_file`, and optional `<id>.events.jsonl` phase events; `job <id>`
+  prints phase/elapsed/last action/notify/events. Failure notifications include
+  a concise error summary plus up to 3 sanitized log lines (never raw
+  reasoning/text). Generated orchestrator prompt documents `--notify` and maps
+  «тихо»/«следи»/«подробно» chat wording to quiet/progress/verbose; docs
+  (`AUTOPILOT.md`, `FRAMEWORK.md`, `README.md`) updated.
+- Tests: new offline `tests/test_notifications.py` (mode/config/CLI parsing,
+  sanitization/truncation, safe event parser, fake send/edit transport with
+  retry/errors, credential resolution/missing credentials, quiet/progress/
+  verbose behavior, heartbeat throttling, final PR URL/failure summary,
+  foreground integration and detached job phase/events state); existing
+  runner/sync/telegram tests pass unchanged (their env helper isolates HOME and
+  Telegram env vars so tests never hit real credentials).
+
 ## 2026-12-23 — Fix update running sync with stale framework code
 
 - `scripts/autopilot update` now runs `sync` in a fresh Python subprocess with

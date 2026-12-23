@@ -154,6 +154,11 @@ class LocalRunnerTestBase(unittest.TestCase):
         return {
             "FAKE_GH_LOG": str(self.gh_log),
             "FAKE_OPENCODE_LOG": str(self.opencode_log),
+            "HOME": str(self.root / "home"),
+            "AUTOPILOT_TELEGRAM_BOT_TOKEN": "",
+            "AUTOPILOT_TELEGRAM_CHAT_ID": "",
+            "TELEGRAM_BOT_TOKEN": "",
+            "TELEGRAM_ALLOWED_USER_ID": "",
             **extra,
         }
 

@@ -149,32 +149,35 @@ scripts/autopilot-local prompt "Implement the feature described in ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
 scripts/autopilot-local worktree --detach "..."    # background job, prints job id
-scripts/autopilot-local job <job-id>               # show detached job status/result
+scripts/autopilot-local worktree --notify quiet "..."  # Telegram progress mode
+scripts/autopilot-local job <job-id>               # show job status/phase/progress/result
 scripts/autopilot-local dispatch "..."             # default local worktree route
+scripts/autopilot-local dispatch --notify verbose "..."  # detailed step/tool updates
 scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
+#          --notify {off,quiet,progress,verbose} (worktree/dispatch)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
 Defaults (model, agent, timeout, branch prefix, label names, dispatch
-settings) come from `autopilot.config.json`; `AUTOPILOT_*` env vars and CLI
-flags override them.
+settings, Telegram notification mode/credentials paths) come from
+`autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
 clean-worktree check for checkout-in-place modes; `git fetch origin main`;
 fresh `local/*` branch from `origin/main`; headless `opencode run --standalone
---auto --model <model> --agent <agent> <prompt>` with `PWD` pinned to the
-active repository/worktree (OpenCode V2 resolves the project from `$PWD`),
-stdin `/dev/null`, Console API-key env vars removed so the local subscription
-login is used, timeout killed via process group; logs under `.autopilot/logs/`;
-commit as `Autopilot Local` if needed; push; draft PR via `gh` labelled `local`
-with title prefix `[local] `. The agent writes `.autopilot/result.json`
-(`{"status":"changed|noop|blocked","title":"...","summary":"..."}`); no
-repository changes means no PR and the branch is cleaned up; on agent failure
-the branch stays checked out for inspection. The agent never pushes/creates
-PRs itself.
+--auto --format json --model <model> --agent <agent> <prompt>` with `PWD`
+pinned to the active repository/worktree (OpenCode V2 resolves the project
+from `$PWD`), stdin `/dev/null`, Console API-key env vars removed so the local
+subscription login is used, timeout killed via process group; logs under
+`.autopilot/logs/`; commit as `Autopilot Local` if needed; push; draft PR via
+`gh` labelled `local` with title prefix `[local] `. The agent writes
+`.autopilot/result.json` (`{"status":"changed|noop|blocked","title":"...",
+"summary":"..."}`); no repository changes means no PR and the branch is cleaned
+up; on agent failure the branch stays checked out for inspection. The agent
+never pushes/creates PRs itself.
 
 Modes:
 
@@ -186,7 +189,7 @@ Modes:
 | `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
 | `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` under `.autopilot/worktrees/`; main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
 | `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`); `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
-| `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, PR/issue URL, message, logs; `--json` for raw) |
+| `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, phase/elapsed/last action, notify mode, PR/issue URL, message, logs; `--json` for raw) |
 | `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
 
@@ -204,10 +207,17 @@ Isolated worktree and dispatch behaviour:
   with `Closes #N`, keeps `local-wip` while the PR is open, and releases it on
   no-op/blocked/failure.
 - `--detach` starts the same isolated run as a background process with a job
-  id; status/log files live under `dispatch.job_root` (default
-  `.autopilot/jobs/`). Poll with `scripts/autopilot-local job <id>` (or
-  `--json`) to get `status`, `url`, `message`, `log`, `run_log`; no Telegram
-  token is exposed to repo scripts.
+  id; status/progress/log files live under `dispatch.job_root` (default
+  `.autopilot/jobs/`): `<id>.json` (structured phases, elapsed, last safe
+  action, notify mode, PR URL, message, logs), optional `<id>.events.jsonl`
+  (phase transition events with timestamps/elapsed). Poll with
+  `scripts/autopilot-local job <id>` (or `--json`) to get `status`, `phase`,
+  `elapsed_seconds`, `last_action`, `notify`, `url`, `message`, `log`,
+  `run_log`, `events_file`; no Telegram token is exposed to repo scripts.
+- `--notify {off,quiet,progress,verbose}` on `worktree`/`dispatch` selects
+  Telegram progress notifications for that job (persisted as `notify` in job
+  state; default `telegram.notifications`, default `progress`). See
+  [Telegram progress notifications](#telegram-progress-notifications).
 - `dispatch` is the dispatcher entry point for interactive sessions; the
   generated orchestrator agent is instructed to keep the shared checkout
   read-only and call this command for formal tasks. Automatic issue creation
@@ -328,6 +338,40 @@ Telegram-first dispatch (no manual GitHub issues/labels):
 - The runner remains the only component that commits, pushes, or opens PRs;
   generated agents still cannot run `git push`/`gh pr create`, and the shared
   checkout stays clean because worktree tasks never touch it.
+
+### Telegram progress notifications
+
+Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) can
+keep one editable Telegram message per job: start, phase changes, throttled
+heartbeats while the agent works, then the final result with the draft PR link
+or a concise failure summary + a few sanitized log lines. Select the behaviour
+with `--notify` (or config `telegram.notifications`, default `progress`):
+
+| Mode | Behaviour |
+|---|---|
+| `off` | no Telegram messages (job state/logs still record phases) |
+| `quiet` | one initial message, then final edit only |
+| `progress` | default: initial message, edits on phase changes (`queued`, `worktree_created`, `agent_running`, `agent_finished`, `pr_opened`/`noop`/`blocked`/`failed`/`timeout`), and periodic heartbeats (`telegram.heartbeat_seconds`, default 45s) with elapsed time and the last safe tool/action summary; always edits the same message |
+| `verbose` | like `progress` plus rate-limited (`telegram.verbose_update_seconds`, default 10s) step/tool detail; still sanitized and truncated |
+
+Progress is derived from `opencode run --format json`; only the step count and
+safe tool summaries (tool name plus file basename or first simple command
+token) are shown. Reasoning, assistant text, prompts, tool arguments, and raw
+log output are never sent. Messages are sanitized (control characters removed,
+tokens/secrets redacted, truncated to Telegram's limit); API/rate-limit errors
+are handled gracefully and never fail the job.
+
+Credentials resolve from the environment first
+(`AUTOPILOT_TELEGRAM_BOT_TOKEN`, `AUTOPILOT_TELEGRAM_CHAT_ID`; also accepts
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`), then the private files used
+by setup (`~/.config/opencode/telegram-bot-token`,
+`~/.config/opencode/telegram-user-id`); override the paths in config with
+`telegram.token_file` / `telegram.chat_id_file`. Tokens and chat IDs are never
+printed, stored in job JSON, or logged. If credentials are missing or the
+network fails, notifications are skipped with a one-line warning and the job
+continues normally. In chat, the generated orchestrator translates owner
+wording: «тихо» → `--notify quiet`, «следи» → `--notify progress` (default),
+«подробно» → `--notify verbose`, and `--notify off` silences updates.
 
 ## Setting up a new project
 
