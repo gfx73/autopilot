@@ -16,6 +16,8 @@ from autopilot_lane.local_runner import (
     encode_issue_metadata,
     main as runner_main,
     parse_issue_base,
+    parse_issue_marker,
+    parse_issue_metadata,
     run_lock,
 )
 
@@ -283,6 +285,7 @@ class LocalRunnerTestBase(unittest.TestCase):
             "TELEGRAM_ALLOWED_USER_ID": "",
             "AUTOPILOT_TASK_MODE": "",
             "AUTOPILOT_JOB_ID": "",
+            "OPENCODE_SESSION_ID": "",
             **extra,
         }
 
@@ -641,6 +644,70 @@ class IsolatedWorktreeTests(LocalRunnerTestBase):
             ["issue", "edit", "42", "--add-label", "approved", "--add-label", "local", "--add-label", "research"],
             commands,
         )
+
+    def test_dispatch_queue_writes_origin_session_marker_from_env(self) -> None:
+        env = self.env(OPENCODE_SESSION_ID="ses_origin_env_1")
+        with mock.patch.dict(os.environ, env, clear=False):
+            outcome = self.make_runner().dispatch(
+                "Implement widget tests", route="queue", base="feature/parent"
+            )
+        self.assertEqual(outcome.status, "issue-created")
+        create = [cmd for cmd in self.gh_commands() if cmd[:2] == ["issue", "create"]][0]
+        body = create[create.index("--body") + 1]
+        metadata, cleaned = parse_issue_metadata(body)
+        self.assertEqual(metadata.get("origin_session_id"), "ses_origin_env_1")
+        self.assertEqual(metadata.get("base"), "feature/parent")
+        base, origin, cleaned_marker = parse_issue_marker(body)
+        self.assertEqual((base, origin), ("feature/parent", "ses_origin_env_1"))
+        self.assertIn("Implement widget tests", cleaned)
+        self.assertEqual(cleaned, cleaned_marker)
+        self.assertNotIn("autopilot-meta", cleaned)
+
+        # Base is omitted when absent; invalid origin ids are ignored.
+        with mock.patch.dict(os.environ, self.env(OPENCODE_SESSION_ID="not a session"), clear=False):
+            outcome = self.make_runner().dispatch("Another queue task", route="queue")
+        self.assertEqual(outcome.status, "issue-created")
+        latest = [cmd for cmd in self.gh_commands() if cmd[:2] == ["issue", "create"]][-1]
+        body2 = latest[latest.index("--body") + 1]
+        metadata2, _ = parse_issue_metadata(body2)
+        self.assertNotIn("origin_session_id", metadata2)
+        self.assertNotIn("base", metadata2)
+
+        # Cloud issues never record a queue origin session.
+        with mock.patch.dict(os.environ, self.env(OPENCODE_SESSION_ID="ses_cloud_1"), clear=False):
+            outcome = self.make_runner().dispatch("Cloud task", route="cloud")
+        self.assertEqual(outcome.status, "issue-created")
+        latest = [cmd for cmd in self.gh_commands() if cmd[:2] == ["issue", "create"]][-1]
+        body3 = latest[latest.index("--body") + 1]
+        metadata3, _ = parse_issue_metadata(body3)
+        self.assertNotIn("origin_session_id", metadata3)
+
+    def test_cli_fallback_with_origin_marker_skips_notification_gracefully(self) -> None:
+        marker = encode_issue_metadata({"origin_session_id": "ses_origin_queue"})
+        body = f"Add tests for the widget.\n\n{marker}\n"
+        env = self.env(
+            FAKE_ISSUE_BODY=body,
+            AUTOPILOT_OPENCODE_URL="",
+            OPENCODE_API_URL="",
+            AUTOPILOT_OPENCODE_PASSWORD="",
+            OPENCODE_SERVER_PASSWORD="",
+            XDG_STATE_HOME="",
+        )
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+            url = self.make_runner().task(7)
+
+        self.assertEqual(url, "https://example.test/pull/99")
+        calls = [json.loads(line) for line in self.opencode_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "run")
+        self.assertIn("--agent", calls[0])
+        self.assertNotIn("autopilot-meta", calls[0][-1])
+        self.assertIn("Add tests for the widget.", calls[0][-1])
+        logs = list((self.repo / ".autopilot" / "logs").glob("*.log"))
+        self.assertTrue(logs)
+        log_text = max(logs, key=lambda path: path.stat().st_mtime).read_text(encoding="utf-8")
+        self.assertIn("origin session notification skipped", log_text)
 
     def test_dispatch_cloud_creates_issue_with_approved_label_only(self) -> None:
         with mock.patch.dict(os.environ, self.env(), clear=False):
@@ -1070,7 +1137,37 @@ class IssueMetadataTests(unittest.TestCase):
         self.assertEqual(cleaned.strip(), "Do the task.")
         self.assertNotIn("autopilot-meta", cleaned)
 
+    def test_roundtrip_with_origin_session_id_and_base(self) -> None:
+        marker = encode_issue_metadata({
+            "base": "feature/parent",
+            "origin_session_id": "ses_origin_123",
+        })
+        body = f"Do the task.\n\n{marker}\n"
+        base, origin, cleaned = parse_issue_marker(body)
+        self.assertEqual(base, "feature/parent")
+        self.assertEqual(origin, "ses_origin_123")
+        self.assertEqual(cleaned.strip(), "Do the task.")
+        self.assertNotIn("autopilot-meta", cleaned)
+        base_only, cleaned_base = parse_issue_base(body)
+        self.assertEqual(base_only, "feature/parent")
+        self.assertEqual(cleaned_base.strip(), "Do the task.")
+
+    def test_invalid_origin_is_ignored_and_invalid_base_still_fails(self) -> None:
+        marker = encode_issue_metadata({"origin_session_id": "not a session"})
+        base, origin, cleaned = parse_issue_marker(f"Task\n\n{marker}\n")
+        self.assertIsNone(base)
+        self.assertIsNone(origin)
+        self.assertEqual(cleaned.strip(), "Task")
+
+        bad_base = encode_issue_metadata({"base": "  "})
+        with self.assertRaisesRegex(RunnerError, "invalid 'base'"):
+            parse_issue_marker(f"Task\n\n{bad_base}\n")
+
     def test_plain_body_unchanged(self) -> None:
+        base, origin, cleaned = parse_issue_marker("Plain body")
+        self.assertIsNone(base)
+        self.assertIsNone(origin)
+        self.assertEqual(cleaned, "Plain body")
         base, cleaned = parse_issue_base("Plain body")
         self.assertIsNone(base)
         self.assertEqual(cleaned, "Plain body")

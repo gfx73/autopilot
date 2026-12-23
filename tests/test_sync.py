@@ -586,6 +586,7 @@ class DriftDetectionTests(SyncTestBase):
                 "worktree_root": "/tmp/absolute",
                 "worktree_ttl_hours": -1,
                 "auto_issue": "yes",
+                "notify_origin_resume": "yes",
             },
         }
         self.write_config(bad)
@@ -596,6 +597,15 @@ class DriftDetectionTests(SyncTestBase):
         self.assertIn("dispatch.worktree_root", message)
         self.assertIn("dispatch.worktree_ttl_hours", message)
         self.assertIn("dispatch.auto_issue", message)
+        self.assertIn("dispatch.notify_origin_resume", message)
+
+    def test_notify_origin_resume_defaults_false_and_accepts_bool(self) -> None:
+        self.assertIs(load_config(ROOT)["dispatch"]["notify_origin_resume"], False)
+        self.write_config({
+            **CONSUMER_CONFIG,
+            "dispatch": {"notify_origin_resume": True},
+        })
+        self.assertIs(load_config(self.consumer)["dispatch"]["notify_origin_resume"], True)
 
 
 class DefaultBotPinTests(unittest.TestCase):

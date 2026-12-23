@@ -25,6 +25,7 @@ import base64
 import json
 import os
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -44,6 +45,66 @@ DEFAULT_SERVER_URL = "http://127.0.0.1:49374"
 DEFAULT_USERNAME = "opencode"
 DEFAULT_TRANSPORT = "auto"
 TRANSPORTS = ("auto", "server", "cli")
+
+SESSION_ID_RE = re.compile(r"^ses_[A-Za-z0-9_-]{1,64}$")
+SESSION_UI_NAMESPACE = "sessionUi"
+MAX_SESSION_TAGS = 8
+MAX_SESSION_TAG_LENGTH = 32
+
+
+def is_valid_session_id(value: Any) -> bool:
+    """Return True for a short safe OpenCode session id (``ses_...``)."""
+
+    return isinstance(value, str) and bool(SESSION_ID_RE.fullmatch(value))
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def sanitize_session_metadata(metadata: Any) -> dict[str, Any]:
+    """Validate untrusted session metadata against the ``sessionUi`` contract.
+
+    Optional generic metadata shape::
+
+        {"sessionUi": {"origin"?: "ses_...", "interactive"?: false,
+                       "tags"?: ["queue", "issue:16", "research", "cli"]}}
+
+    Unknown namespaces/fields and invalid values are ignored; an empty result
+    means no metadata should be sent (ordinary session).
+    """
+
+    if not isinstance(metadata, Mapping):
+        return {}
+    session_ui = metadata.get(SESSION_UI_NAMESPACE)
+    if not isinstance(session_ui, Mapping):
+        return {}
+    cleaned: dict[str, Any] = {}
+    origin = session_ui.get("origin")
+    if is_valid_session_id(origin):
+        cleaned["origin"] = origin
+    interactive = session_ui.get("interactive")
+    if isinstance(interactive, bool):
+        cleaned["interactive"] = interactive
+    raw_tags = session_ui.get("tags")
+    if isinstance(raw_tags, (list, tuple)):
+        tags: list[str] = []
+        for tag in raw_tags:
+            if len(tags) >= MAX_SESSION_TAGS:
+                break
+            if (
+                isinstance(tag, str)
+                and 0 < len(tag) <= MAX_SESSION_TAG_LENGTH
+                and tag.strip()
+                and not _has_control_chars(tag)
+                and tag not in tags
+            ):
+                tags.append(tag)
+        if tags:
+            cleaned["tags"] = tags
+    if not cleaned:
+        return {}
+    return {SESSION_UI_NAMESPACE: cleaned}
 
 
 class OpenCodeServerError(RuntimeError):
@@ -382,6 +443,7 @@ class OpenCodeV2Client:
         model: Any | None = None,
         title: str | None = None,
         permissions: Any | None = None,
+        metadata: Any | None = None,
     ) -> str:
         body: dict[str, Any] = {"location": {"directory": str(directory)}}
         if agent:
@@ -394,6 +456,10 @@ class OpenCodeV2Client:
             body["title"] = title
         if permissions is not None:
             body["permissions"] = permissions
+        if metadata is not None:
+            cleaned_metadata = sanitize_session_metadata(metadata)
+            if cleaned_metadata:
+                body["metadata"] = cleaned_metadata
         result = self._request("POST", "/api/session", body=body)
         data = result.get("data") if isinstance(result, dict) and isinstance(result.get("data"), dict) else result
         session_id = data.get("id") if isinstance(data, dict) else None
@@ -419,6 +485,30 @@ class OpenCodeV2Client:
             f"/api/session/{quoted}/prompt",
             body={"text": text, "delivery": delivery},
         )
+        if isinstance(result, dict) and "data" in result:
+            return result["data"]
+        return result
+
+    def send_synthetic(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        metadata: Any | None = None,
+        delivery: str | None = None,
+        resume: bool | None = None,
+    ) -> Any:
+        quoted = urllib.parse.quote(session_id, safe="")
+        body: dict[str, Any] = {"text": text}
+        if metadata is not None:
+            cleaned_metadata = sanitize_session_metadata(metadata)
+            if cleaned_metadata:
+                body["metadata"] = cleaned_metadata
+        if delivery is not None:
+            body["delivery"] = delivery
+        if resume is not None:
+            body["resume"] = bool(resume)
+        result = self._request("POST", f"/api/session/{quoted}/synthetic", body=body)
         if isinstance(result, dict) and "data" in result:
             return result["data"]
         return result
@@ -1423,6 +1513,7 @@ def run_server_agent(
     agent: str | None = None,
     model: Any | None = None,
     title: str | None = None,
+    metadata: Any | None = None,
     timeout_seconds: float = 180 * 60.0,
     on_session_id: Callable[[str], None] | None = None,
     on_raw_event: Callable[[dict[str, Any]], None] | None = None,
@@ -1444,12 +1535,14 @@ def run_server_agent(
     now_clock = clock or time.monotonic
     session_id: str | None = None
     try:
-        session_id = client.create_session(
-            directory,
-            agent=agent,
-            model=model,
-            title=title,
-        )
+        create_kwargs: dict[str, Any] = {
+            "agent": agent,
+            "model": model,
+            "title": title,
+        }
+        if metadata is not None:
+            create_kwargs["metadata"] = metadata
+        session_id = client.create_session(directory, **create_kwargs)
     except Exception as exc:
         message = _safe_exception_message(exc)
         return ServerRunResult(exit_code=1, outcome="error", error=message)

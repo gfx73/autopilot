@@ -60,6 +60,7 @@ from .job_events import (
 )
 from .opencode_server import (
     OpenCodeV2Client,
+    is_valid_session_id,
     resolve_server_config,
     resolve_transport,
     run_server_agent,
@@ -168,16 +169,61 @@ def parse_issue_metadata(body: str) -> tuple[dict[str, Any], str]:
     return data, cleaned
 
 
+def _validated_issue_base(metadata: dict[str, Any]) -> str | None:
+    base = metadata.get("base")
+    if base is None:
+        return None
+    if not isinstance(base, str) or not base.strip():
+        raise RunnerError("invalid 'base' value in autopilot issue metadata")
+    return base.strip()
+
+
+def _validated_origin_session_id(metadata: dict[str, Any]) -> str | None:
+    origin = metadata.get("origin_session_id")
+    return origin if is_valid_session_id(origin) else None
+
+
+def parse_issue_marker(body: str) -> tuple[str | None, str | None, str]:
+    """Extract stacked base, optional origin session id, and cleaned issue body.
+
+    Invalid/missing origin ids are ignored (metadata is untrusted); an invalid
+    ``base`` value still raises because stacked bases must fail clearly.
+    """
+
+    metadata, cleaned = parse_issue_metadata(body)
+    base = _validated_issue_base(metadata)
+    origin_session_id = _validated_origin_session_id(metadata)
+    return base, origin_session_id, cleaned
+
+
 def parse_issue_base(body: str) -> tuple[str | None, str]:
     """Extract the stacked-task base reference and cleaned issue body."""
 
-    metadata, cleaned = parse_issue_metadata(body)
-    base = metadata.get("base")
-    if base is None:
-        return None, cleaned
-    if not isinstance(base, str) or not base.strip():
-        raise RunnerError("invalid 'base' value in autopilot issue metadata")
-    return base.strip(), cleaned
+    base, _origin, cleaned = parse_issue_marker(body)
+    return base, cleaned
+
+
+SESSION_TITLE_LIMIT = 100
+
+
+def _session_title(prefix: str, text: str) -> str:
+    collapsed = " ".join(str(text or "").split())
+    title = f"{prefix}: {collapsed}" if collapsed else prefix
+    if len(title) > SESSION_TITLE_LIMIT:
+        title = title[: SESSION_TITLE_LIMIT - 3].rstrip() + "..."
+    return title
+
+
+def _session_metadata(*, tags: list[str], origin_session_id: str | None = None) -> dict[str, Any]:
+    session_ui: dict[str, Any] = {"interactive": False, "tags": list(tags)}
+    if origin_session_id and is_valid_session_id(origin_session_id):
+        session_ui["origin"] = origin_session_id
+    return {"sessionUi": session_ui}
+
+
+def _open_code_origin_session_id() -> str | None:
+    raw = os.environ.get("OPENCODE_SESSION_ID", "").strip()
+    return raw if is_valid_session_id(raw) else None
 
 
 def is_valid_branch_name(name: str) -> bool:
@@ -373,6 +419,7 @@ class LocalRunner:
         self.job_dir = self._project_path(dispatch_cfg.get("job_root", ".autopilot/jobs"))
         self.worktree_ttl_hours = float(dispatch_cfg.get("worktree_ttl_hours", 72) or 0)
         self.auto_issue = bool(dispatch_cfg.get("auto_issue", True))
+        self.notify_origin_resume = bool(dispatch_cfg.get("notify_origin_resume", False))
         telegram_cfg = self.config.get("telegram") or {}
         if not isinstance(telegram_cfg, dict):
             telegram_cfg = {}
@@ -2027,6 +2074,62 @@ class LocalRunner:
         except RunnerError:
             return None
 
+    def _resolve_origin_notify_client(self, log: RunLog) -> Any | None:
+        if self.opencode_client is not None:
+            return self.opencode_client
+        server_cfg = resolve_server_config(self.opencode_config)
+        if server_cfg is None:
+            log.write("origin session notification skipped: local OpenCode v2 server unavailable")
+            return None
+        self._add_sensitive_secrets(server_cfg.secrets)
+        return OpenCodeV2Client(server_cfg)
+
+    def _notify_origin_session(
+        self,
+        log: RunLog,
+        *,
+        issue: int,
+        origin_session_id: str,
+        status: str,
+        url: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """Best-effort local synthetic notification to the originating chat session."""
+
+        try:
+            if not is_valid_session_id(origin_session_id):
+                return
+            if url:
+                tail = url
+            elif status == "noop":
+                tail = "no changes"
+            elif status in ("blocked", "failed", "timeout"):
+                cleaned = sanitize_text(
+                    detail or "", max_length=120, secrets=self._sensitive_values
+                )
+                tail = cleaned or "error"
+            else:
+                tail = "no changes"
+            message = f"Issue #{issue} {status}: {tail}"
+            client = self._resolve_origin_notify_client(log)
+            if client is None:
+                return
+            self._add_sensitive_secrets(tuple(getattr(client, "secrets", ()) or ()))
+            client.send_synthetic(
+                origin_session_id,
+                message,
+                resume=self.notify_origin_resume,
+            )
+            log.write(f"notified origin session {origin_session_id} (issue #{issue} {status})")
+        except Exception as exc:
+            cleaned = sanitize_text(
+                str(exc), max_length=160, secrets=self._sensitive_values
+            ) or type(exc).__name__
+            try:
+                log.write(f"origin session notification failed: {cleaned}")
+            except Exception:
+                pass
+
     def _run_agent_server(
         self,
         client: Any,
@@ -2034,6 +2137,8 @@ class LocalRunner:
         log: RunLog,
         *,
         job_id: str | None = None,
+        title: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> int:
         client_secrets = tuple(getattr(client, "secrets", ()) or ())
         self._add_sensitive_secrets(client_secrets)
@@ -2082,6 +2187,8 @@ class LocalRunner:
             prompt=prompt,
             agent=self.agent,
             model=self.model,
+            title=title,
+            metadata=metadata,
             timeout_seconds=float(self.timeout_minutes) * 60.0,
             on_session_id=on_session_id,
             on_raw_event=on_raw_event,
@@ -2233,6 +2340,8 @@ class LocalRunner:
         log: RunLog,
         *,
         job_id: str | None = None,
+        title: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> int:
         self.timed_out = False
         self._last_agent_error = None
@@ -2250,7 +2359,7 @@ class LocalRunner:
             client = self._resolve_server_client(log)
             if client is not None:
                 return self._run_agent_server(
-                    client, prompt, log, job_id=job_id
+                    client, prompt, log, job_id=job_id, title=title, metadata=metadata
                 )
             if transport == "server":
                 message = "OpenCode v2 server is not configured or unavailable"
@@ -2390,6 +2499,10 @@ class LocalRunner:
             log = self._open_log(f"task-{issue_number}")
             claimed = False
             opened_pr = False
+            origin_session_id: str | None = None
+            notify_status = "failed"
+            notify_detail: str | None = None
+            notify_url: str | None = None
             try:
                 self._info("checking repository state")
                 self.ensure_git_repo()
@@ -2417,7 +2530,9 @@ class LocalRunner:
                         "--body", f"🤖 Local autopilot claimed this issue (branch `{branch_prefix}`) at {utc_now()}.",
                     )
 
-                issue_base, body = parse_issue_base(raw_body)
+                issue_metadata, body = parse_issue_metadata(raw_body)
+                origin_session_id = _validated_origin_session_id(issue_metadata)
+                issue_base = _validated_issue_base(issue_metadata)
                 effective_base = base or issue_base
                 resolved_base = self.resolve_base(effective_base) if effective_base else None
                 base_ref = resolved_base.ref if resolved_base else "origin/main"
@@ -2425,7 +2540,8 @@ class LocalRunner:
                     self._info(f"using stacked base {resolved_base.note} ({base_ref})")
                 branch = self.create_branch(branch_prefix, base_ref=base_ref)
                 self._info(f"created branch {branch}")
-                template = "local_research.md" if self.research_label in labels else "local_issue.md"
+                is_research = self.research_label in labels
+                template = "local_research.md" if is_research else "local_issue.md"
                 values = {
                     "issue_number": str(issue_number),
                     "issue_title": title,
@@ -2435,12 +2551,23 @@ class LocalRunner:
                     "branch": branch,
                     "date": today(),
                 }
-                if self.research_label in labels:
+                if is_research:
                     values["question"] = f"{title}\n\n{body}".strip()
                 prompt = self.render_prompt(template, **values)
+                tags = ["queue", f"issue:{issue_number}"]
+                if is_research:
+                    tags.append("research")
+                session_title = _session_title(f"Issue #{issue_number}", title)
+                session_metadata = _session_metadata(
+                    tags=tags, origin_session_id=origin_session_id
+                )
                 self.reset_result()
-                code = self.run_agent(prompt, log)
+                code = self.run_agent(
+                    prompt, log, title=session_title, metadata=session_metadata
+                )
                 if code != 0:
+                    notify_status = "timeout" if self.timed_out else "failed"
+                    notify_detail = self._last_agent_error or f"agent failed with exit code {code}"
                     self._info(f"agent failed with exit code {code}; leaving branch {branch} for inspection")
                     self.branch = None
                     if claimed and not self.dry_run:
@@ -2455,6 +2582,15 @@ class LocalRunner:
                     default_title=title,
                     extra_body=f"Closes #{issue_number}.",
                 )
+                notify_url = url
+                result_status = self.last_result.status if self.last_result else None
+                if url:
+                    notify_status = result_status or "changed"
+                else:
+                    notify_status = (
+                        "blocked" if result_status == "blocked" else "noop"
+                    )
+                    notify_detail = self.last_result.summary if self.last_result else None
                 if claimed and not self.dry_run:
                     if url:
                         opened_pr = True
@@ -2468,6 +2604,8 @@ class LocalRunner:
                     self._gh("issue", "comment", str(issue_number), "--body", message)
                 return url
             except RunnerError as exc:
+                if notify_status == "failed" and not notify_detail:
+                    notify_detail = str(exc)
                 if claimed and not self.dry_run:
                     with contextlib.suppress(RunnerError):
                         self._gh(
@@ -2476,6 +2614,15 @@ class LocalRunner:
                         )
                 raise
             finally:
+                if origin_session_id and not self.dry_run:
+                    self._notify_origin_session(
+                        log,
+                        issue=issue_number,
+                        origin_session_id=origin_session_id,
+                        status=notify_status,
+                        url=notify_url,
+                        detail=notify_detail,
+                    )
                 # Keep local-wip while the draft PR awaits review so the queue
                 # does not pick the same issue again. Release it on failure,
                 # no-op, or blocked runs.
@@ -2576,6 +2723,7 @@ class LocalRunner:
         claimed = False
         opened_pr = False
         keep_worktree = False
+        origin_session_id: str | None = None
         try:
             if job_id:
                 current_job: dict[str, Any] = {}
@@ -2636,7 +2784,9 @@ class LocalRunner:
 
             issue_base: str | None = None
             if issue is not None:
-                issue_base, body = parse_issue_base(body)
+                issue_metadata, body = parse_issue_metadata(body)
+                origin_session_id = _validated_origin_session_id(issue_metadata)
+                issue_base = _validated_issue_base(issue_metadata)
             effective_base = base or issue_base
             resolved_base = self.resolve_base(effective_base) if effective_base else None
             base_ref = resolved_base.ref if resolved_base else "origin/main"
@@ -2675,6 +2825,22 @@ class LocalRunner:
                 default_title = title or f"Local task {today()}"
 
             prompt = self.render_prompt(template, **values)
+            if issue is not None:
+                tags = ["queue", f"issue:{issue}"]
+                if research:
+                    tags.append("research")
+                session_title = _session_title(f"Issue #{issue}", title or f"issue-{issue}")
+                session_metadata = _session_metadata(
+                    tags=tags, origin_session_id=origin_session_id
+                )
+            else:
+                first_line = instructions.strip().splitlines()[0].strip() if instructions.strip() else ""
+                if research:
+                    session_title = _session_title("Research", first_line)
+                    session_metadata = _session_metadata(tags=["cli", "research"])
+                else:
+                    session_title = _session_title("Task", first_line)
+                    session_metadata = _session_metadata(tags=["cli"])
             self.reset_result()
             self._notify_phase(
                 job_id,
@@ -2682,7 +2848,13 @@ class LocalRunner:
                 status="running" if job_id else None,
                 action="agent started",
             )
-            code = self.run_agent(prompt, log, job_id=job_id)
+            code = self.run_agent(
+                prompt,
+                log,
+                job_id=job_id,
+                title=session_title,
+                metadata=session_metadata,
+            )
             if code != 0:
                 reason = "timed out" if self.timed_out else f"failed with exit code {code}"
                 message = f"agent {reason}; keeping worktree {worktree_path} and branch {branch_name} for inspection"
@@ -2790,6 +2962,18 @@ class LocalRunner:
             if claimed and not self.dry_run and not opened_pr:
                 with contextlib.suppress(RunnerError):
                     self._gh("issue", "edit", str(issue), "--remove-label", self.wip_label)
+            if issue is not None and origin_session_id and not self.dry_run:
+                notify_detail = outcome.message
+                if outcome.status in ("failed", "timeout") and self._last_agent_error:
+                    notify_detail = self._last_agent_error
+                self._notify_origin_session(
+                    log,
+                    issue=issue,
+                    origin_session_id=origin_session_id,
+                    status=outcome.status,
+                    url=outcome.url,
+                    detail=notify_detail,
+                )
             final_phase = self._phase_for_outcome(outcome)
             log.close()
             self.log = None
@@ -3068,7 +3252,14 @@ class LocalRunner:
             raise RunnerError("automatic GitHub issue creation is disabled (dispatch.auto_issue=false)")
         self.ensure_git_repo()
         notify_mode = self._resolve_notify_mode(notify)
-        metadata = encode_issue_metadata({"base": base}) if base else ""
+        marker: dict[str, Any] = {}
+        if base:
+            marker["base"] = base
+        if route == "queue":
+            origin_session_id = _open_code_origin_session_id()
+            if origin_session_id:
+                marker["origin_session_id"] = origin_session_id
+        metadata = encode_issue_metadata(marker) if marker else ""
         body = self.render_prompt(
             "dispatch_issue.md",
             route=route,

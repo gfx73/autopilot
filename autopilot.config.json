@@ -28,7 +28,8 @@
     "worktree_root": ".autopilot/worktrees",
     "job_root": ".autopilot/jobs",
     "worktree_ttl_hours": 72,
-    "auto_issue": true
+    "auto_issue": true,
+    "notify_origin_resume": false
   },
   "telegram": {
     "projects_root": "~/opencode",

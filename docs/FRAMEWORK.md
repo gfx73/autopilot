@@ -134,7 +134,8 @@ defaults live in `src/autopilot_lane/config.py`.
     "worktree_root": ".autopilot/worktrees",  // gitignored isolated worktrees
     "job_root": ".autopilot/jobs",            // detached job status/log files
     "worktree_ttl_hours": 72,            // stale worktrees pruned on next run (0 disables)
-    "auto_issue": true                   // allow dispatcher to create GitHub issues
+    "auto_issue": true,                  // allow dispatcher to create GitHub issues
+    "notify_origin_resume": false        // synthetic issue completion message resume flag (queue origin)
   },
   "telegram": {
     "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
@@ -382,7 +383,17 @@ fresh-process sync automatically.
   `origin/main`. The main checkout is never touched, so interactive sessions
   cannot block it with uncommitted changes. Detached jobs store
   status/progress/log files under `dispatch.job_root` (`<id>.json`, optional
-  `<id>.events.jsonl`) and are queried with `job`.
+  `<id>.events.jsonl`) and are queried with `job`. Queue dispatch also records
+  `OPENCODE_SESSION_ID` as `origin_session_id` in the issue marker (validated;
+  omitted/invalid ignored); issue tasks use titles `Issue #N: <title>` and
+  `sessionUi` metadata (`origin`, `interactive: false`, tags
+  `["queue","issue:N"(+"research")]`), direct worktree tasks use `Task:`/
+  `Research:` titles and `["cli"(+"research")]` tags, and after finalizing an
+  issue task with an origin marker the runner best-effort posts a synthetic
+  completion message via the same local server discovery
+  (`POST /api/session/{origin}/synthetic`, `dispatch.notify_origin_resume`,
+  default false); failures are logged sanitized and never fail the task. See
+  `docs/AUTOPILOT.md` for the `sessionUi` contract.
 - `worktree`/`dispatch` accept `--notify full|compact|slim|off` (default
   `telegram.notifications`, default `full`). The default agent execution path
   uses the local OpenCode v2 server API + SSE event stream
@@ -390,7 +401,8 @@ fresh-process sync automatically.
   registry discovery `$XDG_STATE_HOME/opencode/service.json` / `~/.local/state/
   opencode/service.json` / legacy `~/.config/opencode/service.json` with
   config/env overrides, session creation in the worktree directory with
-  agent/model, prompt submission, clean interrupt on timeout/abort,
+  agent/model/title/validated `sessionUi` metadata, prompt submission, synthetic
+  origin-session completion messages, clean interrupt on timeout/abort,
   `permission.asked` auto-reply `once` for headless `--auto` equivalence, and
   raw event logging to the local run log). `V2EventTranslator` converts raw
   events (and v1-style part snapshots) into safe internal events: assistant
