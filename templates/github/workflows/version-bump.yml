@@ -2,8 +2,8 @@
 #
 # Variant B — pre-merge bump + merge gate:
 #   * version-bump: when a same-repository PR to main is moved out of draft
-#     (ready_for_review) or gets a bump:* label while not a draft (also
-#     opened/reopened when not draft), compute the target version from the
+#     (ready_for_review) or gets a bump:* label added/removed while not a draft
+#     (also opened/reopened when not draft), compute the target version from the
 #     latest origin/main VERSION and the PR labels bump:major/bump:minor/
 #     bump:patch (default patch; precedence major > minor > patch), and push a
 #     bot commit updating VERSION on the PR branch when needed. It never runs
@@ -41,7 +41,12 @@ name: Version bump
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled, edited]
+    # `edited` is omitted on purpose: title/body edits do not change PR head
+    # VERSION or its commit SHA, so they would only create duplicate runs. The
+    # rare base-retarget to main is covered by the next synchronize/label event
+    # or a manual re-run; the required version-check still blocks merge until
+    # then.
+    types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled]
     branches: [main]
 
 permissions:
@@ -58,7 +63,8 @@ jobs:
       (github.event.action == 'opened' ||
        github.event.action == 'reopened' ||
        github.event.action == 'ready_for_review' ||
-       (github.event.action == 'labeled' && startsWith(github.event.label.name, 'bump:')))
+       ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+        startsWith(github.event.label.name, 'bump:')))
     runs-on: ubuntu-latest
     concurrency:
       group: version-bump-pr-${{ github.event.pull_request.number }}

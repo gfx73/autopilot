@@ -402,10 +402,17 @@ Sources live under `workflows/` in this repo and are generated into
   `OPENAI_API_KEY=${{ secrets.OPENCODE_API_KEY }}`, model
   `openai/deepseek-v4.1-flash`, agent sandbox disabled, `strict: false`,
   schedule daily at 04:23 UTC (explicit cron so the compiled lock is identical
-  across repos; gh-aw warns about the fixed time) + `/repo-assist` slash command + `approved` label command
-  (kept), `reaction: eyes`, 30-minute timeout, at most 2 draft PRs, repo memory
-  (`memory/repo-assist-memory`) validated `notes.json`, hybrid lane
-  coordination rules, and safe outputs (comments/issues/PRs/labels).
+  across repos; gh-aw warns about the fixed time) + `/repo-assist` slash command
+  restricted to `events: [issues, issue_comment, pull_request_comment]` (so PR/discussion/review
+  events do not create skipped runs) + `approved` label command (kept) with an
+  activation-level guard that skips label-triggered runs on issues already
+  labelled `local`, `local-wip`, or `research` (explicit `/repo-assist`
+  commands still pass), `reaction: eyes`, 30-minute timeout, at most 2 draft
+  PRs, repo memory (`memory/repo-assist-memory`) validated `notes.json`, hybrid
+  lane coordination rules, and safe outputs (comments/issues/PRs/labels).
+  Note: gh-aw v1.5.4 still emits a `push_repo_memory` job with
+  `if: always() && (!cancelled())` that runs even when activation is skipped;
+  reducing trigger events limits its cost until upstream fixes the condition.
 - `workflows/shared/opencode.md` — vendored experimental OpenCode engine
   definition from `github/gh-aw` pinned to
   `25d7e08d156b19d0322779766f4b03798e37dca5` (OpenCode CLI 2.0.26).
@@ -440,12 +447,14 @@ PRs no longer need a manual `VERSION` bump, and the workflow never mutates
    or fresh PR with no bump shows a failing `version-check` until it is bumped
    (expected — the check is a merge gate).
 2. **Mark the PR ready** (`Ready for review` in the UI, or `gh pr ready N`), or
-   add a bump label while the PR is not a draft. The **auto-bump** job runs on
-   `pull_request` events `opened`, `reopened`, `ready_for_review`, and `labeled`
-   (only for `bump:*` labels) when the PR is not a draft and comes from the
-   same repository. It does **not** run on `synchronize` (no branch churn on
-   every code push) and skips fork PRs. A bump label added while the PR is still
-   draft records the intent; it takes effect when the PR later becomes ready.
+   add/remove a bump label while the PR is not a draft. The **auto-bump** job
+   runs on `pull_request` events `opened`, `reopened`, `ready_for_review`, and
+   `labeled`/`unlabeled` (only for `bump:*` labels) when the PR is not a draft
+   and comes from the same repository. It does **not** run on `synchronize`
+   (no branch churn on every code push) and skips fork PRs. A bump label added
+   while the PR is still draft records the intent; it takes effect when the PR
+   later becomes ready, and removing a `bump:*` label recomputes a bot bump to
+   the default `patch` target.
 3. **Auto-bump computes the target** from the latest `origin/main` `VERSION`
    (fetched with full history) and the PR labels, then updates `VERSION` on the
    PR head branch with a `github-actions[bot]` commit
@@ -453,7 +462,10 @@ PRs no longer need a manual `VERSION` bump, and the workflow never mutates
    passes. Repeated runs with the same state are idempotent no-ops.
 4. **Merge gate** `version-check` (job id/name `version-check`, read-only)
    runs on `opened`, `reopened`, `ready_for_review`, `labeled`, `unlabeled`,
-   `synchronize`, and `edited` PR events. It checks out the PR head
+   and `synchronize` PR events (`edited` is intentionally omitted because
+   title/body edits do not change PR head `VERSION`/SHA; a rare base retarget
+   to `main` is covered by the next synchronize/label event or manual re-run,
+   and the required check blocks merge until then). It checks out the PR head
    (`refs/pull/<N>/head`), fetches the latest `origin/main`, and requires PR
    `VERSION` to be valid strict `MAJOR.MINOR.PATCH` semver and **strictly
    greater** than latest `origin/main` `VERSION`. Equal/lower/invalid fails
@@ -496,6 +508,11 @@ so the workflow YAML does not duplicate semver logic in shell:
   value is invalid or `<= main` (e.g. stale/colliding branch), the plan fails
   clearly instead of overwriting the manual edit — rebase and set a higher
   value, or revert the manual change to use bump labels.
+  Auto-bump itself defaults to `patch`; do not instruct local agents to
+  hand-bump `VERSION` to a minor version in self-hosted tasks (the historical
+  `0.3.4 → 0.4.0` and `0.4.0 → 0.5.0` commits were manual task overrides, not
+  auto-bump commits). Mark the PR ready and let the workflow bump `patch`, or
+  add `bump:minor`/`bump:major` when a larger bump is intended.
 - **Unmodified stale branch** (no PR commit touched `VERSION`, PR value behind
   latest main) → update to the target computed from latest main.
 - Invalid semver anywhere fails clearly; `VERSION` must be strict `X.Y.Z`.

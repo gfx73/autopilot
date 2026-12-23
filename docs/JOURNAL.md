@@ -40,6 +40,52 @@ Both lanes and the human append entries. Newest first.
   step), `docs/HYPOTHESES.md` (H-007), this entry, and the research report.
   Checks: `scripts/autopilot check` and full unittest suite.
 
+## 2026-12-23 — Review GitHub Actions workflows: gh-aw triggers and VERSION bumps
+
+- Audited `.github/workflows/` runs/logs and the sources/templates. Confirmed
+  Repo Assist was starting the cloud agent on issues already owned by the local
+  lane: `approved` label events for issues created with `approved`+`local`
+  (`#16`, `#17`, `#18`, `#21`, `#22`) activated the agent even though the
+  prompt only returned `noop`/`reported_no_action` (for example runs
+  `51247187994` on #22 and `51247188651` on #21, plus duplicate `issues` runs
+  for the other labels and skipped `pull_request`/discussion runs). Fixed in
+  `workflows/repo-assist.md`: `slash_command.events` is restricted to
+  `[issues, issue_comment, pull_request_comment]` (removes `pull_request` body,
+  `pull_request_review_comment`, `discussion`, and `discussion_comment` trigger
+  noise while keeping issue/PR comments), and a top-level activation `if:`
+  skips the `approved` label command when the issue already carries `local`,
+  `local-wip`, or `research` (explicit `/repo-assist` commands still pass).
+  Recompiled with gh-aw v1.5.4 and synced the lock.
+- Found an upstream gh-aw v1.5.4 limitation that could not be fixed from the
+  workflow source without hand-editing generated files: the generated
+  `push_repo_memory` job uses `if: always() && (!cancelled())` and runs even
+  when `pre_activation`/`activation`/`agent` are skipped (seen on every skipped
+  `issues`/`issue_comment`/`pull_request` run). Restricting triggers reduces
+  its frequency; recommend follow-up upstream/gh-aw change (or a dedicated
+  gh-aw report) to gate it on activation/agent. The 7 runs for #21/#22 at
+  04:28 were GitHub's per-label `labeled` events; only the `approved` event
+  activated the agent and the new `if:` now skips those local-lane issues.
+- Root-caused the minor `VERSION` jumps: `0.3.4 → 0.4.0` (`8f531d7`) and
+  `0.4.0 → 0.5.0` (`025f9ed`) are manual `Autopilot Local` commits whose
+  task bodies explicitly asked agents to bump to the next minor (issues #16
+  and #17), not workflow bumps. The first real auto-bump (`run 51251285142`
+  on PR #23, labels `local`) correctly computed `0.5.0 → 0.5.1` (`patch`,
+  `reason: no-bump-yet`, commit `7c4b2bc`), and the gate passed in
+  `51251347457`. `decide_pr_bump` and label parsing already default to
+  `patch` and preserve manual overrides by design; added regression tests
+  documenting the manual-override history and the bot patch bump, and updated
+  docs to tell self-hosted tasks not to hand-bump `VERSION` (use PR ready +
+  workflow default `patch`, or `bump:minor`/`bump:major` labels).
+- Fixed workflow edge cases in `templates/github/workflows/version-bump.yml`:
+  removing a `bump:*` label now triggers auto-bump recomputation
+  (`unlabeled` + `startsWith(label, 'bump:')`) back to the default patch
+  target, and `edited` was removed from `pull_request` types (title/body edits
+  do not change head VERSION/SHA and only caused duplicate runs). Updated
+  AGENTS.md/README/docs/FRAMEWORK/AUTOPILOT and tests.
+- Verified: `scripts/autopilot sync`, `gh aw compile repo-assist`,
+  `scripts/autopilot sync`, `gh aw validate repo-assist`,
+  `scripts/autopilot check`, and full unittest suite (224 tests OK).
+
 ## 2026-12-23 — Research: consolidate Telegram bot into a TypeScript fork
 
 - Researched upstream `grinev/opencode-telegram-bot` at v0.31.0

@@ -423,12 +423,13 @@ In `gfx73/autopilot`:
   `src/autopilot_lane/versioning.py` (`python3 -m autopilot_lane.versioning
   plan|gate|commit-subject`) keeps semver logic in tested Python, not shell.
   When a same-repository PR to `main` is moved out of draft
-  (`ready_for_review`), reopened, or labeled with `bump:patch`/`bump:minor`/
-  `bump:major` while not a draft (`labeled` trigger is limited to `bump:*`
-  labels; auto-bump never runs on `synchronize` and never mutates `main`), the
-  workflow computes the target from latest `origin/main` `VERSION` (default
+  (`ready_for_review`), reopened, or labeled/unlabeled with `bump:patch`/
+  `bump:minor`/`bump:major` while not a draft (`labeled`/`unlabeled` trigger is
+  limited to `bump:*` labels; auto-bump never runs on `synchronize` and never
+  mutates `main`), the workflow computes the target from latest `origin/main` `VERSION` (default
   `patch`; conflicting labels use deterministic precedence `major > minor >
-  patch`; unknown `bump:*` fails clearly) and pushes a bot commit
+  patch`; unknown `bump:*` fails clearly; removing a `bump:*` label recomputes
+  a bot bump to the default patch target) and pushes a bot commit
   `chore(version): bump VERSION to X.Y.Z` to the PR head branch after
   `scripts/autopilot check` passes. Decision rules: PR `VERSION` equal to main
   → write target; last PR `VERSION` change was a bot bump commit → recompute to
@@ -443,7 +444,10 @@ In `gfx73/autopilot`:
   clearly otherwise; job-level concurrency group is per PR.
 - Merge gate job `version-check` (stable required status check, read-only
   permissions) runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/
-  `unlabeled`/`synchronize`/`edited` events: it checks out the PR head
+  `unlabeled`/`synchronize` events (`edited` is omitted: title/body edits do
+  not change PR head `VERSION`/SHA; a base retarget to `main` is covered by the
+  next synchronize/label event or manual re-run, and the required check blocks
+  merge until then): it checks out the PR head
   (`refs/pull/<N>/head`), fetches latest `origin/main`, and fails with
   `VERSION X must be greater than main Y; add a bump before merge` when the PR
   `VERSION` is invalid, equal, or lower. It compares against latest
@@ -465,6 +469,14 @@ In `gfx73/autopilot`:
   (no write token/secrets on fork pull_request events) and must bump `VERSION`
   manually to pass the gate; token/fork/branch-protection details are in
   `docs/AUTOPILOT.md`.
+- Cloud workflow triggers: `workflows/repo-assist.md` restricts
+  `slash_command` to `events: [issues, issue_comment, pull_request_comment]` (avoiding skipped
+  `pull_request`/discussion/review-comment runs) and adds an activation-level
+  `if:` guard so the `approved` label command does not start a cloud agent run
+  on issues already labelled `local`, `local-wip`, or `research` (explicit
+  `/repo-assist` commands still pass). gh-aw v1.5.4 still emits an
+  always-running `push_repo_memory` job (`if: always() && (!cancelled())`) even
+  when activation is skipped; reducing trigger events limits its cost.
 - `scripts/autopilot check` verifies the same generated files until
   `gh aw compile repo-assist` updates the compiled artifacts.
 - Workflow changes: edit `workflows/` → `scripts/autopilot sync` →

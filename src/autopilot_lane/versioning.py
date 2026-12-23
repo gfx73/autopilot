@@ -6,8 +6,9 @@ version in ``VERSION``. Its self-hosted GitHub Actions workflow
 "pre-merge bump + merge gate" design (variant B):
 
 * **Before merge**, when a PR is marked ready for review (or a ``bump:*`` label
-  is added while it is not a draft), a same-repository PR branch is updated with
-  a bot commit bumping ``VERSION`` relative to the latest ``origin/main``.
+  is added or removed while it is not a draft), a same-repository PR branch is
+  updated with a bot commit bumping ``VERSION`` relative to the latest
+  ``origin/main``.
 * **The merge gate** ``version-check`` verifies on every PR event that the PR
   head ``VERSION`` is valid semver and strictly greater than the latest
   ``origin/main`` ``VERSION``. The owner enables it as a required status check on
