@@ -644,8 +644,11 @@ Generated templates live at `ops/launchd/<label_prefix>.{queue,cycle,telegram-bo
   `queue_timeout_minutes` (180), wrapped in `/usr/bin/caffeinate -i`.
 - `<prefix>.cycle` — daily at `cycle_hour:cycle_minute` (10:00) runs `cycle`;
   timeout `cycle_timeout_minutes` (90), wrapped in `caffeinate -i`.
-- `<prefix>.telegram-bot` — `opencode-telegram start` with `KeepAlive` and
-  `RunAtLoad`.
+- `<prefix>.telegram-bot` — pinned fork wrapper
+  `~/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot start`
+  (installed by `scripts/setup-telegram-bot.sh`) with `KeepAlive` and
+  `RunAtLoad`. `scripts/install-launchd.sh bot` verifies the wrapper exists and
+  tells you to run `scripts/setup-telegram-bot.sh` if it is missing.
 
 ```bash
 scripts/install-launchd.sh all       # or: queue | cycle | bot
@@ -663,44 +666,144 @@ awake and online; missed events coalesce into one catch-up run.
 
 ## Telegram control (optional)
 
-**Current status (2026-12-23):** the Python runner no longer talks to Telegram
-and instead writes the durable job journal described below
-([`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md)). The Telegram bot consolidation plan
-(H-006 / issue #30) moves all Telegram rendering/transport/commands into a
-separate TypeScript fork of `grinev/opencode-telegram-bot`; that fork repo
-(`gfx73/opencode-telegram-bot`) is not created yet, so the existing setup
-script still installs upstream `@grinev/opencode-telegram-bot@0.31.0` and it
-will not consume the new journal until the fork milestones M0/M1 are completed.
-Job state/reports/events remain available via `scripts/autopilot-local job`
-meanwhile. Setup:
+**Current status (2026-12-23, M4):** the Python runner no longer talks to
+Telegram and writes the durable job journal described below
+([`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md)). All Telegram transport, rendering,
+streaming, commands and credentials live in the TypeScript fork
+[`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
+(package `@gfx73/opencode-telegram-bot`, bin `opencode-telegram-autopilot`),
+pinned by `telegram.bot_repo` and `telegram.bot_ref` in
+`autopilot.config.json` (defaults `gfx73/opencode-telegram-bot` and
+`v0.31.0-autopilot.1`). Setup installs/builds that pinned ref into a per-user
+install directory and points launchd at its wrapper; it no longer uses the
+legacy global `@grinev/opencode-telegram-bot` package. The fork keeps the
+upstream app home `~/Library/Application Support/opencode-telegram-bot` (or
+`$OPENCODE_TELEGRAM_HOME`), so `.env`, `settings.json`, logs, `run/` and
+`local-commands/` are shared with the legacy bot. Job state/reports/events
+remain available offline via `scripts/autopilot-local job`. Note: the fork
+repository release tag (`v0.31.0-autopilot.1`) and M1/M3 fork modules are still
+pending owner/fork-side work; until that tag is published, setup fails clearly
+at clone/tag resolution (use `--bot-repo`/`--bot-ref` or
+`OPENCODE_TELEGRAM_INSTALL_DIR` to test a local/custom ref, or roll back per the
+runbook below).
 
-`scripts/setup-telegram-bot.sh` configures
-[`grinev/opencode-telegram-bot`](https://github.com/grinev/opencode-telegram-bot)
-(v0.31.0, Node 26, OpenCode V2 service) for the local lane (legacy bot; the
-script will be repointed to the fork install/wrapper in M4):
+### Setup
 
 1. Create a bot with @BotFather; get your numeric ID from @userinfobot. Put
    credentials in private files (never in the repo; mode 600):
    `~/.config/opencode/telegram-bot-token` and
    `~/.config/opencode/telegram-user-id` (or export `TELEGRAM_BOT_TOKEN`,
    `TELEGRAM_ALLOWED_USER_ID`).
-2. Run `scripts/setup-telegram-bot.sh` (`--no-install` to only write `.env`).
-   It validates the token/user ID, reads the server password via
-   `opencode service get password`, writes mode-600 `.env` to
-   `~/Library/Application Support/opencode-telegram-bot/.env` (server version
-   `v2`, service mode, API URL `http://127.0.0.1:49374`, model
-   provider/ID from `agent.model`, locale/task limit/timeout/`projects_root`
-   from `telegram.*` in config), and installs/starts the launchd bot agent.
-   Secrets are never echoed. The script does not restart a running bot.
-3. Open the bot in Telegram, press Start, and send `/status` or `/projects`.
-   Useful commands: `/projects`, `/open`, `/new`, `/sessions`, `/models`,
-   `/task` + `/tasklist`, `/goal`, `/commands`, `/worktree`, `/status`,
-   `/usage`; inline buttons approve permissions/questions.
+2. Run `scripts/setup-telegram-bot.sh` (options: `--no-install` to skip
+   launchd, `--bot-ref REF` / `--bot-repo OWNER/REPO` to override the config
+   pin, `--skip-build` to skip `npm run build`, `--reinstall` to force a
+   rebuild, `--restart` to `launchctl kickstart -k` the agent afterwards).
+   The script:
+   - validates the token format, numeric user ID, `opencode` binary, server
+     password (`opencode service get password`), and `projects_root` as before;
+   - checks absolute `node` path and Node engine rules matching the fork
+     (`22.14+`, `23.6+`, `24+`), plus `git` and `npm`;
+   - installs to
+     `${OPENCODE_TELEGRAM_INSTALL_DIR:-~/.local/share/autopilot/opencode-telegram-bot}`
+     by cloning `https://github.com/<bot_repo>.git` at the pinned tag/commit
+     into a temp dir, verifying the resolved commit, running
+     `npm ci --no-audit --no-fund --cache <temp>`, `npm run build`, and a
+     `better-sqlite3` native-module sanity load (failure hint:
+     `npm rebuild better-sqlite3` / approve install scripts);
+   - writes the wrapper
+     `$BOT_HOME/bin/opencode-telegram-autopilot` (mode 755, absolute `node`
+     + `$BOT_HOME/dist/cli.js "$@"`) and `.installed-ref`
+     (`repo`/`ref`/`commit`/`date`), then atomically swaps it into place,
+     keeping the previous install as `.prev` for rollback;
+   - is idempotent: re-running with the same repo/ref and an existing
+     `dist/cli.js` skips clone/build (use `--reinstall` or change the ref to
+     rebuild);
+   - merges `~/Library/Application Support/opencode-telegram-bot/.env`
+     (mode 600, previous file backed up to `.env.bak`), preserving unknown /
+     upstream keys, comments and state files (`settings.json`, etc.), and sets
+     `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`,
+     `OPENCODE_SERVER_VERSION=v2`, `OPENCODE_SERVER_MODE=service`,
+     `OPENCODE_API_URL=http://127.0.0.1:49374`, username/password,
+     `OPENCODE_BIN_PATH`, model provider/ID from `agent.model`, auto-restart/
+     monitor keys, `BOT_LOCALE`, `PROJECT_FOLDERS_INCLUDE`, `TASK_LIMIT`,
+     `SCHEDULED_TASK_EXECUTION_TIMEOUT_MINUTES`, and the fork job/merge keys
+     `AUTOPILOT_PROJECT_ROOTS`, `AUTOPILOT_NOTIFY_MODE`,
+     `AUTOPILOT_HEARTBEAT_SECONDS`, `AUTOPILOT_POLL_MS`,
+     `AUTOPILOT_JOB_CATCHUP_MINUTES`, `AUTOPILOT_MERGE_TIMEOUT_MINUTES`,
+     `AUTOPILOT_MERGE_POLL_SECONDS`, `AUTOPILOT_MERGE_CONFIRMATION`,
+     `AUTOPILOT_STATE_PRUNE_DAYS`;
+   - warns (PIDs only, never command lines/secrets) if a legacy
+     `opencode-telegram` process is still running so you can avoid dual
+     polling; secrets are never echoed.
+3. Unless `--no-install` was passed, the script runs
+   `scripts/install-launchd.sh bot`, which verifies the wrapper exists (clear
+   error `run scripts/setup-telegram-bot.sh first` otherwise) and installs the
+   `<label_prefix>.telegram-bot` plist pointing at the wrapper with
+   `start`. `plutil -lint` must pass for the generated plist.
+4. Open the bot in Telegram, press Start, and verify `/status`, `/jobs`,
+   `/job <id>`, and `/merge <target>` (inline confirmation button before the
+   owner-confirmed runner merge; see `telegram.merge_*`). Useful commands:
+   `/projects`, `/open`, `/new`, `/sessions`, `/models`, `/task` +
+   `/tasklist`, `/goal`, `/commands`, `/worktree`, `/status`, `/usage`; inline
+   buttons approve permissions/questions. `/task` scheduled prompts are
+   separate from the GitHub `approved`+`local` queue.
+
+### Migrating from the legacy npm bot
+
+The legacy global `@grinev/opencode-telegram-bot@0.31.0` and the fork share
+the same app home (`~/Library/Application Support/opencode-telegram-bot`), so
+`.env`, `settings.json`, logs, `run/bot-service.json` and `local-commands/`
+survive the switch. Telegram allows only one `getUpdates` consumer, so stop the
+old bot first:
+
+1. Stop the old launchd agent and any manual/daemon process:
+   ```bash
+   launchctl bootout "gui/$(id -u)/<label_prefix>.telegram-bot" 2>/dev/null || true
+   pgrep -fl 'opencode-telegram '   # confirm none; stop --daemon or `opencode-telegram stop`
+   ```
+   Do not delete the app home or `settings.json`.
+2. Optionally build/merge `.env` first without touching launchd:
+   `scripts/setup-telegram-bot.sh --no-install`, then run
+   `scripts/install-launchd.sh bot`. Or run `scripts/setup-telegram-bot.sh`
+   once (it installs the bot and replaces the same launchd label).
+3. Verify `launchctl list | grep <label_prefix>`, check the generated plist
+   passed `plutil -lint`, and test `/status`, `/jobs`, `/job`, and `/merge`
+   (confirmation → cancel/confirm) in Telegram. Keep the global
+   `@grinev/opencode-telegram-bot@0.31.0` installed until the fork is verified.
+
+### Rollback to the legacy bot
+
+1. Stop the fork agent:
+   `launchctl bootout "gui/$(id -u)/<label_prefix>.telegram-bot"` (or
+   `scripts/uninstall-launchd.sh` if also removing queue/cycle).
+2. Restore the old launchd plist (backup or previous framework checkout) or
+   point `ProgramArguments` back to `/opt/homebrew/bin/opencode-telegram start`,
+   or rerun the previous framework's `scripts/setup-telegram-bot.sh`.
+   `.env` is backed up as `.env.bak`; `settings.json` is untouched; upstream
+   ignores unknown `AUTOPILOT_*` `.env` keys and unknown `settings.json` keys.
+3. `launchctl bootstrap "gui/$(id -u)" <plist>` and confirm only one bot
+   process is running. The fork install dir and `.prev` remain for re-attempt;
+   the Python runner journal is independent of the bot, so jobs still run and
+   remain inspectable with `scripts/autopilot-local job` without Telegram
+   delivery during rollback.
+
+### Consumer projects after update
+
+`scripts/autopilot update` (or `sync`) refreshes the vendored templates and
+regenerates `scripts/setup-telegram-bot.sh`, `scripts/install-launchd.sh`, and
+`ops/launchd/<prefix>.telegram-bot.plist.template` from the new defaults;
+`scripts/autopilot check` verifies generated files. The cloud workflow/CI is
+unaffected and needs no Node. To move to a new fork tag, set
+`telegram.bot_repo`/`telegram.bot_ref` in the project's
+`autopilot.config.json`, run `scripts/autopilot sync`, then rerun
+`scripts/setup-telegram-bot.sh` (idempotent skip when the install stamp already
+matches and `dist/cli.js` exists; `--reinstall` forces a rebuild). Consumers
+that do not use Telegram can ignore setup entirely.
 
 Do not schedule the same job both as a bot `/task` and in launchd `cycle`; the
 bot does not read GitHub labels (use labels + queue for GitHub issues). Never
-commit `.env`, tokens, or passwords. `opencode-telegram status` reports the
-`--daemon` mode only; launchd runs the foreground command, so it can say
+commit `.env`, tokens, or passwords. The bot `status` subcommand reports the
+`--daemon` mode only; launchd runs the foreground wrapper, so it can say
 "stopped" while the bot is healthy.
 
 Telegram-first dispatch (no manual GitHub issues/labels):

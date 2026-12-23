@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from autopilot_lane import sync as sync_mod
-from autopilot_lane.config import ConfigError, load_config, template_variables
+from autopilot_lane.config import ConfigError, load_config, render_template, template_variables
 from autopilot_lane.local_runner import LocalRunner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +219,35 @@ class VendorAndSyncTests(SyncTestBase):
         setup_labels = (self.consumer / "scripts" / "setup-labels.sh").read_text(encoding="utf-8")
         self.assertEqual(setup_labels.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
         self.assertIn("create autopilot-upstream", setup_labels)
+
+        setup_bot = (self.consumer / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8")
+        self.assertIn("BOT_REPO='gfx73/opencode-telegram-bot'", setup_bot)
+        self.assertIn("BOT_REF='v0.31.0-autopilot.1'", setup_bot)
+        self.assertIn("PROJECTS_ROOT='~/opencode'", setup_bot)
+        self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"full\"", setup_bot)
+        self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"45.0\"", setup_bot)
+        self.assertIn("AUTOPILOT_JOB_CATCHUP_MINUTES=%s\\n' \"60\"", setup_bot)
+        self.assertIn("AUTOPILOT_MERGE_TIMEOUT_MINUTES=%s\\n' \"25\"", setup_bot)
+        self.assertIn("AUTOPILOT_MERGE_POLL_SECONDS=%s\\n' \"15\"", setup_bot)
+        self.assertIn("AUTOPILOT_MERGE_CONFIRMATION=%s\\n' \"true\"", setup_bot)
+        self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", setup_bot))
+
+        install_launchd = (self.consumer / "scripts" / "install-launchd.sh").read_text(encoding="utf-8")
+        self.assertIn("run scripts/setup-telegram-bot.sh first", install_launchd)
+        self.assertIn("opencode-telegram-autopilot", install_launchd)
+
+        bot_plist = (
+            self.consumer / "ops" / "launchd" / "com.demo-project.telegram-bot.plist.template"
+        ).read_text(encoding="utf-8")
+        self.assertIn("<string>com.demo-project.telegram-bot</string>", bot_plist)
+        self.assertIn(
+            "<string>__HOME__/.local/share/autopilot/opencode-telegram-bot/bin/"
+            "opencode-telegram-autopilot</string>",
+            bot_plist,
+        )
+        self.assertIn("<string>start</string>", bot_plist)
+        self.assertIn("<!-- DO NOT EDIT:", bot_plist)
+        self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", bot_plist))
         self.assertTrue(os.access(self.consumer / "scripts" / "autopilot", os.X_OK))
 
         code, out = run_capture(sync_mod.check_repo, self.consumer)
@@ -281,8 +310,117 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["DISPATCH_DEFAULT_ROUTE"], "local")
         self.assertEqual(variables["DISPATCH_WORKTREE_ROOT"], ".autopilot/worktrees")
         self.assertEqual(variables["DISPATCH_AUTO_ISSUE"], "true")
+        self.assertEqual(variables["TELEGRAM_BOT_REPO"], "gfx73/opencode-telegram-bot")
+        self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.1")
+        self.assertEqual(variables["TELEGRAM_HEARTBEAT_SECONDS"], "45.0")
+        self.assertEqual(variables["TELEGRAM_JOB_CATCHUP_MINUTES"], "60")
+        self.assertEqual(variables["TELEGRAM_MERGE_CONFIRMATION"], "true")
+        self.assertEqual(variables["TELEGRAM_MERGE_TIMEOUT_MINUTES"], "25")
+        self.assertEqual(variables["TELEGRAM_MERGE_POLL_SECONDS"], "15")
         self.assertIn("`make test`", variables["TEST_COMMANDS"])
         self.assertIn("autopilot/**", variables["PROTECTED_PATHS_DENY"])
+
+    def test_telegram_config_validation_legacy_keys_and_rendered_overrides(self) -> None:
+        # Legacy credential path keys are tolerated and ignored.
+        self.write_config(
+            {
+                **CONSUMER_CONFIG,
+                "telegram": {
+                    "token_file": "~/.config/opencode/telegram-bot-token",
+                    "chat_id_file": "~/.config/opencode/telegram-user-id",
+                },
+            }
+        )
+        cfg = load_config(self.consumer)
+        self.assertNotIn("token_file", cfg["telegram"])
+        self.assertNotIn("chat_id_file", cfg["telegram"])
+        self.assertEqual(cfg["telegram"]["bot_repo"], "gfx73/opencode-telegram-bot")
+        self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.1")
+
+        # Invalid fork pin/bot settings are rejected with clear field messages.
+        self.write_config(
+            {
+                **CONSUMER_CONFIG,
+                "telegram": {
+                    "bot_repo": "not a repo",
+                    "bot_ref": "bad ref",
+                    "projects_root": "~/bad'root",
+                    "notifications": "loud",
+                    "heartbeat_seconds": 0,
+                    "job_catchup_minutes": -1,
+                    "merge_timeout_minutes": -1,
+                    "merge_poll_seconds": -1,
+                    "merge_confirmation": "yes",
+                },
+            }
+        )
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self.consumer)
+        message = str(ctx.exception)
+        for key in (
+            "telegram.bot_repo",
+            "telegram.bot_ref",
+            "telegram.projects_root",
+            "telegram.notifications",
+            "telegram.heartbeat_seconds",
+            "telegram.job_catchup_minutes",
+            "telegram.merge_timeout_minutes",
+            "telegram.merge_poll_seconds",
+            "telegram.merge_confirmation",
+        ):
+            self.assertIn(key, message)
+        self.assertNotIn("token_file", message)
+        self.assertNotIn("chat_id_file", message)
+
+        # Shell-active characters in bot_ref/projects_root cannot be rendered raw.
+        self.write_config({**CONSUMER_CONFIG, "telegram": {"bot_ref": "v1$(id)"}})
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self.consumer)
+        self.assertIn("telegram.bot_ref", str(ctx.exception))
+
+        # Valid overrides render into the generated setup script/plist and check passes.
+        self.write_config(
+            {
+                **CONSUMER_CONFIG,
+                "telegram": {
+                    "bot_repo": "example/fork-bot",
+                    "bot_ref": "v0.31.2-autopilot.7",
+                    "notifications": "slim",
+                    "heartbeat_seconds": 30,
+                    "job_catchup_minutes": 5,
+                    "merge_timeout_minutes": 40,
+                    "merge_poll_seconds": 7,
+                    "merge_confirmation": False,
+                },
+            }
+        )
+        self.bootstrap()
+        setup_bot = (self.consumer / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8")
+        self.assertIn("BOT_REPO='example/fork-bot'", setup_bot)
+        self.assertIn("BOT_REF='v0.31.2-autopilot.7'", setup_bot)
+        self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"slim\"", setup_bot)
+        self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"30\"", setup_bot)
+        self.assertIn("AUTOPILOT_JOB_CATCHUP_MINUTES=%s\\n' \"5\"", setup_bot)
+        self.assertIn("AUTOPILOT_MERGE_TIMEOUT_MINUTES=%s\\n' \"40\"", setup_bot)
+        self.assertIn("AUTOPILOT_MERGE_POLL_SECONDS=%s\\n' \"7\"", setup_bot)
+        self.assertIn("AUTOPILOT_MERGE_CONFIRMATION=%s\\n' \"false\"", setup_bot)
+        self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", setup_bot))
+        code, out = run_capture(sync_mod.check_repo, self.consumer)
+        self.assertEqual(code, 0, out)
+        self.assertIn("scripts/setup-telegram-bot.sh", self.read_lock()["generated"])
+        self.assertIn(
+            "ops/launchd/com.demo-project.telegram-bot.plist.template",
+            self.read_lock()["generated"],
+        )
+
+    def test_render_template_rejects_unknown_uppercase_and_keeps_runtime_placeholders(self) -> None:
+        self.assertEqual(
+            render_template("{{repo}} {{branch}} {{date}}", {"PROJECT_NAME": "Demo"}),
+            "{{repo}} {{branch}} {{date}}",
+        )
+        with self.assertRaises(ConfigError) as ctx:
+            render_template("{{TELEGRAM_UNKNOWN_VAR}}", {"PROJECT_NAME": "Demo"})
+        self.assertIn("TELEGRAM_UNKNOWN_VAR", str(ctx.exception))
 
 
 class DriftDetectionTests(SyncTestBase):

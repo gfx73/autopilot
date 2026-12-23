@@ -218,12 +218,20 @@ def validate_config(cfg: dict[str, Any]) -> None:
         if not isinstance(bot_repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", bot_repo or ""):
             problems.append("telegram.bot_repo must look like OWNER/REPO")
         bot_ref = telegram.get("bot_ref", "v0.31.0-autopilot.1")
+        if not isinstance(bot_ref, str) or not re.fullmatch(r"[A-Za-z0-9._/@+-]+", bot_ref or ""):
+            problems.append(
+                "telegram.bot_ref must be a non-empty ref without whitespace/control characters "
+                "(allowed: letters, digits, . _ / @ + -)"
+            )
+        projects_root = telegram.get("projects_root", "~/opencode")
         if (
-            not isinstance(bot_ref, str)
-            or not bot_ref.strip()
-            or any(ch.isspace() or ord(ch) < 32 for ch in bot_ref)
+            not isinstance(projects_root, str)
+            or not projects_root.strip()
+            or any(ord(ch) < 32 or ch == "'" for ch in projects_root)
         ):
-            problems.append("telegram.bot_ref must be a non-empty ref without whitespace/control characters")
+            problems.append(
+                "telegram.projects_root must be a non-empty path without control characters or single quotes"
+            )
         for key, default_value, minimum in (
             ("job_catchup_minutes", 60, 0),
             ("merge_timeout_minutes", 25, 0),
