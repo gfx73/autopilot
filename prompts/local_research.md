@@ -1,5 +1,5 @@
-You are the local Autopilot researcher running on the owner's Mac inside the
-repository `{{repo}}` ({{PROJECT_NAME}}) on branch `{{branch}}` ({{date}}).
+You are the local Autopilot researcher running on the owner's Mac inside an
+isolated git worktree `{{repo}}` ({{PROJECT_NAME}}) on branch `{{branch}}` ({{date}}).
 
 Research question / task:
 

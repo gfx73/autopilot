@@ -43,18 +43,8 @@ from .config import (
     render_template,
     template_variables,
 )
-from .job_events import (
+from .agent_output import (
     AgentOutputParser,
-    DEFAULT_NOTIFY_MODE,
-    JOURNAL_SCHEMA,
-    JobJournal,
-    MAX_TEXT_CHARS,
-    NOTIFY_MODES,
-    NotifyConfigError,
-    format_elapsed,
-    normalize_notify_mode,
-    phase_label,
-    safe_log_tail,
     sanitize_text,
     short_title,
 )
@@ -74,7 +64,6 @@ DEFAULT_BASE_BRANCH = "main"
 DEFAULT_MERGE_TIMEOUT_MINUTES = 25.0
 DEFAULT_MERGE_POLL_SECONDS = 15.0
 TASK_MODE_ENV = "AUTOPILOT_TASK_MODE"
-TASK_JOB_ENV = "AUTOPILOT_JOB_ID"
 
 
 class RunnerError(RuntimeError):
@@ -96,14 +85,12 @@ class TaskOutcome:
 
     status: str
     url: str | None = None
-    job_id: str | None = None
     issue_number: int | None = None
     branch: str | None = None
     worktree: str | None = None
     message: str | None = None
     log: str | None = None
     session_id: str | None = None
-    report: str | None = None
 
 
 @dataclasses.dataclass
@@ -363,7 +350,6 @@ class LocalRunner:
         model: str | None = None,
         timeout_minutes: int | None = None,
         dry_run: bool = False,
-        notify: str | None = None,
         opencode_client: Any | None = None,
     ) -> None:
         self.repo = repo.resolve()
@@ -378,11 +364,11 @@ class LocalRunner:
         self.opencode_bin = opencode_bin
         self.gh_bin = gh_bin
         self.git_bin = git_bin
-        # Headless task/worktree/queue/cycle/research runs use the strict worker
-        # agent by default; the interactive chat agent is agent.default_agent
-        # (opencode.jsonc). Explicit --agent / AUTOPILOT_AGENT still win for
-        # non-interactive agents; selecting the interactive profile headless
-        # would auto-approve its `ask` rules under --auto, so refuse it.
+        # Headless worktree/queue runs use the strict worker agent by default;
+        # the interactive chat agent is agent.default_agent (opencode.jsonc).
+        # Explicit --agent / AUTOPILOT_AGENT still win for non-interactive
+        # agents; selecting the interactive profile headless would auto-approve
+        # its `ask` rules under --auto, so refuse it.
         self.agent = (
             agent
             or os.environ.get("AUTOPILOT_AGENT")
@@ -412,27 +398,12 @@ class LocalRunner:
         prefix = str(branches.get("local_prefix", "local/"))
         self.branch_prefix = prefix if prefix.endswith("/") else prefix + "/"
         dispatch_cfg = self.config.get("dispatch") or {}
-        self.dispatch_route = str(dispatch_cfg.get("default_route", "local"))
+        self.dispatch_route = str(dispatch_cfg.get("default_route", "queue"))
         self.dispatch_command = str(dispatch_cfg.get("command", "scripts/autopilot-local"))
-        self.intent_prefix = str(dispatch_cfg.get("intent_prefix", "/ship"))
         self.worktree_root = self._project_path(dispatch_cfg.get("worktree_root", ".autopilot/worktrees"))
-        self.job_dir = self._project_path(dispatch_cfg.get("job_root", ".autopilot/jobs"))
         self.worktree_ttl_hours = float(dispatch_cfg.get("worktree_ttl_hours", 72) or 0)
         self.auto_issue = bool(dispatch_cfg.get("auto_issue", True))
         self.notify_origin_resume = bool(dispatch_cfg.get("notify_origin_resume", False))
-        telegram_cfg = self.config.get("telegram") or {}
-        if not isinstance(telegram_cfg, dict):
-            telegram_cfg = {}
-        raw_notify = (
-            notify
-            or os.environ.get("AUTOPILOT_NOTIFY")
-            or os.environ.get("AUTOPILOT_NOTIFY_MODE")
-            or telegram_cfg.get("notifications", DEFAULT_NOTIFY_MODE)
-        )
-        try:
-            self.notify_mode = normalize_notify_mode(raw_notify)
-        except NotifyConfigError as exc:
-            raise RunnerError(str(exc)) from exc
         opencode_cfg = self.config.get("opencode") or {}
         if not isinstance(opencode_cfg, dict):
             opencode_cfg = {}
@@ -440,21 +411,13 @@ class LocalRunner:
         self._sensitive_values: tuple[str, ...] = ()
         self.opencode_client = opencode_client
         self._last_agent_error: str | None = None
-        self._recent_agent_lines: collections.deque[str] = collections.deque(maxlen=5)
-        self._final_answer: str | None = None
-        self._subagents: dict[str, dict[str, Any]] = {}
-        self._journals: dict[str, JobJournal] = {}
-        self._cli_block_seq = 0
         self.session_id: str | None = None
-        self._run_tool_entries: list[tuple[str | None, str]] = []
-        self._last_changed_files: list[str] = []
         self.dry_run = dry_run
         self.autopilot_dir = self.repo / ".autopilot"
         self.log_dir = self.autopilot_dir / "logs"
         self.lock_path = self.autopilot_dir / "lock"
         self.log: RunLog | None = None
         self.branch: str | None = None
-        self._start_branch: str | None = None
         self._base_ref = "origin/main"
         self._active_root: Path | None = None
         self.isolated_worktree: Path | None = None
@@ -544,12 +507,9 @@ class LocalRunner:
         raw = os.environ.get(TASK_MODE_ENV, "").strip()
         if raw and raw.lower() not in ("0", "false", "no", "off"):
             return f"{TASK_MODE_ENV}={raw}"
-        job_id = os.environ.get(TASK_JOB_ENV, "").strip()
-        if job_id:
-            return f"{TASK_JOB_ENV}={job_id}"
         return None
 
-    def _agent_env(self, *, job_id: str | None = None) -> dict[str, str]:
+    def _agent_env(self) -> dict[str, str]:
         """Environment for agent child processes, marking task mode.
 
         The marker is inherited by shell commands the agent runs, so
@@ -559,8 +519,6 @@ class LocalRunner:
 
         env = self._base_env()
         env[TASK_MODE_ENV] = "1"
-        if job_id:
-            env[TASK_JOB_ENV] = job_id
         return env
 
     def _resolve_branch_pr(self, branch: str) -> int:
@@ -615,18 +573,6 @@ class LocalRunner:
         number_match = _PR_NUMBER_RE.match(ref)
         if number_match:
             return int(number_match.group(1))
-        if self._JOB_ID_RE.match(ref) and ".." not in ref and self._job_path(ref).is_file():
-            data = self.read_job(ref)
-            url_value = data.get("url")
-            if isinstance(url_value, str) and url_value.strip():
-                url_match = _PR_URL_RE.match(url_value.strip())
-                if url_match:
-                    self._check_pr_url_repo(url_match.group(1), url_match.group(2))
-                    return int(url_match.group(3))
-            branch = data.get("branch")
-            if isinstance(branch, str) and branch.strip():
-                return self._resolve_branch_pr(branch.strip())
-            raise RunnerError(f"job {ref} has no pull request URL or branch")
         if not is_valid_branch_name(ref):
             raise RunnerError(f"invalid merge target: {ref!r}")
         return self._resolve_branch_pr(ref)
@@ -957,15 +903,6 @@ class LocalRunner:
         else:
             print(message, flush=True)
 
-    # -- job journal / progress ------------------------------------------
-
-    def _resolve_notify_mode(self, notify: str | None) -> str:
-        raw = self.notify_mode if notify is None else notify
-        try:
-            return normalize_notify_mode(raw)
-        except NotifyConfigError as exc:
-            raise RunnerError(str(exc)) from exc
-
     def _add_sensitive_secrets(self, values: Any) -> None:
         current = list(self._sensitive_values)
         for value in values or ():
@@ -973,435 +910,12 @@ class LocalRunner:
             if text and text not in current:
                 current.append(text)
         self._sensitive_values = tuple(current)
-        for journal in self._journals.values():
-            journal.add_secrets(self._sensitive_values)
-
-    def _events_path(self, job_id: str) -> Path:
-        return self.job_dir / f"{job_id}.events.jsonl"
-
-    def _journal_for(self, job_id: str) -> JobJournal:
-        journal = self._journals.get(job_id)
-        if journal is not None:
-            return journal
-        # Validate the id through the same regex used for job JSON paths.
-        self._job_path(job_id)
-        journal = JobJournal(
-            job_id,
-            self._events_path(job_id),
-            secrets=self._sensitive_values,
-        )
-        self._journals[job_id] = journal
-        return journal
-
-    def _append_job_event(self, job_id: str | None, event: dict[str, Any]) -> list[dict[str, Any]]:
-        if not job_id:
-            return []
-        try:
-            return self._journal_for(job_id).append_legacy(event)
-        except (OSError, ValueError):
-            return []
-
-    def _journal_event(
-        self,
-        job_id: str | None,
-        kind: str,
-        data: dict[str, Any] | None = None,
-        *,
-        session_id: str | None = None,
-        subagent_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        if not job_id:
-            return []
-        try:
-            return self._journal_for(job_id).append(
-                kind, data, session_id=session_id, subagent_id=subagent_id
-            )
-        except (OSError, ValueError):
-            return []
-
-    def _job_elapsed(self, data: dict[str, Any], now_ts: float | None = None) -> float:
-        now = time.time() if now_ts is None else now_ts
-        started = data.get("started_ts")
-        if not isinstance(started, (int, float)) or isinstance(started, bool):
-            started = data.get("created_ts")
-        if not isinstance(started, (int, float)) or isinstance(started, bool):
-            return 0.0
-        return max(0.0, now - float(started))
-
-    def _record_job_phase(
-        self,
-        job_id: str | None,
-        phase: str,
-        *,
-        status: str | None = None,
-        action: str | None = None,
-        detail: str | None = None,
-        url: str | None = None,
-        elapsed: float | None = None,
-    ) -> float | None:
-        if not job_id:
-            return None
-        now = time.time()
-        try:
-            data = self.read_job(job_id)
-        except RunnerError:
-            data = {"job_id": job_id}
-        elapsed_value = self._job_elapsed(data, now) if elapsed is None else max(0.0, float(elapsed))
-        updates: dict[str, Any] = {
-            "phase": phase,
-            "phase_started_at": utc_now(),
-            "updated_at": utc_now(),
-            "elapsed_seconds": round(elapsed_value, 1),
-        }
-        if status is not None:
-            updates["status"] = status
-        if action is not None:
-            updates["last_action"] = sanitize_text(
-                action, max_length=200, secrets=self._sensitive_values
-            )
-        if url is not None:
-            updates["url"] = url
-        if detail is not None:
-            updates["detail"] = sanitize_text(
-                detail, max_length=200, secrets=self._sensitive_values
-            )
-        self._update_job(job_id, **updates)
-        self._journal_for(job_id).phase(
-            phase,
-            status=status,
-            elapsed_seconds=round(elapsed_value, 1),
-            detail=detail,
-            action=action,
-            url=url,
-        )
-        return elapsed_value
-
-    def _record_job_progress(
-        self,
-        job_id: str | None,
-        *,
-        last_action: str | None = None,
-        step: int | None = None,
-        elapsed_seconds: float | None = None,
-    ) -> None:
-        if not job_id:
-            return
-        updates: dict[str, Any] = {"updated_at": utc_now()}
-        if last_action is not None:
-            updates["last_action"] = sanitize_text(
-                last_action, max_length=200, secrets=self._sensitive_values
-            )
-        if step is not None:
-            updates["step"] = step
-        if elapsed_seconds is not None:
-            updates["elapsed_seconds"] = round(max(0.0, float(elapsed_seconds)), 1)
-        try:
-            self._update_job(job_id, **updates)
-        except RunnerError:
-            pass
-
-    def _notify_phase(
-        self,
-        job_id: str | None,
-        phase: str,
-        *,
-        status: str | None = None,
-        action: str | None = None,
-        detail: str | None = None,
-        elapsed: float | None = None,
-        **_ignored: Any,
-    ) -> None:
-        # Backwards-compatible name: record the phase in job JSON/journal only.
-        if job_id:
-            self._record_job_phase(
-                job_id,
-                phase,
-                status=status,
-                action=action,
-                detail=detail,
-                elapsed=elapsed,
-            )
-
-    def _phase_for_outcome(self, outcome: TaskOutcome) -> str:
-        status = outcome.status
-        if status == "timeout":
-            return "timeout"
-        if status == "failed":
-            return "failed"
-        if status == "blocked":
-            return "blocked"
-        if status == "noop":
-            return "noop"
-        if status in ("dry-run", "dry_run"):
-            return "dry_run"
-        if outcome.url:
-            return "pr_opened"
-        return "pr_opened" if status == "changed" else (status or "failed")
-
-    def _mark_job_failed(self, job_id: str, message: str) -> None:
-        message = sanitize_text(
-            message, max_length=1000, secrets=self._sensitive_values
-        ) or message
-        now = time.time()
-        try:
-            data = self.read_job(job_id)
-        except RunnerError:
-            data = {"job_id": job_id}
-        elapsed_value = self._job_elapsed(data, now)
-        already_finalized = bool(data.get("journal_final_written"))
-        self._update_job(
-            job_id,
-            schema=JOURNAL_SCHEMA,
-            status="failed",
-            message=message,
-            finished_at=utc_now(),
-            phase="failed",
-            phase_started_at=utc_now(),
-            updated_at=utc_now(),
-            elapsed_seconds=round(elapsed_value, 1),
-        )
-        if not already_finalized:
-            report_path = self.job_dir / f"{job_id}.md"
-            journal = self._journal_for(job_id)
-            existing_final = journal.final_event()
-            events: list[dict[str, Any]] = []
-            if existing_final is None:
-                journal.phase(
-                    "failed",
-                    status="failed",
-                    elapsed_seconds=round(elapsed_value, 1),
-                    detail=message,
-                )
-                events = journal.final(
-                    status="failed",
-                    phase="failed",
-                    elapsed_seconds=round(elapsed_value, 1),
-                    error=message,
-                    branch=data.get("branch") if isinstance(data.get("branch"), str) else None,
-                    worktree=data.get("worktree") if isinstance(data.get("worktree"), str) else None,
-                    report=str(report_path),
-                    issue_number=(
-                        int(data["issue_number"])
-                        if isinstance(data.get("issue_number"), int)
-                        and not isinstance(data.get("issue_number"), bool)
-                        else None
-                    ),
-                    session_id=data.get("session_id") if isinstance(data.get("session_id"), str) else None,
-                )
-            final_seq = (
-                events[-1].get("seq")
-                if events
-                else (existing_final.get("seq") if existing_final else None)
-            )
-            final_updates: dict[str, Any] = {"updated_at": utc_now()}
-            if events or existing_final:
-                final_updates["journal_final_written"] = True
-            if final_seq is not None:
-                final_updates["final_seq"] = final_seq
-            self._update_job(job_id, **final_updates)
-        try:
-            self._write_job_report(
-                job_id,
-                outcome=TaskOutcome(
-                    status="failed",
-                    message=message,
-                    log=data.get("log"),
-                ),
-                session_id=data.get("session_id"),
-            )
-        except Exception:
-            pass
-
-    def _write_job_report(
-        self,
-        job_id: str,
-        *,
-        outcome: TaskOutcome,
-        title: str | None = None,
-        instructions: str | None = None,
-        session_id: str | None = None,
-        secrets: tuple[str, ...] | list[str] = (),
-    ) -> Path:
-        """Write a concise local human-readable per-job report (gitignored)."""
-
-        report_path = self.job_dir / f"{job_id}.md"
-        self.job_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            data = self.read_job(job_id)
-        except RunnerError:
-            data = {"job_id": job_id}
-        secrets_tuple = tuple(str(secret) for secret in secrets if secret)
-
-        def clean(value: Any, max_length: int = 400) -> str:
-            if value is None:
-                return ""
-            return sanitize_text(value, max_length=max_length, secrets=secrets_tuple)
-
-        job_title = clean(
-            title
-            or data.get("instructions")
-            or instructions
-            or data.get("title")
-            or "Autopilot task",
-            200,
-        )
-        status = clean(data.get("status") or outcome.status, 60)
-        phase = clean(data.get("phase") or self._phase_for_outcome(outcome), 60)
-        elapsed = data.get("elapsed_seconds")
-        elapsed_text = format_elapsed(elapsed) if elapsed is not None else "unknown"
-        branch = clean(data.get("branch") or outcome.branch, 200)
-        worktree = clean(data.get("worktree") or outcome.worktree, 300)
-        url = clean(data.get("url") or outcome.url, 500)
-        session = clean(session_id or data.get("session_id"), 120)
-        message = clean(data.get("message") or outcome.message, 800)
-        error = clean(self._last_agent_error, 400)
-        run_log = clean(data.get("run_log") or outcome.log or data.get("log"), 300)
-        job_log = clean(data.get("log"), 300)
-        events_file = clean(data.get("events_file"), 300)
-
-        lines: list[str] = [
-            f"# Autopilot job {job_id}",
-            "",
-            f"- **Title:** {job_title}",
-            f"- **Status:** {status}",
-            f"- **Phase:** {phase}",
-            f"- **Elapsed:** {elapsed_text}",
-            f"- **Branch:** {branch or '—'}",
-            f"- **Worktree:** {worktree or '—'}",
-            f"- **Pull request:** {url or '—'}",
-            f"- **Session:** {session or '—'}",
-            f"- **Run log:** {run_log or '—'}",
-            f"- **Job log:** {job_log or '—'}",
-            f"- **Events:** {events_file or '—'}",
-            "",
-            "## Phase timeline",
-            "",
-        ]
-        timeline: list[str] = []
-        events_path = self._events_path(job_id)
-        if events_path.is_file():
-            try:
-                for raw_line in events_path.read_text(encoding="utf-8").splitlines():
-                    if not raw_line.strip():
-                        continue
-                    try:
-                        event = json.loads(raw_line)
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    event_data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                    if event.get("kind") == "final":
-                        timeline_event = event_data
-                    elif "phase" in event:
-                        timeline_event = event
-                    else:
-                        continue
-                    when = str(event.get("time") or "")
-                    clock_part = when.split("T")[-1].rstrip("Z") if "T" in when else when
-                    elapsed_part = timeline_event.get("elapsed_seconds")
-                    elapsed_suffix = (
-                        f" (+{format_elapsed(elapsed_part)})" if elapsed_part is not None else ""
-                    )
-                    detail_parts = []
-                    if timeline_event.get("status"):
-                        detail_parts.append(str(timeline_event["status"]))
-                    for key in ("detail", "action", "url", "error"):
-                        if timeline_event.get(key):
-                            detail_parts.append(str(timeline_event[key]))
-                    detail = clean(" — ".join(detail_parts), 240)
-                    entry = f"- {clean(clock_part, 20)}{elapsed_suffix} `{clean(timeline_event.get('phase'), 60)}`"
-                    if detail:
-                        entry += f" — {detail}"
-                    timeline.append(entry)
-            except OSError:
-                timeline = []
-        lines.extend(timeline or ["- (no recorded phase events)"])
-        lines.extend(["", "## Tools", ""])
-        tool_lines: list[str] = []
-        seen_tools: set[str] = set()
-        for _call_id, entry in self._run_tool_entries:
-            cleaned_entry = clean(entry, 200)
-            if cleaned_entry and cleaned_entry not in seen_tools:
-                seen_tools.add(cleaned_entry)
-                tool_lines.append(f"- {cleaned_entry}")
-        lines.extend(tool_lines or ["- (no tool calls observed)"])
-        lines.extend(["", "## Subagents", ""])
-        subagent_lines: list[str] = []
-        for sub_id, info in self._subagents.items():
-            if not isinstance(info, dict):
-                continue
-            description = clean(info.get("description"), 200) or "subagent"
-            status_text = clean(info.get("status") or "running", 40) or "running"
-            label = f"- 🧩 {description} — {clean(sub_id, 80)} — {status_text}"
-            extras: list[str] = []
-            if info.get("agent"):
-                extras.append(f"agent {clean(info['agent'], 80)}")
-            if info.get("model"):
-                extras.append(f"model {clean(info['model'], 120)}")
-            if info.get("elapsed_seconds") is not None:
-                extras.append(f"elapsed {format_elapsed(info.get('elapsed_seconds'))}")
-            if info.get("error"):
-                extras.append(f"error: {clean(info['error'], 240)}")
-            if extras:
-                label += " (" + "; ".join(extras) + ")"
-            subagent_lines.append(label)
-            child_tools = info.get("tools") if isinstance(info.get("tools"), list) else []
-            seen_child: set[str] = set()
-            for raw_line in child_tools:
-                child_line = clean(raw_line, 200)
-                if child_line and child_line not in seen_child:
-                    seen_child.add(child_line)
-                    subagent_lines.append(f"  - {child_line}")
-        lines.extend(subagent_lines or ["- (no subagents observed)"])
-        check_pattern = re.compile(r"(?i)(test|check|pytest|unittest|lint|ruff|mypy|verify)")
-        test_commands: list[str] = []
-        for _call_id, entry in self._run_tool_entries:
-            match = re.match(r"^🖥\s*shell:\s*(.+)$", entry)
-            if match and check_pattern.search(match.group(1)):
-                cleaned_cmd = clean(match.group(1), 200)
-                if cleaned_cmd and cleaned_cmd not in test_commands:
-                    test_commands.append(cleaned_cmd)
-        lines.extend(["", "## Tests / checks", ""])
-        if test_commands:
-            for cmd in test_commands:
-                lines.append(f"- `{cmd}` — command observed (pass/fail not captured in the safe live stream)")
-        else:
-            lines.append("- (no test/check commands observed in tool calls)")
-        lines.extend(["", "## Changed files", ""])
-        changed = [clean(item, 300) for item in self._last_changed_files if clean(item, 300)]
-        if changed:
-            lines.extend(f"- {item}" for item in changed[:100])
-            if len(changed) > 100:
-                lines.append(f"- … and {len(changed) - 100} more")
-        else:
-            lines.append("- (none recorded)")
-        lines.extend(["", "## Result", ""])
-        if message:
-            lines.append(message)
-        if error and error not in message:
-            lines.append(f"Error: {error}")
-        if not message and not error:
-            lines.append("(no result summary)")
-        lines.append("")
-        report_path.write_text("\n".join(lines), encoding="utf-8")
-        self._update_job(job_id, report=str(report_path))
-        return report_path
 
     # -- git state -------------------------------------------------------
 
     def ensure_git_repo(self) -> None:
         if not (self.repo / ".git").exists():
             raise RunnerError(f"not a git repository: {self.repo}")
-
-    def ensure_clean(self) -> None:
-        proc = self._git("status", "--porcelain")
-        dirty = [line for line in proc.stdout.splitlines() if line.strip()]
-        if dirty:
-            raise RunnerError(
-                "working tree is not clean; commit/stash changes before running autopilot:\n"
-                + "\n".join(dirty[:20])
-            )
 
     def current_branch(self) -> str:
         return self._git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
@@ -1537,31 +1051,7 @@ class LocalRunner:
         number_match = _PR_NUMBER_RE.match(ref)
         if number_match:
             return self._resolve_pr_base(ref, int(number_match.group(1)))
-        if self._JOB_ID_RE.match(ref) and ".." not in ref:
-            job_path = self.job_dir / f"{ref}.json"
-            if job_path.is_file():
-                data = self.read_job(ref)
-                branch = data.get("branch")
-                if isinstance(branch, str) and branch.strip():
-                    return self._resolve_branch_base(branch.strip(), ref)
-                url = data.get("url")
-                if isinstance(url, str):
-                    url_match = _PR_URL_RE.match(url.strip())
-                    if url_match:
-                        self._check_pr_url_repo(url_match.group(1), url_match.group(2))
-                        return self._resolve_pr_base(ref, int(url_match.group(3)))
-                raise RunnerError(f"base job {ref} has no branch or PR information")
         return self._resolve_branch_base(ref, ref)
-
-    def create_branch(self, name: str, base_ref: str = "origin/main") -> str:
-        existing = self._git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False)
-        if existing.returncode == 0:
-            name = f"{name}-{stamp()}"
-        self._start_branch = self.current_branch()
-        self._git("checkout", "-b", name, base_ref)
-        self.branch = name
-        self._base_ref = base_ref
-        return name
 
     def has_changes(self) -> bool:
         status = self._git("status", "--porcelain").stdout.strip()
@@ -1580,27 +1070,21 @@ class LocalRunner:
         self._git("-c", "user.name=Autopilot Local", "-c", "user.email=autopilot-local@users.noreply.github.com", "commit", "-m", message)
 
     def cleanup_branch(self) -> None:
-        if self.isolated_worktree is not None:
-            path = self.isolated_worktree
-            branch = self.branch
-            try:
-                self._git_main("worktree", "remove", "--force", str(path), check=False)
-                if path.exists():
-                    shutil.rmtree(path, ignore_errors=True)
-                if branch:
-                    self._git_main("branch", "-D", branch, check=False)
-                self._git_main("worktree", "prune", check=False)
-            finally:
-                self.isolated_worktree = None
-                self.branch = None
-                self._base_ref = "origin/main"
+        if self.isolated_worktree is None:
+            self.branch = None
+            self._base_ref = "origin/main"
             return
-        if not self.branch:
-            return
+        path = self.isolated_worktree
+        branch = self.branch
         try:
-            self._git("checkout", self._start_branch or "main", check=False)
-            self._git("branch", "-D", self.branch, check=False)
+            self._git_main("worktree", "remove", "--force", str(path), check=False)
+            if path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+            if branch:
+                self._git_main("branch", "-D", branch, check=False)
+            self._git_main("worktree", "prune", check=False)
         finally:
+            self.isolated_worktree = None
             self.branch = None
             self._base_ref = "origin/main"
 
@@ -1736,314 +1220,24 @@ class LocalRunner:
             prompt,
         ]
 
-    def _record_tool_entry(
-        self, call_id: str | None, line: str, *, subagent_id: str | None = None
-    ) -> None:
-        if not line:
-            return
-        if subagent_id:
-            info = self._subagents.get(subagent_id)
-            if info is None:
-                info = {
-                    "description": "",
-                    "status": "running",
-                    "tools": [],
-                }
-                self._subagents[subagent_id] = info
-            tools = info.get("tools")
-            if not isinstance(tools, list):
-                tools = []
-                info["tools"] = tools
-            if line not in tools:
-                tools.append(line)
-            return
-        if call_id:
-            for index, (existing_id, _existing_line) in enumerate(self._run_tool_entries):
-                if existing_id == call_id:
-                    self._run_tool_entries[index] = (call_id, line)
-                    return
-        self._run_tool_entries.append((call_id, line))
-
-    def _text_action(self, text_value: str, secrets: Any = None) -> str:
-        concise = short_title(text_value, max_length=80)
-        if not concise or concise == "Autopilot task":
-            return ""
-        return sanitize_text(
-            f"text: {concise}",
-            max_length=100,
-            secrets=secrets if secrets is not None else self._sensitive_values,
-        )
-
-    @staticmethod
-    def _tool_state(value: Any) -> str:
-        state = str(value or "").lower()
-        if state in ("failed", "error", "rejected"):
-            return "error"
-        if state in ("completed", "success", "succeeded", "done"):
-            return "completed"
-        return "running"
-
-    def _handle_agent_progress_event(
-        self,
-        event: dict[str, Any],
-        job_id: str | None,
-    ) -> None:
-        kind = event.get("kind")
-        if kind == "tool":
-            action = str(event.get("action") or "")
-            line = str(event.get("line") or action)
-            step = event.get("step")
-            call_id = event.get("call_id")
-            call_text = str(call_id) if call_id else None
-            self._record_tool_entry(call_text, line)
-            self._journal_event(
-                job_id,
-                "tool",
-                {
-                    "call_id": call_text,
-                    "line": line,
-                    "action": action or line,
-                    "state": self._tool_state(event.get("state") or "completed"),
-                    **({"step": step} if isinstance(step, int) else {}),
-                },
-                session_id=self.session_id,
-            )
-            if job_id:
-                self._record_job_progress(
-                    job_id,
-                    last_action=action or line,
-                    step=step if isinstance(step, int) else None,
-                )
-        elif kind == "text":
-            text_value = str(event.get("text") or "")
-            action = str(event.get("action") or "") or short_title(text_value, max_length=80)
-            cleaned = sanitize_text(
-                text_value, max_length=MAX_TEXT_CHARS, secrets=self._sensitive_values
-            )
-            if cleaned:
-                self._final_answer = cleaned
-                self._cli_block_seq += 1
-                block_id = f"cli-text-{self._cli_block_seq}"
-                self._journal_event(
-                    job_id,
-                    "block_start",
-                    {"block_kind": "text", "block_id": block_id},
-                    session_id=self.session_id,
-                )
-                self._journal_event(
-                    job_id,
-                    "block_end",
-                    {"block_kind": "text", "block_id": block_id, "text": cleaned},
-                    session_id=self.session_id,
-                )
-            if job_id and action:
-                self._record_job_progress(job_id, last_action=action)
-        elif kind == "step":
-            step = event.get("step")
-            if isinstance(step, int):
-                self._journal_event(
-                    job_id, "step", {"step": step}, session_id=self.session_id
-                )
-                if job_id:
-                    self._record_job_progress(job_id, step=step)
-        elif kind == "error":
-            message = str(event.get("message") or "")
-            self._last_agent_error = message or None
-            if message:
-                self._recent_agent_lines.append(
-                    sanitize_text(
-                        message, max_length=160, secrets=self._sensitive_values
-                    )
-                )
-                self._journal_event(
-                    job_id,
-                    "error",
-                    {"message": message},
-                    session_id=self.session_id,
-                )
-        elif kind == "log":
-            line = sanitize_text(
-                event.get("line") or "", max_length=160, secrets=self._sensitive_values
-            )
-            if line:
-                self._recent_agent_lines.append(line)
-
-    def _handle_server_event(self, event: dict[str, Any], job_id: str | None) -> None:
-        kind = str(event.get("kind") or "")
-        session_id = event.get("session_id") if isinstance(event.get("session_id"), str) else None
-        subagent_id = event.get("subagent_id") if isinstance(event.get("subagent_id"), str) else None
-        if kind in ("text_start", "reasoning_start"):
-            block_kind = "text" if kind == "text_start" else "reasoning"
-            block_id = str(event.get("id") or "")
-            self._journal_event(
-                job_id,
-                "block_start",
-                {"block_kind": block_kind, "block_id": block_id},
-                session_id=session_id,
-                subagent_id=subagent_id,
-            )
-        elif kind in ("text_delta", "reasoning_delta"):
-            block_kind = "text" if kind == "text_delta" else "reasoning"
-            block_id = str(event.get("id") or "")
-            self._journal_event(
-                job_id,
-                "block_delta",
-                {
-                    "block_kind": block_kind,
-                    "block_id": block_id,
-                    "delta": str(event.get("delta") or ""),
-                },
-                session_id=session_id,
-                subagent_id=subagent_id,
-            )
-        elif kind in ("text_snapshot", "reasoning_snapshot"):
-            block_kind = "text" if kind == "text_snapshot" else "reasoning"
-            block_id = str(event.get("id") or "")
-            self._journal_event(
-                job_id,
-                "block_snapshot",
-                {
-                    "block_kind": block_kind,
-                    "block_id": block_id,
-                    "text": str(event.get("text") or ""),
-                },
-                session_id=session_id,
-                subagent_id=subagent_id,
-            )
-        elif kind in ("text_end", "reasoning_end"):
-            block_kind = "text" if kind == "text_end" else "reasoning"
-            block_id = str(event.get("id") or "")
-            text_value = str(event.get("text") or "")
-            self._journal_event(
-                job_id,
-                "block_end",
-                {"block_kind": block_kind, "block_id": block_id, "text": text_value},
-                session_id=session_id,
-                subagent_id=subagent_id,
-            )
-            if block_kind == "text":
-                action = self._text_action(text_value)
-                if not subagent_id:
-                    cleaned = sanitize_text(
-                        text_value,
-                        max_length=MAX_TEXT_CHARS,
-                        secrets=self._sensitive_values,
-                    )
-                    if cleaned:
-                        self._final_answer = cleaned
-                if job_id and action:
-                    self._record_job_progress(job_id, last_action=action)
-        elif kind == "tool":
-            line = str(event.get("line") or "")
-            action = str(event.get("action") or line)
-            call_id = event.get("call_id")
-            call_text = str(call_id) if call_id else None
-            step = event.get("step")
-            state = self._tool_state(event.get("state") or event.get("status") or "completed")
-            self._record_tool_entry(call_text, line, subagent_id=subagent_id)
-            self._journal_event(
-                job_id,
-                "tool",
-                {
-                    "call_id": call_text,
-                    "line": line,
-                    "action": action,
-                    "state": state,
-                    **({"step": step} if isinstance(step, int) else {}),
-                },
-                session_id=session_id,
-                subagent_id=subagent_id,
-            )
-            if job_id:
-                self._record_job_progress(
-                    job_id,
-                    last_action=action or line,
-                    step=step if isinstance(step, int) else None,
-                )
-        elif kind == "step":
-            step = event.get("step")
-            if isinstance(step, int):
-                self._journal_event(
-                    job_id,
-                    "step",
-                    {"step": step},
-                    session_id=session_id,
-                    subagent_id=subagent_id,
-                )
-                if job_id:
-                    self._record_job_progress(job_id, step=step)
-        elif kind == "error":
+    def _handle_agent_event(self, event: dict[str, Any]) -> None:
+        if str(event.get("kind") or "") == "error":
             message = str(event.get("message") or "")
             if message:
-                if not subagent_id:
-                    self._last_agent_error = message
-                self._recent_agent_lines.append(
-                    sanitize_text(
-                        message, max_length=160, secrets=self._sensitive_values
-                    )
+                self._last_agent_error = sanitize_text(
+                    message, max_length=400, secrets=self._sensitive_values
                 )
-                self._journal_event(
-                    job_id,
-                    "error",
-                    {"message": message},
-                    session_id=session_id,
-                    subagent_id=subagent_id,
-                )
-        elif kind == "subagent_start":
-            sub_id = str(event.get("subagent_id") or "")
-            if sub_id:
-                info = self._subagents.setdefault(sub_id, {"tools": []})
-                info["description"] = str(event.get("description") or "")
-                info["status"] = "running"
-                if event.get("agent"):
-                    info["agent"] = str(event.get("agent"))
-                if event.get("model"):
-                    info["model"] = str(event.get("model"))
-                if event.get("depth") is not None:
-                    info["depth"] = event.get("depth")
-                data = {
-                    key: event.get(key)
-                    for key in (
-                        "parent_session_id",
-                        "root_session_id",
-                        "description",
-                        "agent",
-                        "model",
-                        "depth",
-                    )
-                    if event.get(key) is not None
-                }
-                data["subagent_id"] = sub_id
-                self._journal_event(
-                    job_id,
-                    "subagent_start",
-                    data,
-                    session_id=event.get("root_session_id") or session_id,
-                    subagent_id=sub_id,
-                )
-        elif kind == "subagent_end":
-            sub_id = str(event.get("subagent_id") or "")
-            if sub_id:
-                status_text = str(event.get("status") or "completed")
-                info = self._subagents.setdefault(sub_id, {"tools": []})
-                info["status"] = status_text
-                if event.get("error"):
-                    info["error"] = str(event.get("error"))
-                if event.get("elapsed_seconds") is not None:
-                    info["elapsed_seconds"] = event.get("elapsed_seconds")
-                data = {
-                    key: event.get(key)
-                    for key in ("status", "error", "elapsed_seconds")
-                    if event.get(key) is not None
-                }
-                data["subagent_id"] = sub_id
-                self._journal_event(
-                    job_id,
-                    "subagent_end",
-                    data,
-                    session_id=session_id,
-                    subagent_id=sub_id,
-                )
+
+    def _handle_server_event(self, event: dict[str, Any]) -> None:
+        if str(event.get("kind") or "") != "error":
+            return
+        if event.get("subagent_id"):
+            return
+        message = str(event.get("message") or "")
+        if message:
+            self._last_agent_error = sanitize_text(
+                message, max_length=400, secrets=self._sensitive_values
+            )
 
     def _resolve_server_client(self, log: RunLog) -> Any | None:
         client = self.opencode_client
@@ -2065,14 +1259,6 @@ class LocalRunner:
             version = info.get("version", "?") if isinstance(info, dict) else "?"
             log.write(f"OpenCode v2 server ready (version={version})")
         return client
-
-    def _job_elapsed_for(self, job_id: str | None) -> float | None:
-        if not job_id:
-            return None
-        try:
-            return self._job_elapsed(self.read_job(job_id))
-        except RunnerError:
-            return None
 
     def _resolve_origin_notify_client(self, log: RunLog) -> Any | None:
         if self.opencode_client is not None:
@@ -2136,7 +1322,6 @@ class LocalRunner:
         prompt: str,
         log: RunLog,
         *,
-        job_id: str | None = None,
         title: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> int:
@@ -2150,11 +1335,6 @@ class LocalRunner:
         def on_session_id(session_id: str) -> None:
             self.session_id = session_id
             log.write(f"session: {session_id}")
-            if job_id:
-                try:
-                    self._update_job(job_id, session_id=session_id)
-                except RunnerError:
-                    pass
 
         def on_raw_event(raw: dict[str, Any]) -> None:
             try:
@@ -2167,19 +1347,7 @@ class LocalRunner:
                 pass
 
         def on_event(event: dict[str, Any]) -> None:
-            self._handle_server_event(event, job_id)
-
-        last_job_progress = time.monotonic()
-
-        def on_tick() -> None:
-            nonlocal last_job_progress
-            now_mono = time.monotonic()
-            if job_id and now_mono - last_job_progress >= 2.0:
-                self._record_job_progress(
-                    job_id,
-                    elapsed_seconds=self._job_elapsed_for(job_id),
-                )
-                last_job_progress = now_mono
+            self._handle_server_event(event)
 
         result = run_server_agent(
             client,
@@ -2193,7 +1361,6 @@ class LocalRunner:
             on_session_id=on_session_id,
             on_raw_event=on_raw_event,
             on_event=on_event,
-            on_tick=on_tick,
             on_log=log.write,
         )
         self.timed_out = result.timed_out
@@ -2201,14 +1368,6 @@ class LocalRunner:
             self._last_agent_error = sanitize_text(
                 result.error, max_length=400, secrets=self._sensitive_values
             )
-        if result.final_text:
-            cleaned = sanitize_text(
-                result.final_text,
-                max_length=MAX_TEXT_CHARS,
-                secrets=self._sensitive_values,
-            )
-            if cleaned:
-                self._final_answer = cleaned
         if self.timed_out:
             log.write(
                 f"agent timed out after {self.timeout_minutes} minutes; "
@@ -2221,8 +1380,6 @@ class LocalRunner:
         self,
         prompt: str,
         log: RunLog,
-        *,
-        job_id: str | None = None,
     ) -> int:
         argv = self.opencode_command(prompt)
         try:
@@ -2236,7 +1393,7 @@ class LocalRunner:
             f"running agent: {argv[0]} run --model {self.model} --agent {self.agent} "
             f"(prompt {len(prompt)} chars; CLI fallback)"
         )
-        env = self._agent_env(job_id=job_id)
+        env = self._agent_env()
         log_fp = log.path.open("a", encoding="utf-8")
         out_queue: queue.Queue[str | None] = queue.Queue()
         proc: subprocess.Popen[str] | None = None
@@ -2282,27 +1439,14 @@ class LocalRunner:
                     if parser.session_id and self.session_id is None:
                         self.session_id = parser.session_id
                         log.write(f"session: {self.session_id}")
-                        if job_id:
-                            try:
-                                self._update_job(job_id, session_id=self.session_id)
-                            except RunnerError:
-                                pass
                     if event is not None:
-                        self._handle_agent_progress_event(event, job_id)
+                        self._handle_agent_event(event)
 
             deadline = time.monotonic() + self.timeout_minutes * 60.0
-            last_job_progress = time.monotonic()
             code: int | None = None
             while code is None:
                 drain()
                 now_mono = time.monotonic()
-                if job_id and now_mono - last_job_progress >= 2.0:
-                    self._record_job_progress(
-                        job_id,
-                        step=parser.step or None,
-                        elapsed_seconds=self._job_elapsed_for(job_id),
-                    )
-                    last_job_progress = now_mono
                 if not self.timed_out and now_mono >= deadline:
                     self.timed_out = True
                     log.write(f"agent timed out after {self.timeout_minutes} minutes; terminating")
@@ -2339,18 +1483,12 @@ class LocalRunner:
         prompt: str,
         log: RunLog,
         *,
-        job_id: str | None = None,
         title: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> int:
         self.timed_out = False
         self._last_agent_error = None
-        self._final_answer = None
-        self._subagents = {}
-        self._cli_block_seq = 0
-        self._recent_agent_lines = collections.deque(maxlen=5)
         self.session_id = None
-        self._run_tool_entries = []
         if self.dry_run:
             log.write("dry-run: not executing OpenCode")
             return 0
@@ -2359,7 +1497,7 @@ class LocalRunner:
             client = self._resolve_server_client(log)
             if client is not None:
                 return self._run_agent_server(
-                    client, prompt, log, job_id=job_id, title=title, metadata=metadata
+                    client, prompt, log, title=title, metadata=metadata
                 )
             if transport == "server":
                 message = "OpenCode v2 server is not configured or unavailable"
@@ -2367,7 +1505,7 @@ class LocalRunner:
                 log.write(message)
                 return 1
             log.write("OpenCode v2 server unavailable; falling back to CLI transport")
-        return self._run_agent_cli(prompt, log, job_id=job_id)
+        return self._run_agent_cli(prompt, log)
 
     # -- finalize --------------------------------------------------------
 
@@ -2396,9 +1534,6 @@ class LocalRunner:
         commit_message = result.title or default_title
         self.commit_if_needed(commit_message)
         diff_proc = self._git("diff", "--name-only", f"{self._base_ref}...HEAD", check=False)
-        self._last_changed_files = [
-            line.strip() for line in diff_proc.stdout.splitlines() if line.strip()
-        ][:200]
 
         if self.dry_run:
             log.write("dry-run: would push and open draft PR")
@@ -2417,249 +1552,22 @@ class LocalRunner:
         )
         url = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
         log.write(f"opened draft PR: {url}")
-        if self.isolated_worktree is not None:
-            self.cleanup_branch()
-        else:
-            self._git("checkout", self._start_branch or "main", check=False)
-            self.branch = None
-            self._base_ref = "origin/main"
+        self.cleanup_branch()
         return url
 
-    # -- modes -----------------------------------------------------------
+    # -- isolated worktree / dispatch ------------------------------------
 
-    def _run_prompted(self, template: str, values: dict[str, str], *, mode: str,
-                      branch_prefix: str, default_title: str, extra_body: str = "") -> str | None:
-        log = self._open_log(mode)
-        try:
-            self._info("checking repository state")
-            self.ensure_git_repo()
-            self.ensure_clean()
-            self.fetch_main()
-            branch = self.create_branch(branch_prefix)
-            self._info(f"created branch {branch}")
-            values = dict(values)
-            values.setdefault("branch", branch)
-            values.setdefault("date", today())
-            prompt = self.render_prompt(template, **values)
-            self.reset_result()
-            code = self.run_agent(prompt, log)
-            if code != 0:
-                self._info(f"agent failed with exit code {code}; leaving branch {branch} for inspection")
-                self.branch = None  # keep branch on failure
-                return None
-            url = self.finalize(mode, default_title=default_title, extra_body=extra_body)
-            if url is None:
-                self._info("run finished without a pull request")
-            return url
-        finally:
-            log.close()
-
-    def cycle(self) -> str | None:
-        with run_lock(self.lock_path, "cycle"):
-            return self._run_prompted(
-                "local_cycle.md",
-                {"repo": str(self.repo)},
-                mode="cycle",
-                branch_prefix=f"{self.branch_prefix}cycle-{today().replace('-', '')}",
-                default_title=f"Autopilot local cycle {today()}",
-            )
-
-    def research(self, question: str) -> str | None:
-        if not question.strip():
-            raise RunnerError("research question must not be empty")
-        slug = (slugify(question)[:48].strip("-") or "question")
-        with run_lock(self.lock_path, "research"):
-            return self._run_prompted(
-                "local_research.md",
-                {"question": question, "repo": str(self.repo)},
-                mode="research",
-                branch_prefix=f"{self.branch_prefix}research-{slug}-{today().replace('-', '')}",
-                default_title=f"Research: {question[:80]}",
-            )
-
-    def prompt(self, instructions: str) -> str | None:
-        if not instructions.strip():
-            raise RunnerError("prompt must not be empty")
-        slug = (slugify(instructions)[:40].strip("-") or "task")
-        with run_lock(self.lock_path, "prompt"):
-            return self._run_prompted(
-                "local_task.md",
-                {"instructions": instructions, "repo": str(self.repo)},
-                mode="prompt",
-                branch_prefix=f"{self.branch_prefix}task-{slug}-{today().replace('-', '')}",
-                default_title=f"Local task {today()}",
-            )
-
-    def task(self, issue_number: int, *, force: bool = False, base: str | None = None) -> str | None:
-        if base is not None:
-            base = base.strip()
-            if not base:
-                raise RunnerError("base reference must not be empty")
-        with run_lock(self.lock_path, f"task-{issue_number}"):
-            log = self._open_log(f"task-{issue_number}")
-            claimed = False
-            opened_pr = False
-            origin_session_id: str | None = None
-            notify_status = "failed"
-            notify_detail: str | None = None
-            notify_url: str | None = None
-            try:
-                self._info("checking repository state")
-                self.ensure_git_repo()
-                self.ensure_clean()
-                self.fetch_main()
-                issue = self._issue_view(issue_number)
-                labels = {label["name"] for label in issue.get("labels", [])}
-                if self.wip_label in labels:
-                    raise RunnerError(f"issue #{issue_number} is already claimed (label {self.wip_label})")
-                if self.approved_label not in labels and not force:
-                    raise RunnerError(
-                        f"issue #{issue_number} is not labelled '{self.approved_label}' (use --force to override)"
-                    )
-                title = issue.get("title", f"issue-{issue_number}")
-                raw_body = issue.get("body") or ""
-                labels_text = ", ".join(sorted(labels)) or "(none)"
-                slug = (slugify(title)[:40].strip("-") or f"issue-{issue_number}")
-                branch_prefix = f"{self.branch_prefix}issue-{issue_number}-{slug}-{today().replace('-', '')}"
-
-                if not self.dry_run:
-                    self._gh("issue", "edit", str(issue_number), "--add-label", self.wip_label)
-                    claimed = True
-                    self._gh(
-                        "issue", "comment", str(issue_number),
-                        "--body", f"🤖 Local autopilot claimed this issue (branch `{branch_prefix}`) at {utc_now()}.",
-                    )
-
-                issue_metadata, body = parse_issue_metadata(raw_body)
-                origin_session_id = _validated_origin_session_id(issue_metadata)
-                issue_base = _validated_issue_base(issue_metadata)
-                effective_base = base or issue_base
-                resolved_base = self.resolve_base(effective_base) if effective_base else None
-                base_ref = resolved_base.ref if resolved_base else "origin/main"
-                if resolved_base is not None:
-                    self._info(f"using stacked base {resolved_base.note} ({base_ref})")
-                branch = self.create_branch(branch_prefix, base_ref=base_ref)
-                self._info(f"created branch {branch}")
-                is_research = self.research_label in labels
-                template = "local_research.md" if is_research else "local_issue.md"
-                values = {
-                    "issue_number": str(issue_number),
-                    "issue_title": title,
-                    "issue_body": body,
-                    "issue_labels": labels_text,
-                    "repo": str(self.repo),
-                    "branch": branch,
-                    "date": today(),
-                }
-                if is_research:
-                    values["question"] = f"{title}\n\n{body}".strip()
-                prompt = self.render_prompt(template, **values)
-                tags = ["queue", f"issue:{issue_number}"]
-                if is_research:
-                    tags.append("research")
-                session_title = _session_title(f"Issue #{issue_number}", title)
-                session_metadata = _session_metadata(
-                    tags=tags, origin_session_id=origin_session_id
-                )
-                self.reset_result()
-                code = self.run_agent(
-                    prompt, log, title=session_title, metadata=session_metadata
-                )
-                if code != 0:
-                    notify_status = "timeout" if self.timed_out else "failed"
-                    notify_detail = self._last_agent_error or f"agent failed with exit code {code}"
-                    self._info(f"agent failed with exit code {code}; leaving branch {branch} for inspection")
-                    self.branch = None
-                    if claimed and not self.dry_run:
-                        self._gh(
-                            "issue", "comment", str(issue_number),
-                            "--body", f"🤖 Local autopilot failed with exit code {code} at {utc_now()}. See local log `{log.path}`.",
-                        )
-                    return None
-
-                url = self.finalize(
-                    f"issue #{issue_number}",
-                    default_title=title,
-                    extra_body=f"Closes #{issue_number}.",
-                )
-                notify_url = url
-                result_status = self.last_result.status if self.last_result else None
-                if url:
-                    notify_status = result_status or "changed"
-                else:
-                    notify_status = (
-                        "blocked" if result_status == "blocked" else "noop"
-                    )
-                    notify_detail = self.last_result.summary if self.last_result else None
-                if claimed and not self.dry_run:
-                    if url:
-                        opened_pr = True
-                        message = (
-                            f"🤖 Local autopilot opened a draft PR: {url}\n\n"
-                            f"`{self.wip_label}` remains until the PR is merged or closed. "
-                            "Remove the label manually to release the issue for a retry."
-                        )
-                    else:
-                        message = f"🤖 Local autopilot finished with no repository changes at {utc_now()}."
-                    self._gh("issue", "comment", str(issue_number), "--body", message)
-                return url
-            except RunnerError as exc:
-                if notify_status == "failed" and not notify_detail:
-                    notify_detail = str(exc)
-                if claimed and not self.dry_run:
-                    with contextlib.suppress(RunnerError):
-                        self._gh(
-                            "issue", "comment", str(issue_number),
-                            "--body", f"🤖 Local autopilot could not complete: {exc}",
-                        )
-                raise
-            finally:
-                if origin_session_id and not self.dry_run:
-                    self._notify_origin_session(
-                        log,
-                        issue=issue_number,
-                        origin_session_id=origin_session_id,
-                        status=notify_status,
-                        url=notify_url,
-                        detail=notify_detail,
-                    )
-                # Keep local-wip while the draft PR awaits review so the queue
-                # does not pick the same issue again. Release it on failure,
-                # no-op, or blocked runs.
-                if claimed and not self.dry_run and not opened_pr:
-                    with contextlib.suppress(RunnerError):
-                        self._gh("issue", "edit", str(issue_number), "--remove-label", self.wip_label)
-                log.close()
-
-    # -- isolated worktree / dispatch / background jobs ------------------
-
-    def worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
-                 detach: bool = False, job_id: str | None = None,
-                 research: bool = False, notify: str | None = None,
+    def worktree(self, instructions: str = "", *, issue: int | None = None,
+                 force: bool = False, research: bool = False,
                  base: str | None = None) -> TaskOutcome:
         """Run a task prompt in an isolated git worktree from origin/main or --base."""
 
-        if not instructions.strip():
+        if issue is None and not instructions.strip():
             raise RunnerError("task prompt must not be empty")
         if base is not None:
             base = base.strip()
             if not base:
                 raise RunnerError("base reference must not be empty")
-        notify_mode = self._resolve_notify_mode(notify)
-        if detach and job_id is None:
-            return self._detach_worktree(
-                instructions, issue=issue, force=force, research=research,
-                notify=notify_mode, base=base,
-            )
-        if job_id:
-            try:
-                job_data = self.read_job(job_id)
-                if notify is None and isinstance(job_data.get("notify"), str):
-                    notify_mode = self._resolve_notify_mode(job_data["notify"])
-                if base is None and isinstance(job_data.get("base_ref"), str) and job_data["base_ref"].strip():
-                    base = job_data["base_ref"].strip()
-            except RunnerError:
-                pass
         lock_mode = (
             f"worktree-issue-{issue}" if issue is not None
             else ("worktree-research" if research else "worktree")
@@ -2670,69 +1578,29 @@ class LocalRunner:
                 issue=issue,
                 force=force,
                 research=research,
-                job_id=job_id,
-                notify=notify_mode,
                 base=base,
             )
 
-    def _run_worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
-                      research: bool = False, job_id: str | None = None,
-                      notify: str | None = None, base: str | None = None) -> TaskOutcome:
+    def _run_worktree(self, instructions: str, *, issue: int | None = None,
+                      force: bool = False, research: bool = False,
+                      base: str | None = None) -> TaskOutcome:
         mode = (
             f"worktree-issue-{issue}" if issue is not None
             else ("worktree-research" if research else "worktree")
         )
-        notify_mode = self._resolve_notify_mode(notify)
         log = self._open_log(mode)
-        if job_id:
-            existing_job: dict[str, Any] = {}
-            try:
-                existing_job = self.read_job(job_id)
-            except RunnerError:
-                pass
-            start_updates: dict[str, Any] = {
-                "schema": JOURNAL_SCHEMA,
-                "status": "running",
-                "pid": os.getpid(),
-                "run_log": str(log.path),
-                "notify": notify_mode,
-                "repo": str(self.repo.resolve()),
-                "kind": "worktree",
-                "events_file": str(self._events_path(job_id)),
-            }
-            if not existing_job.get("started_at"):
-                start_updates["started_at"] = utc_now()
-            if not isinstance(existing_job.get("started_ts"), (int, float)):
-                start_updates["started_ts"] = time.time()
-            self._update_job(job_id, **start_updates)
         outcome = TaskOutcome(status="failed", log=str(log.path))
         self._last_agent_error = None
-        self._final_answer = None
-        self._subagents = {}
-        self._cli_block_seq = 0
-        self._recent_agent_lines = collections.deque(maxlen=5)
         self.session_id = None
-        self._run_tool_entries = []
-        self._last_changed_files = []
-        report_title = instructions
         previous_active = self._active_root
         previous_worktree = self.isolated_worktree
         previous_branch = self.branch
         previous_base_ref = self._base_ref
-        effective_base: str | None = base
         claimed = False
         opened_pr = False
         keep_worktree = False
         origin_session_id: str | None = None
         try:
-            if job_id:
-                current_job: dict[str, Any] = {}
-                try:
-                    current_job = self.read_job(job_id)
-                except RunnerError:
-                    pass
-                if current_job.get("phase") != "queued":
-                    self._record_job_phase(job_id, "queued", status="running", elapsed=0.0)
             self._info("checking repository state")
             self.ensure_git_repo()
             if self._working_tree_dirty():
@@ -2759,9 +1627,6 @@ class LocalRunner:
                 body = issue_data.get("body") or ""
                 labels_text = ", ".join(sorted(labels)) or "(none)"
                 research = research or self.research_label in labels
-
-            if title:
-                report_title = title
 
             date_part = today().replace("-", "")
             if issue is not None:
@@ -2794,12 +1659,6 @@ class LocalRunner:
                 self._info(f"using stacked base {resolved_base.note} ({base_ref})")
             branch_name, worktree_path = self.create_worktree(branch_prefix, base_ref=base_ref)
             self._info(f"created isolated worktree {worktree_path} on branch {branch_name}")
-            self._notify_phase(
-                job_id,
-                "worktree_created",
-                action=f"branch {branch_name}",
-                detail=f"branch {branch_name}",
-            )
 
             values: dict[str, str] = {
                 "repo": str(worktree_path),
@@ -2842,16 +1701,9 @@ class LocalRunner:
                     session_title = _session_title("Task", first_line)
                     session_metadata = _session_metadata(tags=["cli"])
             self.reset_result()
-            self._notify_phase(
-                job_id,
-                "agent_running",
-                status="running" if job_id else None,
-                action="agent started",
-            )
             code = self.run_agent(
                 prompt,
                 log,
-                job_id=job_id,
                 title=session_title,
                 metadata=session_metadata,
             )
@@ -2876,11 +1728,6 @@ class LocalRunner:
                         ),
                     )
             else:
-                self._notify_phase(
-                    job_id,
-                    "agent_finished",
-                    status="running" if job_id else None,
-                )
                 mode_note = f"issue #{issue}" if issue is not None else "isolated worktree"
                 extra_body = f"Closes #{issue}." if issue is not None else ""
                 url = self.finalize(mode_note, default_title=default_title, extra_body=extra_body)
@@ -2974,231 +1821,15 @@ class LocalRunner:
                     url=outcome.url,
                     detail=notify_detail,
                 )
-            final_phase = self._phase_for_outcome(outcome)
+            outcome.session_id = self.session_id or outcome.session_id
             log.close()
             self.log = None
-            if job_id:
-                now_ts = time.time()
-                final_job: dict[str, Any] = {}
-                try:
-                    final_job = self.read_job(job_id)
-                except RunnerError:
-                    pass
-                elapsed_value = self._job_elapsed(final_job, now_ts)
-                safe_message = (
-                    sanitize_text(
-                        outcome.message, max_length=1000, secrets=self._sensitive_values
-                    )
-                    if outcome.message
-                    else outcome.message
-                )
-                safe_answer = (
-                    sanitize_text(
-                        self._final_answer,
-                        max_length=MAX_TEXT_CHARS,
-                        secrets=self._sensitive_values,
-                    )
-                    if self._final_answer
-                    else None
-                )
-                error_text: str | None = None
-                safe_tail: list[str] = []
-                if outcome.status in ("failed", "timeout"):
-                    error_text = safe_message or ""
-                    if self._last_agent_error:
-                        error_text = (
-                            f"{error_text}: {self._last_agent_error}"
-                            if error_text
-                            else self._last_agent_error
-                        )
-                    error_text = sanitize_text(
-                        error_text, max_length=1000, secrets=self._sensitive_values
-                    )
-                    tail_lines = list(log.recent)[-2:] + list(self._recent_agent_lines)
-                    safe_tail = safe_log_tail(
-                        tail_lines,
-                        limit=3,
-                        max_length=160,
-                        secrets=self._sensitive_values,
-                    )
-                report_path = self.job_dir / f"{job_id}.md"
-                already_finalized = bool(final_job.get("journal_final_written"))
-                final_seq: int | None = None
-                final_written = already_finalized
-                if not already_finalized:
-                    journal = self._journal_for(job_id)
-                    existing_final = journal.final_event()
-                    if existing_final is not None:
-                        final_seq = existing_final.get("seq")
-                        final_written = True
-                    else:
-                        journal.phase(
-                            final_phase,
-                            status=outcome.status,
-                            elapsed_seconds=round(elapsed_value, 1),
-                            detail=safe_message,
-                            url=outcome.url,
-                        )
-                        events = journal.final(
-                            status=outcome.status,
-                            phase=final_phase,
-                            elapsed_seconds=round(elapsed_value, 1),
-                            summary=safe_message if outcome.status not in ("failed", "timeout") else None,
-                            answer=safe_answer,
-                            url=outcome.url,
-                            error=error_text,
-                            log_lines=safe_tail if safe_tail else None,
-                            branch=outcome.branch,
-                            worktree=outcome.worktree,
-                            report=str(report_path),
-                            issue_number=issue,
-                            session_id=self.session_id,
-                        )
-                        if events:
-                            final_seq = events[-1].get("seq")
-                            final_written = True
-                final_updates: dict[str, Any] = {
-                    "schema": JOURNAL_SCHEMA,
-                    "status": outcome.status,
-                    "url": outcome.url,
-                    "message": safe_message,
-                    "branch": outcome.branch,
-                    "worktree": outcome.worktree,
-                    "run_log": outcome.log,
-                    "finished_at": utc_now(),
-                    "phase": final_phase,
-                    "phase_started_at": utc_now(),
-                    "updated_at": utc_now(),
-                    "elapsed_seconds": round(elapsed_value, 1),
-                }
-                if final_written:
-                    final_updates["journal_final_written"] = True
-                if safe_answer:
-                    final_updates["final_answer"] = safe_answer
-                if final_seq is not None:
-                    final_updates["final_seq"] = final_seq
-                if self.session_id:
-                    final_updates["session_id"] = self.session_id
-                if effective_base:
-                    final_updates["base_ref"] = effective_base
-                self._update_job(job_id, **final_updates)
-                try:
-                    written_report = self._write_job_report(
-                        job_id,
-                        outcome=outcome,
-                        title=report_title if report_title != instructions else None,
-                        instructions=instructions,
-                        session_id=self.session_id,
-                        secrets=self._sensitive_values,
-                    )
-                    outcome.report = str(written_report)
-                except Exception as exc:
-                    outcome.report = str(report_path) if report_path.is_file() else outcome.report
-                    self._info(f"could not write job report: {type(exc).__name__}")
-            outcome.session_id = self.session_id or outcome.session_id
         return outcome
 
-    def _detach_worktree(self, instructions: str, *, issue: int | None = None,
-                         force: bool = False, research: bool = False,
-                         notify: str = DEFAULT_NOTIFY_MODE,
-                         base: str | None = None) -> TaskOutcome:
-        slug = (slugify(instructions)[:24].strip("-") or "task")
-        job_id = f"{stamp()}-{slug}"
-        base_job_id = job_id
-        counter = 1
-        while self._job_path(job_id).exists():
-            job_id = f"{base_job_id}-{counter}"
-            counter += 1
-        job_log = self.job_dir / f"{job_id}.log"
-        events_path = self._events_path(job_id)
-        now_iso = utc_now()
-        self.job_dir.mkdir(parents=True, exist_ok=True)
-        job_record: dict[str, Any] = {
-            "schema": JOURNAL_SCHEMA,
-            "job_id": job_id,
-            "kind": "worktree",
-            "status": "queued",
-            "phase": "queued",
-            "phase_started_at": now_iso,
-            "updated_at": now_iso,
-            "elapsed_seconds": 0.0,
-            "notify": notify,
-            "events_file": str(events_path),
-            "created_at": now_iso,
-            "created_ts": time.time(),
-            "repo": str(self.repo.resolve()),
-            "instructions": sanitize_text(
-                instructions, max_length=200, secrets=self._sensitive_values
-            ),
-            "log": str(job_log),
-        }
-        if base:
-            job_record["base_ref"] = base
-        self._write_job(job_id, job_record)
-        self._append_job_event(
-            job_id,
-            {
-                "phase": "queued",
-                "status": "queued",
-                "elapsed_seconds": 0.0,
-                "detail": "background job queued",
-            },
-        )
-        argv = [
-            sys.executable, "-m", "autopilot_lane.local_runner",
-            "--repo", str(self.repo),
-            "--opencode-bin", self.opencode_bin,
-            "--gh-bin", self.gh_bin,
-            "--agent", self.agent,
-            "--model", self.model,
-            "--timeout-minutes", str(self.timeout_minutes),
-        ]
-        if self.dry_run:
-            argv.append("--dry-run")
-        argv += ["worktree", "--job-id", job_id]
-        if issue is not None:
-            argv += ["--issue", str(issue)]
-        if force:
-            argv.append("--force")
-        if research:
-            argv.append("--research")
-        if base:
-            argv += ["--base", base]
-        argv += ["--notify", notify]
-        argv.append(instructions)
-        env = os.environ.copy()
-        env[TASK_MODE_ENV] = "1"
-        env[TASK_JOB_ENV] = job_id
-        src_dir = str(Path(__file__).resolve().parents[1])
-        existing = env.get("PYTHONPATH")
-        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
-        try:
-            with job_log.open("a", encoding="utf-8") as fh:
-                subprocess.Popen(
-                    argv,
-                    cwd=str(self.repo),
-                    stdout=fh,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    start_new_session=True,
-                )
-        except OSError as exc:
-            message = f"could not start background job: {exc}"
-            self._mark_job_failed(job_id, message)
-            return TaskOutcome(status="failed", job_id=job_id, message=message, log=str(job_log))
-        return TaskOutcome(
-            status="detached",
-            job_id=job_id,
-            message=f"background job started: {job_id}",
-            log=str(job_log),
-        )
-
-    def dispatch(self, instructions: str, *, route: str | None = None, title: str | None = None,
-                 research: bool = False, detach: bool = False, issue: int | None = None,
-                 force: bool = False, notify: str | None = None,
+    def dispatch(self, instructions: str, *, route: str | None = None,
+                 title: str | None = None, research: bool = False,
                  base: str | None = None) -> TaskOutcome:
-        """Route a formal task: local isolated worktree or auto-created GitHub issue."""
+        """Create a GitHub issue for queue (default) or cloud routing."""
 
         if not instructions.strip():
             raise RunnerError("task prompt must not be empty")
@@ -3206,36 +1837,21 @@ class LocalRunner:
             base = base.strip()
             if not base:
                 raise RunnerError("base reference must not be empty")
-        selected = (route or self.dispatch_route or "local").strip().lower()
-        notify_mode = self._resolve_notify_mode(notify)
-        if selected in ("local", "worktree", "isolated"):
-            return self.worktree(
-                instructions,
-                issue=issue,
-                force=force,
-                detach=detach,
-                research=research,
-                notify=notify_mode,
-                base=base,
-            )
-        if selected in ("queue", "github", "github-local", "local-queue"):
-            if issue is not None:
-                raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
+        selected = (route or self.dispatch_route or "queue").strip().lower()
+        if selected == "queue":
             return self._dispatch_issue(
                 instructions, route="queue", title=title, research=research,
-                notify=notify_mode, base=base,
+                base=base,
             )
-        if selected in ("cloud", "repo-assist"):
-            if issue is not None:
-                raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
+        if selected == "cloud":
             if research:
                 raise RunnerError("research tasks belong to the local queue route (use --route queue)")
             if base:
-                raise RunnerError("--base is only supported for the local and queue routes")
+                raise RunnerError("--base is only supported on the queue route")
             return self._dispatch_issue(
-                instructions, route="cloud", title=title, research=False, notify=notify_mode
+                instructions, route="cloud", title=title, research=False
             )
-        raise RunnerError(f"unknown dispatch route: {selected} (use local, queue, or cloud)")
+        raise RunnerError(f"unknown dispatch route: {selected} (use queue or cloud)")
 
     def _dispatch_title(self, instructions: str, explicit: str | None) -> str:
         if explicit and explicit.strip():
@@ -3246,12 +1862,10 @@ class LocalRunner:
         return first or f"Autopilot task {today()}"
 
     def _dispatch_issue(self, instructions: str, *, route: str, title: str | None,
-                        research: bool, notify: str | None = None,
-                        base: str | None = None) -> TaskOutcome:
+                        research: bool, base: str | None = None) -> TaskOutcome:
         if not self.auto_issue:
             raise RunnerError("automatic GitHub issue creation is disabled (dispatch.auto_issue=false)")
         self.ensure_git_repo()
-        notify_mode = self._resolve_notify_mode(notify)
         marker: dict[str, Any] = {}
         if base:
             marker["base"] = base
@@ -3295,151 +1909,6 @@ class LocalRunner:
         self._info(message)
         return TaskOutcome(status="issue-created", url=url, issue_number=number, message=message)
 
-    # -- background job status -------------------------------------------
-
-    _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-
-    def _job_path(self, job_id: str) -> Path:
-        if not isinstance(job_id, str) or not self._JOB_ID_RE.match(job_id) or ".." in job_id:
-            raise RunnerError(f"invalid job id: {job_id!r}")
-        return self.job_dir / f"{job_id}.json"
-
-    def _write_job(self, job_id: str, data: dict[str, Any]) -> None:
-        self.job_dir.mkdir(parents=True, exist_ok=True)
-        path = self._job_path(job_id)
-        data.setdefault("schema", JOURNAL_SCHEMA)
-        data["job_id"] = job_id
-        tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-
-    def _record_detected_job_failure(self, job_id: str, data: dict[str, Any]) -> None:
-        if data.get("journal_final_written"):
-            return
-        message = sanitize_text(
-            data.get("message") or "job failed", max_length=1000, secrets=self._sensitive_values
-        )
-        journal = self._journal_for(job_id)
-        report_path = self.job_dir / f"{job_id}.md"
-        existing_final = journal.final_event()
-        events: list[dict[str, Any]] = []
-        if existing_final is None:
-            elapsed = round(self._job_elapsed(data), 1)
-            journal.phase(
-                "failed",
-                status="failed",
-                elapsed_seconds=elapsed,
-                detail=message,
-            )
-            events = journal.final(
-                status="failed",
-                phase="failed",
-                elapsed_seconds=elapsed,
-                error=message,
-                branch=data.get("branch") if isinstance(data.get("branch"), str) else None,
-                worktree=data.get("worktree") if isinstance(data.get("worktree"), str) else None,
-                report=str(report_path),
-                issue_number=(
-                    int(data["issue_number"])
-                    if isinstance(data.get("issue_number"), int)
-                    and not isinstance(data.get("issue_number"), bool)
-                    else None
-                ),
-                session_id=data.get("session_id") if isinstance(data.get("session_id"), str) else None,
-            )
-        final_seq = (
-            events[-1].get("seq")
-            if events
-            else (existing_final.get("seq") if existing_final else None)
-        )
-        if events or existing_final:
-            data["journal_final_written"] = True
-        if final_seq is not None:
-            data["final_seq"] = final_seq
-        data["report"] = str(report_path)
-        self._write_job(job_id, data)
-        try:
-            self._write_job_report(
-                job_id,
-                outcome=TaskOutcome(
-                    status="failed",
-                    message=message,
-                    log=data.get("log"),
-                    branch=data.get("branch") if isinstance(data.get("branch"), str) else None,
-                    worktree=data.get("worktree") if isinstance(data.get("worktree"), str) else None,
-                ),
-                session_id=data.get("session_id") if isinstance(data.get("session_id"), str) else None,
-            )
-        except Exception:
-            pass
-
-    def _update_job(self, job_id: str, **fields: Any) -> dict[str, Any]:
-        data: dict[str, Any] = {"job_id": job_id}
-        path = self._job_path(job_id)
-        if path.is_file():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except (OSError, ValueError):
-                pass
-        data.update(fields)
-        data["job_id"] = job_id
-        self._write_job(job_id, data)
-        return data
-
-    def read_job(self, job_id: str) -> dict[str, Any]:
-        path = self._job_path(job_id)
-        if not path.is_file():
-            raise RunnerError(f"job not found: {job_id}")
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise RunnerError(f"could not read job {job_id}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise RunnerError(f"job file is not a JSON object: {path}")
-        data.setdefault("job_id", job_id)
-        return data
-
-    def job_status(self, job_id: str) -> dict[str, Any]:
-        data = self.read_job(job_id)
-        status = data.get("status")
-        pid = data.get("pid")
-        if status in ("queued", "running") and isinstance(pid, int) and pid > 0:
-            alive = True
-            try:
-                os.kill(pid, 0)
-            except OSError:
-                alive = False
-            if not alive:
-                current = self.read_job(job_id)
-                if current.get("status") in ("queued", "running"):
-                    current["status"] = "failed"
-                    current["phase"] = "failed"
-                    current["phase_started_at"] = utc_now()
-                    current["updated_at"] = utc_now()
-                    current.setdefault("message", "job process is not running")
-                    current["finished_at"] = current.get("finished_at") or utc_now()
-                    current["elapsed_seconds"] = round(self._job_elapsed(current), 1)
-                    self._write_job(job_id, current)
-                    self._record_detected_job_failure(job_id, current)
-                return current
-        elif status == "queued" and not isinstance(pid, int):
-            created_ts = data.get("created_ts")
-            if isinstance(created_ts, (int, float)) and time.time() - created_ts > 30:
-                data["status"] = "failed"
-                data["phase"] = "failed"
-                data["phase_started_at"] = utc_now()
-                data["updated_at"] = utc_now()
-                data.setdefault("message", "job did not start (queued timeout)")
-                data["finished_at"] = data.get("finished_at") or utc_now()
-                data["elapsed_seconds"] = round(self._job_elapsed(data), 1)
-                self._write_job(job_id, data)
-                self._record_detected_job_failure(job_id, data)
-        if data.get("status") in ("queued", "running"):
-            data["elapsed_seconds"] = round(self._job_elapsed(data), 1)
-        return data
-
     def _issue_view(self, issue_number: int) -> dict[str, Any]:
         proc = self._gh(
             "issue", "view", str(issue_number),
@@ -3461,13 +1930,40 @@ class LocalRunner:
         except (OSError, ValueError):
             return False
 
-    def queue(self) -> list[str]:
-        """Process at most one approved+local issue that is not claimed."""
+    def _validate_queue_target(self, issue_number: int) -> None:
+        issue = self._issue_view(issue_number)
+        state = str(issue.get("state") or "").upper()
+        if state != "OPEN":
+            raise RunnerError(
+                f"issue #{issue_number} is not open (state {state.lower() or 'unknown'})"
+            )
+        labels = {label["name"] for label in issue.get("labels", [])}
+        if self.wip_label in labels:
+            raise RunnerError(
+                f"issue #{issue_number} is already claimed (label {self.wip_label})"
+            )
+        missing = [
+            label for label in (self.approved_label, self.local_label)
+            if label not in labels
+        ]
+        if missing:
+            raise RunnerError(
+                f"issue #{issue_number} is missing required label(s): {', '.join(missing)} "
+                f"(queue targets need {self.approved_label} + {self.local_label})"
+            )
+
+    def queue(self, issue: int | None = None) -> list[str]:
+        """Process one approved+local issue that is not claimed."""
 
         self.ensure_git_repo()
         if self.lock_is_active():
             print("another local autopilot run is active; skipping queue", flush=True)
             return []
+        if issue is not None:
+            self._validate_queue_target(issue)
+            print(f"picking issue #{issue}", flush=True)
+            outcome = self.worktree("", issue=issue)
+            return [outcome.url] if outcome.url else []
         proc = self._gh(
             "issue", "list", "--state", "open",
             "--label", self.approved_label, "--label", self.local_label,
@@ -3478,10 +1974,10 @@ class LocalRunner:
         except ValueError as exc:
             raise RunnerError("could not parse issue list JSON") from exc
         candidates = []
-        for issue in issues:
-            labels = {label["name"] for label in issue.get("labels", [])}
+        for issue_entry in issues:
+            labels = {label["name"] for label in issue_entry.get("labels", [])}
             if self.wip_label not in labels:
-                candidates.append(issue)
+                candidates.append(issue_entry)
         candidates.sort(key=lambda item: item.get("number", 0))
         if not candidates:
             print("no approved local tasks waiting", flush=True)
@@ -3489,8 +1985,8 @@ class LocalRunner:
         chosen = candidates[0]
         number = int(chosen["number"])
         print(f"picking issue #{number}: {chosen.get('title', '')}", flush=True)
-        url = self.task(number)
-        return [url] if url else []
+        outcome = self.worktree("", issue=number)
+        return [outcome.url] if outcome.url else []
 
     def doctor(self) -> int:
         problems: list[str] = []
@@ -3525,7 +2021,7 @@ class LocalRunner:
         print(f"gh auth: {'ok' if auth.returncode == 0 else 'not authenticated'}")
         if auth.returncode != 0:
             problems.append("gh is not authenticated")
-        for template in ("local_cycle.md", "local_issue.md", "local_research.md", "local_task.md", "dispatch_issue.md"):
+        for template in ("local_issue.md", "local_research.md", "local_task.md", "dispatch_issue.md"):
             if not (self.prompts_dir / template).is_file():
                 problems.append(f"missing prompt template: {template} (looked in {self.prompts_dir})")
         if problems:
@@ -3547,56 +2043,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gh-bin", default=os.environ.get("AUTOPILOT_GH_BIN", "gh"))
     parser.add_argument("--dry-run", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("cycle", help="run one autonomous research/improvement cycle")
-    task = sub.add_parser("task", help="implement a specific GitHub issue")
-    task.add_argument("issue", type=int)
-    task.add_argument("--force", action="store_true", help="allow issues without the approved label")
-    task.add_argument(
-        "--base", default=None,
-        help="stack on a base ref (PR number/#N/URL, branch, or detached job id) instead of origin/main",
-    )
-    research = sub.add_parser("research", help="run a research question and open a report PR")
-    research.add_argument("question")
-    prompt = sub.add_parser("prompt", help="run an arbitrary long task prompt")
-    prompt.add_argument("instructions")
     worktree = sub.add_parser("worktree", help="run a task in an isolated git worktree from origin/main or --base")
-    worktree.add_argument("instructions")
+    worktree.add_argument("instructions", nargs="?", default="",
+                          help="task/research instructions (optional when --issue is given)")
     worktree.add_argument("--issue", type=int, default=None, help="attach a GitHub issue (claim local-wip, Closes #N)")
     worktree.add_argument("--force", action="store_true", help="allow issues without the approved label")
     worktree.add_argument("--research", action="store_true", help="run the research prompt template")
-    worktree.add_argument("--detach", action="store_true", help="run in the background and return a job id")
     worktree.add_argument(
         "--base", default=None,
-        help="stack on a base ref (PR number/#N/URL, branch, or detached job id) instead of origin/main",
+        help="stack on a base ref (PR number/#N/URL or branch) instead of origin/main",
     )
-    worktree.add_argument(
-        "--notify",
-        choices=list(NOTIFY_MODES),
-        default=None,
-        help="Bot notification preset: full (default), compact, slim, or off",
-    )
-    worktree.add_argument("--job-id", default=None, help=argparse.SUPPRESS)
-    dispatch = sub.add_parser("dispatch", help="route a formal task (local isolated worktree or GitHub issue)")
+    dispatch = sub.add_parser("dispatch", help="create a GitHub issue for queue or cloud routing")
     dispatch.add_argument("instructions")
     dispatch.add_argument(
-        "--route", choices=["local", "queue", "cloud"], default=None,
-        help="local: isolated worktree (default); queue: GitHub issue approved+local; cloud: GitHub issue approved",
+        "--route", choices=["queue", "cloud"], default=None,
+        help="queue: GitHub issue approved+local (default); cloud: GitHub issue approved only",
     )
     dispatch.add_argument("--title", default=None, help="title for an auto-created GitHub issue")
     dispatch.add_argument("--research", action="store_true", help="label a queue issue as research")
-    dispatch.add_argument("--detach", action="store_true", help="run a local worktree task in the background")
-    dispatch.add_argument("--issue", type=int, default=None, help="attach a GitHub issue for the local route")
-    dispatch.add_argument("--force", action="store_true", help="allow issues without the approved label")
     dispatch.add_argument(
         "--base", default=None,
-        help="stack on a base ref (PR number/#N/URL, branch, or detached job id) instead of origin/main; "
+        help="stack on a base ref (PR number/#N/URL or branch) instead of origin/main; "
              "queue route persists it in the issue",
-    )
-    dispatch.add_argument(
-        "--notify",
-        choices=list(NOTIFY_MODES),
-        default=None,
-        help="Bot notification preset: full (default), compact, slim, or off",
     )
     merge = sub.add_parser(
         "merge",
@@ -3604,7 +2072,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     merge.add_argument(
         "target",
-        help="PR number (16 or #16), PR URL, branch name, or detached job id",
+        help="PR number (16 or #16), PR URL, or branch name",
     )
     merge.add_argument(
         "--base", default=None,
@@ -3627,10 +2095,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--poll-seconds", type=float, default=DEFAULT_MERGE_POLL_SECONDS,
         help="seconds between check polls (default: 15)",
     )
-    job = sub.add_parser("job", help="show status of a detached background job")
-    job.add_argument("job_id")
-    job.add_argument("--json", action="store_true", dest="as_json", help="print the raw job JSON")
-    sub.add_parser("queue", help="process one approved+local issue, if any")
+    queue = sub.add_parser("queue", help="process one approved+local issue, if any")
+    queue.add_argument("issue", nargs="?", type=int, default=None,
+                       help="specific issue number to run (validated: open, approved+local, not claimed)")
+    queue.add_argument("--issue", dest="issue_flag", type=int, default=None,
+                       help="specific issue number to run (same as positional)")
     sub.add_parser("doctor", help="check local prerequisites")
     return parser
 
@@ -3638,8 +2107,6 @@ def build_parser() -> argparse.ArgumentParser:
 def _print_outcome(outcome: TaskOutcome) -> None:
     print(f"result: {outcome.url or 'no PR'}")
     print(f"status: {outcome.status}")
-    if outcome.job_id:
-        print(f"job: {outcome.job_id}")
     if outcome.issue_number:
         print(f"issue: #{outcome.issue_number}")
     if outcome.branch:
@@ -3648,8 +2115,6 @@ def _print_outcome(outcome: TaskOutcome) -> None:
         print(f"worktree: {outcome.worktree}")
     if outcome.session_id:
         print(f"session: {outcome.session_id}")
-    if outcome.report:
-        print(f"report: {outcome.report}")
     if outcome.message:
         print(f"message: {outcome.message}")
 
@@ -3657,7 +2122,6 @@ def _print_outcome(outcome: TaskOutcome) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    runner: LocalRunner | None = None
     try:
         runner = LocalRunner(
             args.repo,
@@ -3668,41 +2132,12 @@ def main(argv: list[str] | None = None) -> int:
             timeout_minutes=args.timeout_minutes,
             dry_run=args.dry_run,
         )
-        if args.command == "worktree" and args.job_id:
-            job_data: dict[str, Any] = {}
-            try:
-                job_data = runner.read_job(args.job_id)
-            except RunnerError:
-                pass
-            updates: dict[str, Any] = {
-                "status": "running",
-                "pid": os.getpid(),
-                "started_at": job_data.get("started_at") or utc_now(),
-            }
-            if not isinstance(job_data.get("started_ts"), (int, float)):
-                updates["started_ts"] = time.time()
-            runner._update_job(args.job_id, **updates)
-        if args.command == "cycle":
-            url = runner.cycle()
-            print(f"result: {url or 'no PR'}")
-        elif args.command == "task":
-            url = runner.task(args.issue, force=args.force, base=args.base)
-            print(f"result: {url or 'no PR'}")
-        elif args.command == "research":
-            url = runner.research(args.question)
-            print(f"result: {url or 'no PR'}")
-        elif args.command == "prompt":
-            url = runner.prompt(args.instructions)
-            print(f"result: {url or 'no PR'}")
-        elif args.command == "worktree":
+        if args.command == "worktree":
             outcome = runner.worktree(
                 args.instructions,
                 issue=args.issue,
                 force=args.force,
-                detach=args.detach,
-                job_id=args.job_id,
                 research=args.research,
-                notify=args.notify,
                 base=args.base,
             )
             _print_outcome(outcome)
@@ -3712,10 +2147,6 @@ def main(argv: list[str] | None = None) -> int:
                 route=args.route,
                 title=args.title,
                 research=args.research,
-                detach=args.detach,
-                issue=args.issue,
-                force=args.force,
-                notify=args.notify,
                 base=args.base,
             )
             _print_outcome(outcome)
@@ -3733,49 +2164,20 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"commit: {outcome.merge_commit}")
             if outcome.branch:
                 print(f"branch: {outcome.branch}")
-        elif args.command == "job":
-            data = runner.job_status(args.job_id)
-            if args.as_json:
-                print(json.dumps(data, ensure_ascii=False, indent=2))
-            else:
-                print(f"job: {data.get('job_id', args.job_id)}")
-                print(f"status: {data.get('status', 'unknown')}")
-                if data.get("phase"):
-                    print(f"phase: {data['phase']} ({phase_label(data['phase'])})")
-                if data.get("elapsed_seconds") is not None:
-                    print(f"elapsed: {format_elapsed(data.get('elapsed_seconds'))}")
-                if data.get("last_action"):
-                    print(f"last action: {data['last_action']}")
-                if data.get("notify"):
-                    print(f"notify: {data['notify']}")
-                if data.get("url"):
-                    print(f"result: {data['url']}")
-                if data.get("message"):
-                    print(f"message: {data['message']}")
-                if data.get("log"):
-                    print(f"log: {data['log']}")
-                if data.get("run_log"):
-                    print(f"run log: {data['run_log']}")
-                if data.get("events_file"):
-                    print(f"events: {data['events_file']}")
-                if data.get("session_id"):
-                    print(f"session: {data['session_id']}")
-                if data.get("report"):
-                    print(f"report: {data['report']}")
         elif args.command == "queue":
-            urls = runner.queue()
+            target = args.issue
+            if args.issue_flag is not None:
+                if target is not None and target != args.issue_flag:
+                    raise RunnerError(
+                        f"conflicting queue issue targets: {target} and {args.issue_flag}"
+                    )
+                target = args.issue_flag
+            urls = runner.queue(target)
             print(f"result: {', '.join(urls) if urls else 'none'}")
         elif args.command == "doctor":
             return runner.doctor()
         return 0
     except RunnerError as exc:
-        if (
-            runner is not None
-            and args.command == "worktree"
-            and getattr(args, "job_id", None)
-        ):
-            with contextlib.suppress(Exception):
-                runner._mark_job_failed(args.job_id, str(exc))
         print(f"autopilot-local: error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

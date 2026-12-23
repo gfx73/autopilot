@@ -345,13 +345,7 @@ mkdir -p "$APP_DIR"
     printf 'TASK_LIMIT=%s\n' "10"
     printf 'SCHEDULED_TASK_EXECUTION_TIMEOUT_MINUTES=%s\n' "180"
     printf 'AUTOPILOT_PROJECT_ROOTS=%s\n' "$PROJECTS_ROOT"
-    printf 'AUTOPILOT_NOTIFY_MODE=%s\n' "full"
-    printf 'AUTOPILOT_HEARTBEAT_SECONDS=%s\n' "45.0"
     printf 'AUTOPILOT_POLL_MS=1000\n'
-    printf 'AUTOPILOT_JOB_CATCHUP_MINUTES=%s\n' "60"
-    printf 'AUTOPILOT_MERGE_TIMEOUT_MINUTES=%s\n' "25"
-    printf 'AUTOPILOT_MERGE_POLL_SECONDS=%s\n' "15"
-    printf 'AUTOPILOT_MERGE_CONFIRMATION=%s\n' "true"
     printf 'AUTOPILOT_STATE_PRUNE_DAYS=14\n'
   } > "$NEW_ENV"
   chmod 600 "$NEW_ENV"

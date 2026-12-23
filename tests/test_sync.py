@@ -218,7 +218,6 @@ class VendorAndSyncTests(SyncTestBase):
             ".opencode/agents/autopilot-researcher.md",
             ".opencode/agents/autopilot-engineer.md",
             ".opencode/agents/autopilot-reviewer.md",
-            "prompts/local_cycle.md",
             "prompts/local_issue.md",
             "prompts/local_research.md",
             "prompts/local_task.md",
@@ -230,7 +229,6 @@ class VendorAndSyncTests(SyncTestBase):
             "scripts/setup-telegram-bot.sh",
             "scripts/setup-labels.sh",
             "ops/launchd/com.demo-project.queue.plist.template",
-            "ops/launchd/com.demo-project.cycle.plist.template",
             "ops/launchd/com.demo-project.telegram-bot.plist.template",
         }
         self.assertEqual(set(lock["generated"]), expected)
@@ -255,9 +253,11 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn('resource: "docs/VISION.md"', agent)
         self.assertIn('resource: "docs/ROADMAP.md"', agent)
         self.assertIn("scripts/autopilot-local dispatch", agent)
-        self.assertIn("/ship", agent)
-        self.assertIn("--route queue", agent)
         self.assertIn("--route cloud", agent)
+        self.assertIn("worktree", agent)
+        self.assertNotIn("/ship", agent)
+        self.assertNotIn("--detach", agent)
+        self.assertNotIn("--notify", agent)
         self.assertNotIn("{{PROTECTED_PATHS_ASK}}", agent)
 
         worker = (self.consumer / ".opencode" / "agents" / "autopilot-worker.md").read_text(encoding="utf-8")
@@ -268,7 +268,7 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn("result.json", worker)
         self.assertNotIn("--route cloud", worker)
 
-        prompt = (self.consumer / "prompts" / "local_cycle.md").read_text(encoding="utf-8")
+        prompt = (self.consumer / "prompts" / "local_task.md").read_text(encoding="utf-8")
         self.assertTrue(prompt.startswith("<!-- DO NOT EDIT:"))
         self.assertTrue(prompt.startswith("<!-- " + sync_mod.GENERATED_HEADER + " -->"))
         self.assertIn("Demo Project", prompt)
@@ -310,12 +310,15 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn(f"BOT_REPO='{DEFAULT_TELEGRAM_BOT_REPO}'", setup_bot)
         self.assertIn(f"BOT_REF='{DEFAULT_TELEGRAM_BOT_REF}'", setup_bot)
         self.assertIn("PROJECTS_ROOT='~/opencode'", setup_bot)
-        self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"full\"", setup_bot)
-        self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"45.0\"", setup_bot)
-        self.assertIn("AUTOPILOT_JOB_CATCHUP_MINUTES=%s\\n' \"60\"", setup_bot)
-        self.assertIn("AUTOPILOT_MERGE_TIMEOUT_MINUTES=%s\\n' \"25\"", setup_bot)
-        self.assertIn("AUTOPILOT_MERGE_POLL_SECONDS=%s\\n' \"15\"", setup_bot)
-        self.assertIn("AUTOPILOT_MERGE_CONFIRMATION=%s\\n' \"true\"", setup_bot)
+        for removed in (
+            "AUTOPILOT_NOTIFY_MODE",
+            "AUTOPILOT_HEARTBEAT_SECONDS",
+            "AUTOPILOT_JOB_CATCHUP_MINUTES",
+            "AUTOPILOT_MERGE_TIMEOUT_MINUTES",
+            "AUTOPILOT_MERGE_POLL_SECONDS",
+            "AUTOPILOT_MERGE_CONFIRMATION",
+        ):
+            self.assertNotIn(removed, setup_bot)
         self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", setup_bot))
 
         install_launchd = (self.consumer / "scripts" / "install-launchd.sh").read_text(encoding="utf-8")
@@ -374,10 +377,16 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(runner.branch_prefix, "lane/")
         self.assertEqual(runner.wip_label, "lane-wip")
         self.assertEqual(runner.framework_dir, (self.consumer / "autopilot").resolve())
-        prompt = runner.render_prompt("local_cycle.md", repo="/tmp/x", branch="lane/cycle-1", date="2026-01-01")
+        prompt = runner.render_prompt(
+            "local_research.md",
+            question="Test research question",
+            repo="/tmp/x",
+            branch="lane/research-1",
+            date="2026-01-01",
+        )
         self.assertIn("Demo Project", prompt)
         self.assertIn("`make test`", prompt)
-        self.assertIn("lane/cycle-1", prompt)
+        self.assertIn("lane/research-1", prompt)
         self.assertIn("/tmp/x", prompt)
         self.assertNotIn("{{", prompt)
 
@@ -396,17 +405,24 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["TASK_AGENT"], "autopilot-worker")
         self.assertEqual(variables["UPSTREAM_LABEL"], "autopilot-upstream")
         self.assertEqual(variables["DISPATCH_COMMAND"], "scripts/autopilot-local")
-        self.assertEqual(variables["DISPATCH_INTENT_PREFIX"], "/ship")
-        self.assertEqual(variables["DISPATCH_DEFAULT_ROUTE"], "local")
+        self.assertEqual(variables["DISPATCH_DEFAULT_ROUTE"], "queue")
         self.assertEqual(variables["DISPATCH_WORKTREE_ROOT"], ".autopilot/worktrees")
         self.assertEqual(variables["DISPATCH_AUTO_ISSUE"], "true")
         self.assertEqual(variables["TELEGRAM_BOT_REPO"], DEFAULT_TELEGRAM_BOT_REPO)
         self.assertEqual(variables["TELEGRAM_BOT_REF"], DEFAULT_TELEGRAM_BOT_REF)
-        self.assertEqual(variables["TELEGRAM_HEARTBEAT_SECONDS"], "45.0")
-        self.assertEqual(variables["TELEGRAM_JOB_CATCHUP_MINUTES"], "60")
-        self.assertEqual(variables["TELEGRAM_MERGE_CONFIRMATION"], "true")
-        self.assertEqual(variables["TELEGRAM_MERGE_TIMEOUT_MINUTES"], "25")
-        self.assertEqual(variables["TELEGRAM_MERGE_POLL_SECONDS"], "15")
+        for removed in (
+            "DISPATCH_INTENT_PREFIX",
+            "CYCLE_TIMEOUT_MINUTES",
+            "CYCLE_HOUR",
+            "CYCLE_MINUTE",
+            "TELEGRAM_NOTIFICATIONS",
+            "TELEGRAM_HEARTBEAT_SECONDS",
+            "TELEGRAM_JOB_CATCHUP_MINUTES",
+            "TELEGRAM_MERGE_CONFIRMATION",
+            "TELEGRAM_MERGE_TIMEOUT_MINUTES",
+            "TELEGRAM_MERGE_POLL_SECONDS",
+        ):
+            self.assertNotIn(removed, variables)
         self.assertIn("`make test`", variables["TEST_COMMANDS"])
         self.assertIn("autopilot/**", variables["PROTECTED_PATHS_DENY"])
         self.assertIn("autopilot/**", variables["PROTECTED_PATHS_ASK"])
@@ -438,12 +454,6 @@ class VendorAndSyncTests(SyncTestBase):
                     "bot_repo": "not a repo",
                     "bot_ref": "bad ref",
                     "projects_root": "~/bad'root",
-                    "notifications": "loud",
-                    "heartbeat_seconds": 0,
-                    "job_catchup_minutes": -1,
-                    "merge_timeout_minutes": -1,
-                    "merge_poll_seconds": -1,
-                    "merge_confirmation": "yes",
                 },
             }
         )
@@ -454,6 +464,9 @@ class VendorAndSyncTests(SyncTestBase):
             "telegram.bot_repo",
             "telegram.bot_ref",
             "telegram.projects_root",
+        ):
+            self.assertIn(key, message)
+        for legacy in (
             "telegram.notifications",
             "telegram.heartbeat_seconds",
             "telegram.job_catchup_minutes",
@@ -461,7 +474,7 @@ class VendorAndSyncTests(SyncTestBase):
             "telegram.merge_poll_seconds",
             "telegram.merge_confirmation",
         ):
-            self.assertIn(key, message)
+            self.assertNotIn(legacy, message)
         self.assertNotIn("token_file", message)
         self.assertNotIn("chat_id_file", message)
 
@@ -478,12 +491,6 @@ class VendorAndSyncTests(SyncTestBase):
                 "telegram": {
                     "bot_repo": "example/fork-bot",
                     "bot_ref": "v0.31.2-autopilot.7",
-                    "notifications": "slim",
-                    "heartbeat_seconds": 30,
-                    "job_catchup_minutes": 5,
-                    "merge_timeout_minutes": 40,
-                    "merge_poll_seconds": 7,
-                    "merge_confirmation": False,
                 },
             }
         )
@@ -491,12 +498,8 @@ class VendorAndSyncTests(SyncTestBase):
         setup_bot = (self.consumer / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8")
         self.assertIn("BOT_REPO='example/fork-bot'", setup_bot)
         self.assertIn("BOT_REF='v0.31.2-autopilot.7'", setup_bot)
-        self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"slim\"", setup_bot)
-        self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"30\"", setup_bot)
-        self.assertIn("AUTOPILOT_JOB_CATCHUP_MINUTES=%s\\n' \"5\"", setup_bot)
-        self.assertIn("AUTOPILOT_MERGE_TIMEOUT_MINUTES=%s\\n' \"40\"", setup_bot)
-        self.assertIn("AUTOPILOT_MERGE_POLL_SECONDS=%s\\n' \"7\"", setup_bot)
-        self.assertIn("AUTOPILOT_MERGE_CONFIRMATION=%s\\n' \"false\"", setup_bot)
+        self.assertNotIn("AUTOPILOT_NOTIFY_MODE", setup_bot)
+        self.assertNotIn("AUTOPILOT_HEARTBEAT_SECONDS", setup_bot)
         self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", setup_bot))
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 0, out)
@@ -528,7 +531,7 @@ class DriftDetectionTests(SyncTestBase):
         self.assertIn("stale generated file", out)
         self.assertIn(".opencode/agents/autopilot.md", out)
 
-        (self.consumer / "prompts" / "local_cycle.md").unlink()
+        (self.consumer / "prompts" / "local_task.md").unlink()
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 1)
         self.assertIn("missing generated file", out)
@@ -729,9 +732,8 @@ class AgentProfileTests(SyncTestBase):
             "AUTOPILOT_TASK_MODE",
             "scripts/autopilot-local dispatch",
             "scripts/autopilot-local merge",
-            "--route queue",
             "--route cloud",
-            "--notify full|compact|slim|off",
+            "worktree",
         ):
             self.assertIn(phrase, agent_flat)
         worker_flat = " ".join(worker.split())
@@ -1044,7 +1046,7 @@ class UpdateTests(SyncTestBase):
 
         samples = {
             ".opencode/agents/autopilot.md": "# " + header,
-            "prompts/local_cycle.md": "<!-- " + header + " -->",
+            "prompts/local_task.md": "<!-- " + header + " -->",
             "scripts/autopilot": "# " + header,
             "ops/launchd/com.demo-project.queue.plist.template": "<!-- " + header + " -->",
             ".github/ISSUE_TEMPLATE/autopilot-upstream.md": "<!-- " + header + " -->",
@@ -1128,7 +1130,7 @@ class SelfHostedFrameworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fw = Path(tmp) / "framework"
             copy_framework(fw)
-            prompt_before = (fw / "prompts" / "local_cycle.md").read_text(encoding="utf-8")
+            prompt_before = (fw / "prompts" / "local_task.md").read_text(encoding="utf-8")
             code, out = run_capture(sync_mod.check_repo, fw)
             self.assertEqual(code, 0, out)
             self.assertFalse((fw / "autopilot.lock.json").exists())
@@ -1149,7 +1151,7 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             self.assertEqual(setup_labels.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
             self.assertNotIn(FRAMEWORK_VERSION, setup_labels.splitlines()[1])
             # prompts/ is the template source in the framework repo; no header is injected.
-            self.assertEqual((fw / "prompts" / "local_cycle.md").read_text(encoding="utf-8"), prompt_before)
+            self.assertEqual((fw / "prompts" / "local_task.md").read_text(encoding="utf-8"), prompt_before)
             self.assertFalse(prompt_before.startswith("<!-- DO NOT EDIT"))
             self.assertFalse((fw / "autopilot.lock.json").exists())
 

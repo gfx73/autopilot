@@ -3,6 +3,53 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-24 — Issue #40: worktree+queue single local executor, legacy modes/jobs removed
+
+- Removed legacy local runner modes and background job machinery: deleted
+  `cycle`/`task N`/`research "Q"`/`prompt "..."` and `job <id>` CLI
+  subcommands, main-checkout `_run_prompted`/`ensure_clean`/`create_branch`,
+  detached background jobs (`--detach`, `.autopilot/jobs/*`, `job_root`,
+  `task`/`prompt`/cycle prompts), `--notify`/notification presets,
+  `AUTOPILOT_JOB_ID`, `job_id`/`report` outcome fields, job-id merge/base
+  lookup, and `prompts/local_cycle.md`,
+  `templates/launchd/cycle.plist.template`, generated cycle plist, cycle
+  launchd install/uninstall support, and `runner.cycle_*` config/template
+  variables. `worktree` is now the single executor (`"..."`,
+  `--issue N` with optional instructions, `--research "..."`, `--base REF`);
+  `dispatch` defaults to `queue` and only accepts `queue`/`cloud` (removed
+  `--route local`, `--detach`, `--notify`, `--issue`, `--force`,
+  `dispatch.intent_prefix`/`job_root` and `/ship` docs). `merge` stays
+  functional (owner-confirmed checks/refusals) with PR number/URL/branch
+  targets only.
+- Moved retained shared helpers (`sanitize_text`, `short_title`,
+  `format_elapsed`, `safe_log_tail`/`tool` formatting, `AgentOutputParser`)
+  from removed `job_events.py` into `src/autopilot_lane/agent_output.py` and
+  updated imports; deleted `tests/test_job_events.py` and added
+  `tests/test_agent_output.py`.
+- Queue now scans only open `approved`+`local` unclaimed issues and executes
+  via `worktree --issue N`; added targeted `queue N` / `queue --issue N` with
+  validation (open, `approved`+`local`, not `local-wip`, clear errors,
+  conflicting-target refusal).
+- Removed Telegram config/template keys and env exports that served job/merge
+  notification integration (`telegram.notifications`, `heartbeat_seconds`,
+  `job_catchup_minutes`, `merge_confirmation`, `merge_timeout_minutes`,
+  `merge_poll_seconds`, `TELEGRAM_*` vars,
+  `AUTOPILOT_NOTIFY_MODE`/`HEARTBEAT`/`JOB_CATCHUP`/`MERGE_*`); kept
+  `projects_root`, `locale`, `task_limit`, `scheduled_timeout_minutes`,
+  `bot_repo`, `bot_ref`. Deleted `docs/JOB_JOURNAL.md` and updated
+  `autopilot.config.json`, `AGENTS.md`, `README.md`, prompts, generated scripts/
+  agents/prompts, `docs/AUTOPILOT.md`, and `docs/FRAMEWORK.md`.
+- Updated/removed obsolete tests across `tests/test_local_runner.py`,
+  `tests/test_opencode_server.py`, `tests/test_sync.py`,
+  `tests/test_telegram_setup.py`, and added coverage for targeted queue
+  validation, worktree optional instructions with `--issue`, dispatch default
+  queue/route validation, removed config/template keys, and preserved
+  task-mode/merge guards.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (252 tests OK).
+  No `.github/workflows/`, VISION/ROADMAP, vendored `autopilot/`, or
+  generated-file hand edits.
+
 ## 2026-12-24 — Issue #38: sessionUi metadata, session titles, issue origin marker, synthetic notification
 
 - Added the optional generic OpenCode session metadata contract namespace

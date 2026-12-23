@@ -22,11 +22,9 @@
     "cloud_prefix": "repo-assist/"
   },
   "dispatch": {
-    "default_route": "local",
+    "default_route": "queue",
     "command": "scripts/autopilot-local",
-    "intent_prefix": "/ship",
     "worktree_root": ".autopilot/worktrees",
-    "job_root": ".autopilot/jobs",
     "worktree_ttl_hours": 72,
     "auto_issue": true,
     "notify_origin_resume": false
@@ -36,14 +34,8 @@
     "locale": "ru",
     "task_limit": 10,
     "scheduled_timeout_minutes": 180,
-    "notifications": "full",
-    "heartbeat_seconds": 45.0,
     "bot_repo": "gfx73/opencode-telegram-bot",
-    "bot_ref": "v0.31.0-autopilot.3",
-    "job_catchup_minutes": 60,
-    "merge_confirmation": true,
-    "merge_timeout_minutes": 25,
-    "merge_poll_seconds": 15
+    "bot_ref": "v0.31.0-autopilot.3"
   },
   "docs": {
     "read": [

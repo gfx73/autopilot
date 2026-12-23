@@ -32,17 +32,17 @@ workflows/                 generic gh-aw workflow sources
 agents/                    generic OpenCode V2 agent templates
   autopilot.md autopilot-worker.md autopilot-researcher.md autopilot-engineer.md autopilot-reviewer.md
 prompts/                   generic local-runner prompt templates
-  local_cycle.md local_issue.md local_research.md local_task.md dispatch_issue.md
+  local_issue.md local_research.md local_task.md dispatch_issue.md
 templates/
   scripts/                 autopilot, autopilot-local, install/uninstall-launchd,
                            setup-telegram-bot, setup-labels
-  launchd/                 queue/cycle/telegram-bot plist templates
+  launchd/                 queue/telegram-bot plist templates
   github/ISSUE_TEMPLATE/   autopilot-upstream.md issue template
   github/workflows/        version-bump.yml (self-hosted-only pre-merge bump workflow)
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR, owner-confirmed merge)
-  job_events.py            durable sanitized job journal writer + safe event formatting
+  agent_output.py          safe agent-output sanitization/formatting + CLI fallback parser
   opencode_server.py       local OpenCode v2 server API/SSE client + event translation
   sync.py                  sync / check / update CLI
   versioning.py            semver bump planning + merge-gate logic (version-bump.yml helper)
@@ -56,7 +56,8 @@ The TypeScript Telegram bot fork lives in the separate public repository
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
 (MIT fork of `grinev/opencode-telegram-bot`, pinned release
 `v0.31.0-autopilot.3`); it is not vendored into projects. It owns all Telegram
-transport/streaming/credentials/commands and renders the runner's job journal.
+transport/streaming/credentials/commands; the Python runner never talks to
+Telegram or reads bot credentials.
 
 The framework repository is **self-hosted**: the root files
 `.github/workflows/{repo-assist.md,repo-assist.lock.yml,shared/opencode.md,version-bump.yml}`,
@@ -93,22 +94,18 @@ scripts/autopilot update --ref v0.2.0         # pin a tag/branch/commit
 scripts/autopilot sync
 scripts/autopilot check                       # non-zero on drift; use in CI
 
-# local lane
+# local lane (isolated worktree is the single executor; queue runs approved+local issues)
 scripts/autopilot-local doctor
-scripts/autopilot-local cycle
-scripts/autopilot-local task 12
-scripts/autopilot-local research "Question?"
-scripts/autopilot-local prompt "Implement ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
-scripts/autopilot-local worktree --base 15 "Implement ..."  # stack on parent PR/branch/job
-scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
-scripts/autopilot-local worktree --notify compact "..."  # bot preset: text blocks + final
-scripts/autopilot-local worktree --notify slim "..."     # bot preset: final result only
-scripts/autopilot-local worktree --notify off "..."      # bot preset: no notifications
-scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
-scripts/autopilot-local dispatch --route queue --base 15 "Follow-up task"  # stacked issue
-scripts/autopilot-local merge 16                  # owner-requested interactive merge (never task mode)
-scripts/autopilot-local queue
+scripts/autopilot-local worktree --issue 12         # optional instructions; claim/Closes #12
+scripts/autopilot-local worktree --research "Question?"
+scripts/autopilot-local worktree --base 15 "Implement ..."  # stack on parent PR/branch
+scripts/autopilot-local dispatch "..."             # default queue route: issue approved+local
+scripts/autopilot-local dispatch --route cloud "..."  # issue approved only
+scripts/autopilot-local dispatch --base 15 "Follow-up task"  # stacked queue issue
+scripts/autopilot-local merge 16                   # owner-requested interactive merge (never task mode)
+scripts/autopilot-local queue                      # oldest approved+local issue
+scripts/autopilot-local queue 12                   # target one issue (or queue --issue 12)
 
 # cloud lane (after workflow template changes upstream)
 gh aw compile repo-assist
@@ -167,8 +164,8 @@ request in chat can be performed after confirmation (secrets and `sudo *` stay
 denied). The strict headless `autopilot-worker` profile (`agent.task_agent`,
 default `autopilot-worker`) keeps the previous hard deny-list (plus read-only
 `gh issue view/list/status`, `gh label list`, `gh release list/view` allowed)
-and is used by the runner for `task`/`worktree`/`dispatch`/`cycle`/`research`/
-`queue` runs; `agent.task_agent` must differ from `agent.default_agent`,
+and is used by the runner for `worktree` and queue runs; `agent.task_agent`
+must differ from `agent.default_agent`,
 explicit `--agent`/`AUTOPILOT_AGENT` may override for non-interactive agents,
 and the runner refuses the interactive agent for headless runs (its `ask`
 rules would otherwise be auto-approved under `--auto`). Consumers pick up both
@@ -178,31 +175,24 @@ change for the default setup). See
 [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#local-lane) and the consumer migration
 notes.
 
-Local worktree/dispatch jobs no longer talk to Telegram or read bot
-credentials. They write a durable sanitized job journal under
-`.autopilot/jobs/` (`<id>.json` state, `<id>.events.jsonl` schema-1 events with
-monotonic `seq`, one `final` event, child/subagent events, and `<id>.md`
-report) for the separate TypeScript Telegram bot fork
+Local worktree/queue runs never talk to Telegram or read bot credentials; the
+runner has no background job store or notification presets. The separate
+TypeScript Telegram bot fork
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
-(release `v0.31.0-autopilot.3`, tarball + sha256) to render; notification
-presets `full`/`compact`/`slim`/`off` are persisted per job (`--notify`,
-`telegram.notifications`, default `full`). The fork owns all Telegram transport,
-streaming, credentials, and commands (`/status`, `/jobs`, `/job`, owner-confirmed
-`/merge`, `/ship`, `/settings`, plus upstream commands). OpenCode v2 server
-endpoint and password come from the registered service file or
-`AUTOPILOT_OPENCODE_*`/`opencode.*` overrides (CLI fallback documented; secrets
-are redacted and never printed). See [`docs/JOB_JOURNAL.md`](docs/JOB_JOURNAL.md)
-for the contract and [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-control-optional)
-for runner behaviour. `scripts/setup-telegram-bot.sh` installs/builds the
-pinned fork (`telegram.bot_repo`/`telegram.bot_ref`, defaults
+(release `v0.31.0-autopilot.3`, tarball + sha256) owns all Telegram transport,
+streaming, credentials, and commands (including owner-confirmed `/merge`).
+OpenCode v2 server endpoint and password come from the registered service file
+or `AUTOPILOT_OPENCODE_*`/`opencode.*` overrides (CLI fallback documented;
+secrets are redacted and never printed). See
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#local-lane) and
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-control-optional).
+`scripts/setup-telegram-bot.sh` installs/builds the pinned fork
+(`telegram.bot_repo`/`telegram.bot_ref`, defaults
 `gfx73/opencode-telegram-bot`/`v0.31.0-autopilot.3`) under
 `~/.local/share/autopilot/opencode-telegram-bot`, merges the bot app-home
 `.env`, and `scripts/install-launchd.sh bot` points launchd at its wrapper
-(`KeepAlive`/`RunAtLoad`); see the setup, migration, consumer, and rollback
-runbook in `docs/AUTOPILOT.md#telegram-control-optional`. Consumer projects pick
-up the M4/M5 templates through `scripts/autopilot update` +
-`scripts/autopilot check` and a setup re-run; the active consumer
-`gfx73/game-trader` still needs such a consumer update PR.
+(`KeepAlive`/`RunAtLoad`); see the setup and migration runbook in
+`docs/AUTOPILOT.md#telegram-control-optional`.
 
 ```bash
 scripts/autopilot sync
