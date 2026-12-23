@@ -82,7 +82,13 @@ data, domain research, or private project names here.
   `version-check` as a required status check on `main` in branch
   protection/ruleset (preferably with "Require branches to be up to date");
   GitHub Actions cannot block merges itself. Fork PRs skip auto-bump and need a
-  manual `VERSION` bump. Auto-bump pushes with
+  manual `VERSION` bump. The workflow also has a manual `workflow_dispatch`
+  trigger with a required `pr_number` input (no new automatic triggers): it
+  validates an open same-repository PR targeting `main` (never a `main` head
+  branch), reuses the same plan/check/commit/push logic (idempotent no-op when
+  no bump is needed), and reports `version-check` on a pushed bump commit via
+  the Checks API; the required `version-check` job still runs only on
+  `pull_request` events. Auto-bump and manual bump push with
   `secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN ||
   github.token`; set one of those secrets if the default token cannot push.
   See `docs/AUTOPILOT.md`. Consumers pull the new `autopilot/VERSION` via

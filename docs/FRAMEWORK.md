@@ -441,6 +441,18 @@ In `gfx73/autopilot`:
   `secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN ||
   github.token`; push retries with fetch/rebase (up to 3 attempts) and fails
   clearly otherwise; job-level concurrency group is per PR.
+- Manual bump: the same workflow adds a `workflow_dispatch` trigger with one
+  required input, `pr_number` (no new automatic triggers; `pull_request`
+  behavior is unchanged). The `version-bump-manual` job resolves the PR via
+  `gh pr view` and validates open/same-repository/`main`-targeting (rejecting
+  fork, closed/merged, non-`main` base, and a `main` head branch) through
+  `python3 -m autopilot_lane.versioning manual-pr`, then reuses the same
+  `plan`/`scripts/autopilot check`/`commit-subject`/push logic and PR label
+  semantics. A PR whose `VERSION` is already valid and above main finishes as a
+  clear idempotent no-op; when a bump commit is pushed, the job verifies the
+  gate and reports a completed `version-check` check run on the new head SHA
+  via the Checks API. The `version-check` job runs only on `pull_request`
+  events and is skipped on `workflow_dispatch`.
 - Merge gate job `version-check` (stable required status check, read-only
   permissions) runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/
   `unlabeled`/`synchronize`/`edited` events: it checks out the PR head
@@ -514,8 +526,9 @@ In `gfx73/autopilot`:
   label default/precedence/unknown-label errors, bot commit recognition,
   update/no-op decisions for no-bump/bot-recompute/manual-override/stale
   branches, manual conflict failure, gate strict-greater checks and messages,
-  temp-git-repo history probing, CLI `$GITHUB_OUTPUT`/gate/commit-subject and
-  module invocation).
+  temp-git-repo history probing, manual-dispatch PR metadata validation
+  (open/same-repo/main/base/head-branch rules, labels), CLI
+  `$GITHUB_OUTPUT`/gate/commit-subject/manual-pr and module invocation).
 - `test_text.py` — `slugify`/`word_count`.
 
 ```bash

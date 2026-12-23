@@ -3,6 +3,41 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Manual workflow_dispatch trigger for the self-hosted Version bump workflow
+
+- Added a manual `workflow_dispatch` trigger with one required string input,
+  `pr_number`, to `templates/github/workflows/version-bump.yml` (regenerated
+  `.github/workflows/version-bump.yml` via `scripts/autopilot sync`; no new
+  automatic triggers, existing `pull_request` triggers unchanged).
+- New `version-bump-manual` job (workflow_dispatch only, shares the
+  `version-bump-pr-<pr_number>` concurrency group) checks out the workflow ref,
+  resolves the PR via `gh pr view` and validates it with the new
+  `python3 -m autopilot_lane.versioning manual-pr` helper
+  (`validate_manual_pr` in `src/autopilot_lane/versioning.py`: open PR,
+  same-repository head repo/owner, base `main`, head branch not `main`, draft
+  allowed; outputs head branch and labels). Then checks out the validated PR
+  head, fetches latest `origin/main`, and reuses the existing `plan` decision
+  and label semantics (default `patch`; already-valid/above-main PR or manual
+  override finishes as a clear idempotent no-op). The input must be numeric so
+  it shares the `version-bump-pr-<number>` concurrency group with auto-bump. On `action == update` it
+  writes `VERSION`, runs `scripts/autopilot check`, commits with
+  `commit-subject` as `github-actions[bot]`, and pushes to the PR head branch
+  with the same fetch/rebase retry loop. On a pushed commit it runs `gate` and
+  reports a completed `version-check` check run on the new head SHA via the
+  Checks API (`checks: write`), matching auto-bump's pattern.
+- Guarded the existing `version-bump` and `version-check` jobs with
+  `github.event_name == 'pull_request'` so `version-check` remains the required
+  PR merge gate and is skipped on manual dispatch.
+- Tests: added `ManualPrTests` and `manual-pr` CLI tests in
+  `tests/test_versioning.py` (valid PR/outputs, fork/closed/merged/non-main/
+  main-head/missing metadata/invalid number rejections, label defaulting);
+  extended `tests/test_sync.py` with workflow_dispatch/manual-job assertions
+  and no-new-automatic-trigger checks. Updated `AGENTS.md`,
+  `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `README.md`.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (230 tests OK),
+  workflow YAML parse check.
+
 ## 2026-12-23 — Research: consolidate Telegram bot into a TypeScript fork
 
 - Researched upstream `grinev/opencode-telegram-bot` at v0.31.0

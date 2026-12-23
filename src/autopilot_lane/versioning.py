@@ -27,21 +27,26 @@ This module keeps the decision logic pure and offline-testable (stdlib only):
   commit or a manual edit into an ``update``/``noop`` decision.
 * :func:`validate_merge_gate` — enforce PR ``VERSION`` strictly greater than
   latest main.
+* :func:`validate_manual_pr` — validate ``gh pr view`` metadata for a manual
+  ``workflow_dispatch`` bump (open, same-repository, targeting ``main``, head
+  not ``main``) and extract the head branch and labels.
 * :func:`probe_pr_state` — inspect a git checkout (latest main VERSION, PR
   head VERSION, and who last changed VERSION on the PR branch).
-* CLI (``python3 -m autopilot_lane.versioning plan|gate|commit-subject``) used
-  by the workflow so semver logic stays in tested Python, not shell.
+* CLI (``python3 -m autopilot_lane.versioning plan|gate|commit-subject|
+  manual-pr``) used by the workflow so semver logic stays in tested Python,
+  not shell.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .config import VERSION_FILENAME
 
@@ -63,6 +68,7 @@ __all__ = [
     "BUMP_SUBJECT_PREFIX",
     "BUMP_TYPES",
     "DEFAULT_BUMP",
+    "ManualPr",
     "PrBumpDecision",
     "PrState",
     "VersionError",
@@ -77,6 +83,7 @@ __all__ = [
     "parse_version",
     "probe_pr_state",
     "read_version",
+    "validate_manual_pr",
     "validate_merge_gate",
     "write_github_output",
 ]
@@ -106,6 +113,26 @@ class PrState:
     current: str
     changed_by: str  # "none" | "bot" | "manual"
     warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ManualPr:
+    """Validated pull request metadata for a manual ``workflow_dispatch`` run."""
+
+    number: int
+    url: str
+    head_branch: str
+    base_branch: str
+    labels: tuple[str, ...]
+
+    def github_output_lines(self) -> list[str]:
+        return [
+            f"number={self.number}",
+            f"url={self.url}",
+            f"head_branch={self.head_branch}",
+            f"base_branch={self.base_branch}",
+            f"labels={','.join(self.labels)}",
+        ]
 
 
 # -- version parsing / bumping ---------------------------------------------
@@ -272,6 +299,112 @@ def decide_pr_bump(
     return PrBumpDecision("noop", "existing-greater-version", main, current, target, bump)
 
 
+def _extract_label_names(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    names: list[str] = []
+    for entry in raw:
+        if isinstance(entry, Mapping):
+            name = entry.get("name")
+        elif isinstance(entry, str):
+            name = entry
+        else:
+            name = None
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return tuple(names)
+
+
+def validate_manual_pr(
+    data: Mapping[str, Any],
+    *,
+    repo_slug: str | None = None,
+) -> ManualPr:
+    """Validate ``gh pr view`` JSON for a manual VERSION bump run.
+
+    The PR must be **open**, come from the **same repository**, target
+    ``main``, and its head branch must not be ``main`` (the workflow never
+    pushes to ``main``). Draft PRs are allowed: a manual dispatch is an
+    explicit owner action, unlike the automatic non-draft-only triggers.
+    """
+
+    if not isinstance(data, Mapping):
+        raise VersionError("PR metadata must be a JSON object")
+    raw_number = data.get("number")
+    if isinstance(raw_number, bool) or not isinstance(raw_number, int) or raw_number <= 0:
+        raise VersionError(f"invalid PR number in metadata: {raw_number!r}")
+    number = raw_number
+    url = str(data.get("url") or f"#{number}")
+    state = str(data.get("state") or "").strip().upper()
+    if state == "MERGED" or data.get("mergedAt"):
+        raise VersionError(f"PR #{number} is already merged ({url}); nothing to bump")
+    if state == "CLOSED":
+        raise VersionError(f"PR #{number} is closed ({url}); only open PRs can be bumped")
+    if state != "OPEN":
+        raise VersionError(
+            f"PR #{number} has unsupported state {state or 'unknown'} ({url}); only open PRs can be bumped"
+        )
+    if data.get("isCrossRepository") is True:
+        raise VersionError(
+            f"PR #{number} comes from a fork; refusing to bump fork PRs (bump VERSION manually)"
+        )
+
+    head_repo = data.get("headRepository")
+    head_owner = data.get("headRepositoryOwner")
+    head_repo_name = None
+    if isinstance(head_repo, Mapping):
+        head_repo_name = head_repo.get("name")
+    elif isinstance(head_repo, str):
+        head_repo_name = head_repo
+    owner_login = None
+    if isinstance(head_owner, Mapping):
+        owner_login = head_owner.get("login")
+    elif isinstance(head_owner, str):
+        owner_login = head_owner
+
+    slug = (repo_slug or "").strip()
+    if slug:
+        if "/" not in slug:
+            raise VersionError(f"invalid repository slug {slug!r}; expected owner/name")
+        expected_owner, expected_name = slug.split("/", 1)
+        if not head_repo_name and not owner_login:
+            raise VersionError(
+                f"PR #{number} metadata is missing head repository information; "
+                "cannot verify it is a same-repository PR"
+            )
+        if head_repo_name and str(head_repo_name).lower() != expected_name.lower():
+            raise VersionError(
+                f"PR #{number} head repository is {head_repo_name!r}, not {expected_name!r} "
+                f"({slug}); refusing to bump fork PRs"
+            )
+        if owner_login and str(owner_login).lower() != expected_owner.lower():
+            raise VersionError(
+                f"PR #{number} head owner is {owner_login!r}, not {expected_owner!r} "
+                f"({slug}); refusing to bump fork PRs"
+            )
+
+    base_branch = str(data.get("baseRefName") or "").strip()
+    if base_branch != "main":
+        raise VersionError(
+            f"PR #{number} targets base {base_branch or 'unknown'!r}, not 'main'; "
+            "manual VERSION bumps only support PRs targeting main"
+        )
+    head_branch = str(data.get("headRefName") or "").strip()
+    if not head_branch:
+        raise VersionError(f"PR #{number} metadata is missing headRefName")
+    if head_branch.lower() == "main":
+        raise VersionError(
+            f"PR #{number} head branch is 'main'; refusing to push a version bump to main"
+        )
+    return ManualPr(
+        number=number,
+        url=url,
+        head_branch=head_branch,
+        base_branch=base_branch,
+        labels=_extract_label_names(data.get("labels")),
+    )
+
+
 def validate_merge_gate(main_version: str, current_version: str) -> str:
     """Validate the merge gate: PR ``VERSION`` must be strictly greater than main.
 
@@ -427,6 +560,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     subject = sub.add_parser("commit-subject", help="print the canonical VERSION bump commit subject")
     subject.add_argument("--version", required=True, help="new VERSION value")
+
+    manual_pr = sub.add_parser(
+        "manual-pr",
+        help="validate gh pr view JSON for a manual workflow_dispatch bump",
+    )
+    manual_pr.add_argument(
+        "--input",
+        default="-",
+        help="path to gh pr view JSON (default: - for stdin)",
+    )
+    manual_pr.add_argument(
+        "--repo-slug",
+        default="",
+        help="expected owner/name repository slug for same-repository validation",
+    )
+    manual_pr.add_argument(
+        "--github-output",
+        default="",
+        help="append number/url/head_branch/base_branch/labels outputs to this file ($GITHUB_OUTPUT)",
+    )
     return parser
 
 
@@ -468,6 +621,37 @@ def _run_gate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_manual_pr_json(path_value: str) -> Any:
+    if path_value == "-":
+        raw = sys.stdin.read()
+    else:
+        try:
+            raw = Path(path_value).read_text(encoding="utf-8")
+        except OSError as exc:
+            raise VersionError(f"could not read PR metadata from {path_value}: {exc}") from exc
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise VersionError(f"could not parse PR metadata JSON: {exc}") from exc
+
+
+def _run_manual_pr(args: argparse.Namespace) -> int:
+    data = _read_manual_pr_json(args.input)
+    pr = validate_manual_pr(data, repo_slug=args.repo_slug or None)
+    label_text = ",".join(pr.labels) or "(none)"
+    print(
+        f"versioning: manual bump PR #{pr.number} ({pr.url}): "
+        f"head {pr.head_branch} -> {pr.base_branch}; labels {label_text}"
+    )
+    if args.github_output:
+        path = Path(args.github_output)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            for line in pr.github_output_lines():
+                handle.write(line + "\n")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -479,6 +663,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "commit-subject":
             print(bump_commit_subject(args.version))
             return 0
+        if args.command == "manual-pr":
+            return _run_manual_pr(args)
     except VersionError as exc:
         print(f"versioning: error: {exc}", file=sys.stderr)
         return 2

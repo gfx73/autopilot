@@ -19,6 +19,7 @@ from autopilot_lane.versioning import (
     parse_bump_labels,
     parse_version,
     probe_pr_state,
+    validate_manual_pr,
     validate_merge_gate,
 )
 
@@ -294,6 +295,129 @@ class GateTests(unittest.TestCase):
             validate_merge_gate("bad", "0.3.4")
 
 
+class ManualPrTests(unittest.TestCase):
+    def base_meta(self, **overrides):
+        data = {
+            "number": 23,
+            "url": "https://github.com/gfx73/autopilot/pull/23",
+            "state": "OPEN",
+            "isDraft": True,
+            "isCrossRepository": False,
+            "headRefName": "local/task-23",
+            "baseRefName": "main",
+            "headRepository": {"name": "autopilot"},
+            "headRepositoryOwner": {"login": "gfx73"},
+            "labels": [{"name": "local"}, {"name": "bump:minor"}],
+        }
+        data.update(overrides)
+        return data
+
+    def test_valid_open_same_repo_pr_is_accepted(self) -> None:
+        pr = validate_manual_pr(self.base_meta(), repo_slug="gfx73/autopilot")
+        self.assertEqual(pr.number, 23)
+        self.assertEqual(pr.url, "https://github.com/gfx73/autopilot/pull/23")
+        self.assertEqual(pr.head_branch, "local/task-23")
+        self.assertEqual(pr.base_branch, "main")
+        self.assertEqual(pr.labels, ("local", "bump:minor"))
+        self.assertEqual(
+            pr.github_output_lines(),
+            [
+                "number=23",
+                "url=https://github.com/gfx73/autopilot/pull/23",
+                "head_branch=local/task-23",
+                "base_branch=main",
+                "labels=local,bump:minor",
+            ],
+        )
+
+    def test_accepts_draft_and_string_head_repo_fields(self) -> None:
+        pr = validate_manual_pr(
+            self.base_meta(
+                isDraft=True,
+                headRepository="Autopilot",
+                headRepositoryOwner="GFX73",
+                state="open",
+            ),
+            repo_slug="gfx73/autopilot",
+        )
+        self.assertEqual(pr.head_branch, "local/task-23")
+
+    def test_rejects_closed_merged_and_unknown_states(self) -> None:
+        for state, fragment in (
+            ("CLOSED", "closed"),
+            ("MERGED", "merged"),
+            ("WEIRD", "unsupported state"),
+        ):
+            with self.subTest(state=state), self.assertRaises(VersionError) as ctx:
+                validate_manual_pr(self.base_meta(state=state))
+            self.assertIn(fragment, str(ctx.exception))
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(self.base_meta(state="OPEN", mergedAt="2026-12-23T00:00:00Z"))
+        self.assertIn("merged", str(ctx.exception))
+
+    def test_rejects_fork_and_mismatched_head_repo(self) -> None:
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(
+                self.base_meta(isCrossRepository=True), repo_slug="gfx73/autopilot"
+            )
+        self.assertIn("fork", str(ctx.exception))
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(
+                self.base_meta(headRepository={"name": "other"}), repo_slug="gfx73/autopilot"
+            )
+        self.assertIn("refusing to bump fork PRs", str(ctx.exception))
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(
+                self.base_meta(headRepositoryOwner={"login": "someone"}),
+                repo_slug="gfx73/autopilot",
+            )
+        self.assertIn("refusing to bump fork PRs", str(ctx.exception))
+
+    def test_rejects_missing_head_repository_info(self) -> None:
+        data = self.base_meta()
+        data.pop("headRepository")
+        data.pop("headRepositoryOwner")
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(data, repo_slug="gfx73/autopilot")
+        self.assertIn("head repository", str(ctx.exception))
+
+    def test_rejects_non_main_base_and_main_head(self) -> None:
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(self.base_meta(baseRefName="release"))
+        self.assertIn("not 'main'", str(ctx.exception))
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(self.base_meta(headRefName="main"))
+        self.assertIn("refusing to push a version bump to main", str(ctx.exception))
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(self.base_meta(headRefName="MAIN"))
+        self.assertIn("refusing to push a version bump to main", str(ctx.exception))
+        with self.assertRaises(VersionError) as ctx:
+            validate_manual_pr(self.base_meta(headRefName=""))
+        self.assertIn("headRefName", str(ctx.exception))
+
+    def test_rejects_invalid_number_and_non_object(self) -> None:
+        for number in (0, -1, "23", None, True):
+            with self.subTest(number=number), self.assertRaises(VersionError):
+                validate_manual_pr(self.base_meta(number=number))
+        with self.assertRaises(VersionError):
+            validate_manual_pr(["not", "an", "object"])  # type: ignore[arg-type]
+        with self.assertRaises(VersionError):
+            validate_manual_pr(self.base_meta(), repo_slug="not-a-slug")
+
+    def test_extracts_labels_and_defaults_bump_to_patch(self) -> None:
+        pr = validate_manual_pr(self.base_meta(labels=[]), repo_slug="gfx73/autopilot")
+        self.assertEqual(pr.labels, ())
+        decision = decide_pr_bump("0.5.1", "0.5.1", labels=pr.labels)
+        self.assertEqual(decision.action, "update")
+        self.assertEqual(decision.target, "0.5.2")
+        pr = validate_manual_pr(
+            self.base_meta(labels=["local", {"name": "bump:major"}, {"ignored": True}]),
+            repo_slug="gfx73/autopilot",
+        )
+        decision = decide_pr_bump("0.5.1", "0.5.1", labels=pr.labels)
+        self.assertEqual(decision.target, "1.0.0")
+
+
 class ProbeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -526,6 +650,75 @@ class CliTests(unittest.TestCase):
         code, out, err = self.run_cli("gate", "--repo", str(self.repo))
         self.assertEqual(code, 2)
         self.assertIn("MAJOR.MINOR.PATCH", err)
+
+    def test_manual_pr_subcommand_validates_and_writes_outputs(self) -> None:
+        metadata = {
+            "number": 23,
+            "url": "https://github.com/gfx73/autopilot/pull/23",
+            "state": "OPEN",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRefName": "local/task-23",
+            "baseRefName": "main",
+            "headRepository": {"name": "autopilot"},
+            "headRepositoryOwner": {"login": "gfx73"},
+            "labels": [{"name": "local"}, {"name": "bump:patch"}],
+        }
+        meta_file = self.root / "meta.json"
+        meta_file.write_text(__import__("json").dumps(metadata), encoding="utf-8")
+        output = self.root / "manual-output"
+        code, out, err = self.run_cli(
+            "manual-pr",
+            "--input",
+            str(meta_file),
+            "--repo-slug",
+            "gfx73/autopilot",
+            "--github-output",
+            str(output),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("manual bump PR #23", out)
+        self.assertIn("bump:patch", out)
+        self.assertEqual(
+            output.read_text(encoding="utf-8").splitlines(),
+            [
+                "number=23",
+                "url=https://github.com/gfx73/autopilot/pull/23",
+                "head_branch=local/task-23",
+                "base_branch=main",
+                "labels=local,bump:patch",
+            ],
+        )
+
+    def test_manual_pr_subcommand_reads_stdin_and_rejects_bad_pr(self) -> None:
+        import json
+        from unittest import mock
+
+        metadata = {
+            "number": 23,
+            "state": "OPEN",
+            "headRefName": "local/task-23",
+            "baseRefName": "release",
+            "isCrossRepository": False,
+            "headRepository": {"name": "autopilot"},
+            "headRepositoryOwner": {"login": "gfx73"},
+            "labels": [],
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(metadata))), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = versioning.main(["manual-pr", "--repo-slug", "gfx73/autopilot"])
+        self.assertEqual(code, 2)
+        self.assertIn("not 'main'", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
+        # Invalid JSON fails clearly instead of raising a traceback.
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO("{not json")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = versioning.main(["manual-pr"])
+        self.assertEqual(code, 2)
+        self.assertIn("could not parse PR metadata JSON", err.getvalue())
 
     def test_commit_subject_subcommand(self) -> None:
         code, out, err = self.run_cli("commit-subject", "--version", "0.3.4")

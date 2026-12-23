@@ -720,13 +720,23 @@ class SelfHostedFrameworkTests(unittest.TestCase):
                 content,
             )
             self.assertIn("branches: [main]", content)
+            # Manual dispatch with a required PR number input; no new automatic triggers.
+            self.assertIn("workflow_dispatch:", content)
+            self.assertIn("pr_number:", content)
+            self.assertIn("required: true", content)
+            self.assertIn("type: string", content)
+            self.assertNotIn("schedule:", content)
+            self.assertNotIn("workflow_run:", content)
+            self.assertNotIn("\n  push:", content)
+            self.assertNotIn("\n  issue_comment:", content)
             # No post-merge bump on main.
             self.assertNotIn("closed", content)
             self.assertNotIn("merged == true", content)
             self.assertNotIn("HEAD:main", content)
             self.assertNotIn("push:\n", content)
-            # Auto-bump job: PR branch, not draft, same-repo, no synchronize.
+            # Auto-bump job: PR events only, PR branch, not draft, same-repo, no synchronize.
             self.assertIn("version-bump:", content)
+            self.assertIn("github.event_name == 'pull_request' &&", content)
             self.assertIn("github.event.pull_request.draft == false", content)
             self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", content)
             self.assertIn("github.event.action == 'ready_for_review'", content)
@@ -749,11 +759,36 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             self.assertIn("bump:major", content)
             self.assertIn("fork", content.lower())
             self.assertIn("pushed=true", content)
+            # Manual bump job: workflow_dispatch only, validates open same-repo PR to main,
+            # reuses plan/check/commit-subject/push logic, reports the check run on push.
+            self.assertIn("version-bump-manual:", content)
+            self.assertIn("name: manual version bump", content)
+            self.assertIn("if: ${{ github.event_name == 'workflow_dispatch' }}", content)
+            self.assertIn("group: version-bump-pr-${{ inputs.pr_number }}", content)
+            self.assertIn("gh pr view \"$PR_NUMBER\" --repo \"$REPO\"", content)
+            self.assertIn(
+                "number,url,state,isDraft,isCrossRepository,headRefName,baseRefName,"
+                "headRepository,headRepositoryOwner,labels",
+                content,
+            )
+            self.assertIn("autopilot_lane.versioning manual-pr", content)
+            self.assertIn('--repo-slug "$REPO"', content)
+            self.assertIn("ref: ${{ steps.pr.outputs.head_branch }}", content)
+            self.assertIn("HEAD_BRANCH: ${{ steps.pr.outputs.head_branch }}", content)
+            self.assertIn("PR_LABELS: ${{ steps.pr.outputs.labels }}", content)
+            self.assertIn("manual bump is a no-op", content)
+            self.assertIn("steps.commit.outputs.pushed == 'true'", content)
+            self.assertIn("Report version-check on pushed PR head", content)
+            self.assertIn("pr_number must be a numeric pull request number", content)
+            # PR trigger types are unchanged and declared only once.
+            self.assertEqual(content.count("pull_request:"), 1)
+            self.assertEqual(content.count("types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled, edited]"), 1)
+
             # Merge gate job: read-only + checks:write to report on pushed head.
             self.assertIn("version-check:", content)
             self.assertIn("name: version-check", content)
             self.assertIn("needs: version-bump", content)
-            self.assertIn("if: ${{ always() }}", content)
+            self.assertIn("if: ${{ always() && github.event_name == 'pull_request' }}", content)
             self.assertIn("ref: refs/pull/${{ github.event.pull_request.number }}/head", content)
             self.assertIn("python3 -m autopilot_lane.versioning gate", content)
             self.assertIn("+refs/heads/main:refs/remotes/origin/main", content)

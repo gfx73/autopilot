@@ -126,7 +126,12 @@ it):
   PR branch. It does **not** run on every `synchronize` push, does not touch
   `main`, and is idempotent. A label added while draft takes effect when the PR
   becomes ready. Manual `VERSION` edits in a PR are respected when above
-  `main` (and must be valid/above main or the job fails clearly).
+  `main` (and must be valid/above main or the job fails clearly). The owner can
+  also trigger the same logic manually via `workflow_dispatch` with a required
+  `pr_number` input; it validates that the PR is open, same-repository, and
+  targets `main`, reuses the same plan/check/commit/push logic (idempotent
+  no-op when no bump is needed), and reports `version-check` on a pushed bump
+  commit through the Checks API.
 - Merge is gated by the `version-check` job / required status check: PR head
   `VERSION` must be valid `X.Y.Z` semver and strictly greater than the latest
   `origin/main` `VERSION` (compared to latest `main`, not a stale PR base).

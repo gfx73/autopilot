@@ -409,9 +409,14 @@ PRs no longer need a manual `VERSION` bump, and the workflow never mutates
    PR head branch with a `github-actions[bot]` commit
    `chore(version): bump VERSION to X.Y.Z` after `scripts/autopilot check`
    passes. Repeated runs with the same state are idempotent no-ops.
+   The owner can also run the same bump manually with
+   `gh workflow run version-bump.yml -f pr_number=<N>` (see
+   [Manual bump](#manual-bump-workflow_dispatch)); this adds no automatic
+   triggers.
 4. **Merge gate** `version-check` (job id/name `version-check`, read-only)
    runs on `opened`, `reopened`, `ready_for_review`, `labeled`, `unlabeled`,
-   `synchronize`, and `edited` PR events. It checks out the PR head
+   `synchronize`, and `edited` PR events (not on `workflow_dispatch`). It
+   checks out the PR head
    (`refs/pull/<N>/head`), fetches the latest `origin/main`, and requires PR
    `VERSION` to be valid strict `MAJOR.MINOR.PATCH` semver and **strictly
    greater** than latest `origin/main` `VERSION`. Equal/lower/invalid fails
@@ -419,9 +424,49 @@ PRs no longer need a manual `VERSION` bump, and the workflow never mutates
    merge`. Because it compares to latest `main` (not the stale PR base),
    colliding stale branches fail until rebased/bumped; invalid semver fails
    with a strict-semver parse message. The gate job declares
-   `needs: version-bump` and runs with `always()`, running after any automatic
-   bump in the same workflow run.
+   `needs: version-bump` and runs with `always() && github.event_name ==
+   'pull_request'`, running after any automatic bump in the same workflow run.
 5. **Merge** once `version-check` passes and the owner approves.
+
+### Manual bump (`workflow_dispatch`)
+
+The workflow also exposes a manual `workflow_dispatch` trigger with one
+required string input, `pr_number` (numeric, e.g.
+`gh workflow run version-bump.yml -f pr_number=23`). It adds **no** new
+automatic triggers: `pull_request` event triggers and their behavior are
+unchanged. The `version-bump-manual` job (workflow_dispatch only, concurrency
+group `version-bump-pr-<pr_number>` shared with auto-bump):
+
+1. **Resolves and validates the PR** with
+   `gh pr view <pr_number> --json number,url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRepository,headRepositoryOwner,labels`
+   through `python3 -m autopilot_lane.versioning manual-pr`. It refuses closed
+   or merged PRs, fork/cross-repository PRs, PRs with a non-`main` base, and
+   PRs whose head branch is `main` (the workflow never pushes to `main`). Draft
+   PRs are allowed because a manual dispatch is an explicit owner action.
+2. **Reuses the same logic**: checks out the validated PR head branch, fetches
+   latest `origin/main`, and runs the same `versioning plan` decision against
+   latest `origin/main` `VERSION` and the PR labels (existing
+   `bump:patch`/`bump:minor`/`bump:major` semantics, default `patch`). If the
+   PR `VERSION` is already valid and strictly greater than `main` (or a valid
+   manual override), the run finishes successfully as a clear no-op. If
+   `action == update`, it writes `VERSION`, runs `scripts/autopilot check`,
+   commits with the canonical `commit-subject` message
+   (`chore(version): bump VERSION to X.Y.Z`), and pushes to the PR head branch
+   with the same fetch/rebase retry loop as auto-bump. Repeated manual runs are
+   idempotent.
+3. **Reports the merge gate on pushed commits**: when a bump commit was pushed,
+   the job runs `versioning gate` and reports a completed `version-check` check
+   run on the new PR head SHA via the Checks API (`checks: write`), following
+   the same pattern as auto-bump. With the default `GITHUB_TOKEN` the push
+   suppresses follow-up `pull_request` runs, so this check run keeps branch
+   protection coverage on the pushed commit; with a PAT secret the normal
+   `synchronize` gate run also fires.
+
+The `version-check` job (required check) still runs only on `pull_request`
+events; it is skipped on `workflow_dispatch` so manual runs never replace or
+alter the PR merge gate. Restrict who may run the workflow via repository
+Actions permissions if needed (manual dispatch requires write access by
+default).
 
 ### Bump labels
 
@@ -458,12 +503,15 @@ so the workflow YAML does not duplicate semver logic in shell:
   latest main) → update to the target computed from latest main.
 - Invalid semver anywhere fails clearly; `VERSION` must be strict `X.Y.Z`.
 
-The commit is pushed to `github.event.pull_request.head.ref` with fetch/rebase
-retries (up to 3 attempts) and a clear error if it still cannot push; a
-job-level `concurrency` group (`version-bump-pr-<PR number>`) serializes runs
-per PR. Auto-bump has `permissions: contents: write`; the gate job has
-read-only `contents: read`/`pull-requests: read`. The workflow has no
-post-merge `main` trigger and never pushes to `main`.
+The commit is pushed to `github.event.pull_request.head.ref` (or the validated
+manual-dispatch PR head branch) with fetch/rebase retries (up to 3 attempts)
+and a clear error if it still cannot push; a job-level `concurrency` group
+(`version-bump-pr-<PR number>`) serializes runs per PR across auto and manual
+runs. Auto-bump and manual bump have `permissions: contents: write` (manual
+adds `checks: write` for reporting); the gate job has read-only
+`contents: read`/`pull-requests: read` plus `checks: write` for the pushed-head
+check run. The workflow has no post-merge `main` trigger and never pushes to
+`main` (manual validation explicitly rejects a `main` head branch).
 
 ### Required check / branch protection (owner setup)
 
@@ -494,12 +542,14 @@ bump:minor` adds a bump label while non-draft.
   the default token is restricted or branch rules reject its push.
 - Pushes made with the default `GITHUB_TOKEN` do not trigger follow-up
   workflow runs (`synchronize` is suppressed). The gate job runs after
-  auto-bump in the same run (`needs` + `always()`), checks out the pushed PR
-  head, and — when auto-bump pushed a commit — reports a completed
-  `version-check` check run on the new PR head SHA through the Checks API
-  (`checks: write`), so branch protection evaluates the required check on the
-  pushed commit. With a PAT secret the normal `synchronize` run also fires (the
-  auto-bump job skips `synchronize`; the gate re-validates, so no loop).
+  auto-bump in the same run (`needs` + `always()` on `pull_request` events),
+  checks out the pushed PR head, and — when auto-bump pushed a commit — reports
+  a completed `version-check` check run on the new PR head SHA through the
+  Checks API (`checks: write`), so branch protection evaluates the required
+  check on the pushed commit. The manual workflow_dispatch job does the same
+  check-run report when it pushes a commit. With a PAT secret the normal
+  `synchronize` run also fires (the auto-bump job skips `synchronize`; the gate
+  re-validates, so no loop).
 - **Fork PRs**: `pull_request` events from forks get a read-only token and no
   repository secrets, so the auto-bump job is skipped
   (`head.repo.full_name == github.repository`). Fork PRs must bump `VERSION`
@@ -512,9 +562,10 @@ bump:minor` adds a bump label while non-draft.
   (0.3.3 → 0.3.4); that is a valid manual override and future PRs use the new
   pre-merge flow.
 
-The workflow YAML stays thin; decision logic is covered offline by
-`tests/test_versioning.py`, and `tests/test_sync.py` checks self-hosted
-generation/validation versus consumer omission.
+The workflow YAML stays thin; decision logic (including manual-dispatch PR
+validation) is covered offline by `tests/test_versioning.py`, and
+`tests/test_sync.py` checks self-hosted generation/validation versus consumer
+omission plus the `workflow_dispatch`/manual-job shape.
 
 ## Launchd scheduling
 
