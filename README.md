@@ -42,7 +42,7 @@ templates/
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR, owner-confirmed merge)
-  notifications.py         Telegram streaming notifications + safe event formatting
+  job_events.py            durable sanitized job journal writer + safe event formatting
   opencode_server.py       local OpenCode v2 server API/SSE client + event translation
   sync.py                  sync / check / update CLI
   versioning.py            semver bump planning + merge-gate logic (version-bump.yml helper)
@@ -96,9 +96,9 @@ scripts/autopilot-local prompt "Implement ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --base 15 "Implement ..."  # stack on parent PR/branch/job
 scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
-scripts/autopilot-local worktree --notify compact "..."  # text blocks + final only
-scripts/autopilot-local worktree --notify slim "..."     # final result only
-scripts/autopilot-local worktree --notify off "..."      # silence Telegram for this job
+scripts/autopilot-local worktree --notify compact "..."  # bot preset: text blocks + final
+scripts/autopilot-local worktree --notify slim "..."     # bot preset: final result only
+scripts/autopilot-local worktree --notify off "..."      # bot preset: no notifications
 scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
 scripts/autopilot-local dispatch --route queue --base 15 "Follow-up task"  # stacked issue
 scripts/autopilot-local merge 16                  # owner-requested interactive merge (never task mode)
@@ -152,22 +152,19 @@ it):
   their lock and `autopilot/VERSION` via `scripts/autopilot update`. See
   [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#automatic-version-bumps-self-hosted).
 
-Local worktree/dispatch jobs stream Telegram updates from the OpenCode v2
-server event stream (`--notify full|compact|slim|off`, default config
-`telegram.notifications: full`). `full` streams live reasoning blocks
-(expandable HTML quote), assistant text blocks, grouped compact tool-call lines
-(no file contents, tool outputs, diffs or raw JSON) and the single final
-message; `compact` sends live text blocks + final; `slim` sends only the final
-result (answer/summary + PR/status link or error); `off` is the silent kill
-switch. All intermediate sends/edits are silent (`disable_notification: true`);
-only the final result notifies. Telegram credentials come from
-`AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` or private files
-under `~/.config/opencode/` and are never logged; OpenCode v2 server endpoint
-and password come from the registered service file or `AUTOPILOT_OPENCODE_*`/
-`opencode.*` overrides (CLI fallback is documented; secrets are never printed).
-Job state records the OpenCode `session_id` and writes a concise local report at
-`.autopilot/jobs/<id>.md`. See
-[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-notifications-live-streaming).
+Local worktree/dispatch jobs no longer talk to Telegram or read bot
+credentials. They write a durable sanitized job journal under
+`.autopilot/jobs/` (`<id>.json` state, `<id>.events.jsonl` schema-1 events with
+monotonic `seq`, one `final` event, child/subagent events, and `<id>.md`
+report) for the separate TypeScript Telegram bot fork to render; notification
+presets `full`/`compact`/`slim`/`off` are persisted per job (`--notify`,
+`telegram.notifications`, default `full`). OpenCode v2 server endpoint and
+password come from the registered service file or `AUTOPILOT_OPENCODE_*`/
+`opencode.*` overrides (CLI fallback documented; secrets are redacted and
+never printed). See [`docs/JOB_JOURNAL.md`](docs/JOB_JOURNAL.md) for the
+contract and [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#job-journal-bot-delivery-contract)
+for runner behaviour. The bot fork repository creation and M1 fork modules are
+still pending owner action (see `docs/JOB_JOURNAL.md`).
 
 ```bash
 scripts/autopilot sync

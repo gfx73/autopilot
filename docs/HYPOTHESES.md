@@ -171,6 +171,18 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   runner/OpenCode control but loses all Bot API/credential/formatting code.
   Implementation plan and milestones are in the report; fork creation awaits
   owner approval.
+- **Implementation note (2026-12-23, issue #30):** M2 implemented in this
+  framework repo — `src/autopilot_lane/job_events.py` (schema-1 sanitized
+  journal writer + safe formatting/parser), runner journal/final emission with
+  `final_answer`/`journal_final_written`, child/subagent tracking and child
+  permission auto-approval in `opencode_server.py`, removal of
+  `notifications.py`/Bot API/credentials/HTML/throttle/notifier code, config
+  cleanup + fork pin/merge variables, tests (`tests/test_job_events.py`,
+  updated `tests/test_opencode_server.py`). Contract and remaining fork-side
+  milestones (M0 fork repo creation/CI/tag, M1 `src/autopilot/*` modules/tests,
+  M3 commands, M4 setup/launchd pin) are documented in
+  [`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md); the fork repo could not be created
+  or pushed from task mode.
 
 ### H-007 — GitHub auto-delete head branches plus conservative cleanup removes merged branches safely
 - **Status:** validated

@@ -11,8 +11,8 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+from autopilot_lane.job_events import JOURNAL_SCHEMA, read_events
 from autopilot_lane.local_runner import LocalRunner, main
-from autopilot_lane.notifications import JobNotifier
 from autopilot_lane.opencode_server import (
     DEFAULT_SERVER_URL,
     OpenCodeServerError,
@@ -509,7 +509,10 @@ class V2EventTranslatorTests(unittest.TestCase):
             "id": "d1", "type": "message.part.delta",
             "properties": {"sessionID": "ses_1", "messageID": "m", "partID": "m:text:0", "delta": "!"},
         })
-        self.assertEqual(delta_event, [{"kind": "text_delta", "id": "m:text:0", "delta": "!"}])
+        self.assertEqual(
+            delta_event,
+            [{"kind": "text_delta", "id": "m:text:0", "delta": "!", "session_id": "ses_1"}],
+        )
         # Part update carrying both delta and full text applies only the delta.
         with_delta = translator.feed({
             "id": "u2",
@@ -526,7 +529,7 @@ class V2EventTranslatorTests(unittest.TestCase):
                 },
             },
         })
-        self.assertEqual(with_delta, [{"kind": "text_delta", "id": "m:text:0", "delta": "?"}])
+        self.assertEqual(with_delta, [{"kind": "text_delta", "id": "m:text:0", "delta": "?", "session_id": "ses_1"}])
         # Step finish closes the open block with the final accumulated text (no duplicate delta).
         finished = translator.feed({
             "id": "f",
@@ -536,7 +539,7 @@ class V2EventTranslatorTests(unittest.TestCase):
                 "part": {"id": "m:step-finish", "sessionID": "ses_1", "messageID": "m", "type": "step-finish"},
             },
         })
-        self.assertEqual(finished, [{"kind": "text_end", "id": "m:text:0", "text": "Hello world!?"}])
+        self.assertEqual(finished, [{"kind": "text_end", "id": "m:text:0", "text": "Hello world!?", "session_id": "ses_1"}])
         self.assertEqual(translator.final_text, "Hello world!?")
         # Late updates after end are ignored.
         self.assertEqual(part_updated("Hello world!? later"), [])
@@ -557,7 +560,7 @@ class V2EventTranslatorTests(unittest.TestCase):
                 "part": {"id": "m2:text:0", "sessionID": "ses_1", "messageID": "m2", "type": "text", "text": "xyz"},
             },
         })
-        self.assertEqual(replaced, [{"kind": "text_snapshot", "id": "m2:text:0", "text": "xyz"}])
+        self.assertEqual(replaced, [{"kind": "text_snapshot", "id": "m2:text:0", "text": "xyz", "session_id": "ses_1"}])
 
     def test_v1_reasoning_part_deltas_and_end(self) -> None:
         translator = V2EventTranslator("ses_1")
@@ -581,7 +584,15 @@ class V2EventTranslatorTests(unittest.TestCase):
                 "sessionID": "ses_1", "messageID": "m", "partID": "m:reasoning:0", "delta": " not",
             },
         })
-        self.assertEqual(events, [{"kind": "reasoning_delta", "id": "m:reasoning:0", "delta": " not"}])
+        self.assertEqual(
+            events,
+            [{
+                "kind": "reasoning_delta",
+                "id": "m:reasoning:0",
+                "delta": " not",
+                "session_id": "ses_1",
+            }],
+        )
         events = translator.feed({
             "id": "r2", "type": "message.part.updated",
             "properties": {
@@ -596,7 +607,7 @@ class V2EventTranslatorTests(unittest.TestCase):
                 },
             },
         })
-        self.assertEqual(events, [{"kind": "reasoning_end", "id": "m:reasoning:0", "text": "Why not"}])
+        self.assertEqual(events, [{"kind": "reasoning_end", "id": "m:reasoning:0", "text": "Why not", "session_id": "ses_1"}])
         # Reasoning never becomes the final answer.
         self.assertEqual(translator.final_text, "")
 
@@ -727,7 +738,7 @@ class V2EventTranslatorTests(unittest.TestCase):
             "id": "st0", "type": "session.step.started",
             "data": {"sessionID": "ses_main", "assistantMessageID": "m"},
         })
-        self.assertEqual(steps, [{"kind": "step", "step": 1}])
+        self.assertEqual(steps, [{"kind": "step", "step": 1, "session_id": "ses_main"}])
         failure = translator.feed({
             "id": "f0", "type": "session.execution.failed",
             "data": {
@@ -756,7 +767,295 @@ class V2EventTranslatorTests(unittest.TestCase):
             "id": "e1", "type": "session.error",
             "properties": {"sessionID": "ses_1", "error": {"name": "UnknownError", "data": {"message": "bad"}}},
         })
-        self.assertEqual(error_v1, [{"kind": "error", "message": "bad"}])
+        self.assertEqual(error_v1, [{"kind": "error", "message": "bad", "session_id": "ses_1"}])
+
+
+class V2ChildSessionTests(unittest.TestCase):
+    def test_child_session_tracking_labels_events_and_finishes_subagent(self) -> None:
+        now = [100.0]
+        translator = V2EventTranslator("ses_root", clock=lambda: now[0])
+        created = translator.feed({
+            "id": "c0",
+            "type": "session.created",
+            "data": {
+                "id": "ses_child",
+                "parentID": "ses_root",
+                "title": "Review the diff",
+                "agent": "autopilot-reviewer",
+                "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"},
+            },
+        })
+        self.assertEqual([event["kind"] for event in created], ["subagent_start"])
+        start = created[0]
+        self.assertEqual(start["subagent_id"], "ses_child")
+        self.assertEqual(start["parent_session_id"], "ses_root")
+        self.assertEqual(start["root_session_id"], "ses_root")
+        self.assertEqual(start["description"], "Review the diff")
+        self.assertEqual(start["agent"], "autopilot-reviewer")
+        self.assertEqual(start["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(start["depth"], 1)
+        self.assertTrue(translator.belongs_to_job("ses_child"))
+        self.assertFalse(translator.belongs_to_job("ses_foreign"))
+
+        # Duplicate session.created and root/unknown links are ignored.
+        self.assertEqual(translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_child", "parentID": "ses_root"},
+        }), [])
+        self.assertEqual(translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_orphan", "parentID": "ses_unknown"},
+        }), [])
+        self.assertFalse(translator.belongs_to_job("ses_orphan"))
+
+        blocks = translator.feed({
+            "type": "session.text.started",
+            "data": {"sessionID": "ses_child", "assistantMessageID": "msg_c", "ordinal": 0},
+        })
+        blocks += translator.feed({
+            "type": "session.text.delta",
+            "data": {
+                "sessionID": "ses_child",
+                "assistantMessageID": "msg_c",
+                "ordinal": 0,
+                "delta": "Child ",
+            },
+        })
+        blocks += translator.feed({
+            "type": "session.text.ended",
+            "data": {
+                "sessionID": "ses_child",
+                "assistantMessageID": "msg_c",
+                "ordinal": 0,
+                "text": "Child answer",
+            },
+        })
+        self.assertTrue(all(event.get("subagent_id") == "ses_child" for event in blocks))
+        self.assertTrue(all(event.get("session_id") == "ses_child" for event in blocks))
+        self.assertEqual(translator.final_text, "")
+
+        translator.feed({
+            "type": "session.tool.input.started",
+            "data": {"sessionID": "ses_child", "assistantMessageID": "msg_c", "id": "call_c", "name": "read"},
+        })
+        child_tool = translator.feed({
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses_child",
+                "assistantMessageID": "msg_c",
+                "id": "call_c",
+                "input": {"filePath": "/a/b/child.py"},
+            },
+        })
+        self.assertEqual(child_tool[0]["kind"], "tool")
+        self.assertEqual(child_tool[0]["subagent_id"], "ses_child")
+        self.assertEqual(child_tool[0]["session_id"], "ses_child")
+        self.assertEqual(child_tool[0]["line"], "📖 read b/child.py")
+        self.assertEqual(child_tool[0]["state"], "running")
+
+        completed_tool = translator.feed({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses_child",
+                "assistantMessageID": "msg_c",
+                "id": "call_c",
+                "metadata": {},
+            },
+        })
+        self.assertEqual(completed_tool[0]["state"], "completed")
+
+        now[0] = 105.0
+        child_end = translator.feed({
+            "type": "session.execution.succeeded",
+            "data": {"sessionID": "ses_child"},
+        })
+        self.assertEqual([event["kind"] for event in child_end], ["subagent_end"])
+        self.assertEqual(child_end[0]["status"], "completed")
+        self.assertEqual(child_end[0]["elapsed_seconds"], 5.0)
+        self.assertEqual(child_end[0]["session_id"], "ses_root")
+        self.assertIsNone(translator.idle_outcome)
+
+        root_end = translator.feed({
+            "type": "session.text.ended",
+            "data": {
+                "sessionID": "ses_root",
+                "assistantMessageID": "msg_r",
+                "ordinal": 0,
+                "text": "Root final",
+            },
+        })
+        self.assertTrue(all(event.get("subagent_id") is None for event in root_end))
+        self.assertEqual(translator.final_text, "Root final")
+        idle = translator.feed({
+            "type": "session.execution.succeeded",
+            "data": {"sessionID": "ses_root"},
+        })
+        self.assertEqual(idle, [{"kind": "idle", "outcome": "succeeded"}])
+        self.assertEqual(translator.idle_outcome, "succeeded")
+
+    def test_nested_subagents_pending_events_and_late_link_via_task_metadata(self) -> None:
+        translator = V2EventTranslator("ses_root")
+        child1 = translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_child_1", "parentID": "ses_root", "title": "Parent subagent"},
+        })
+        self.assertEqual(child1[0]["depth"], 1)
+        nested = translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_grandchild", "parentID": "ses_child_1", "title": "Nested check"},
+        })
+        self.assertEqual(nested[0]["root_session_id"], "ses_root")
+        self.assertEqual(nested[0]["parent_session_id"], "ses_child_1")
+        self.assertEqual(nested[0]["depth"], 2)
+
+        # Child events arriving before their link are buffered, then flushed.
+        pending_id = "ses_late_child"
+        self.assertEqual(translator.feed({
+            "type": "session.text.delta",
+            "data": {
+                "sessionID": pending_id,
+                "assistantMessageID": "msg_late",
+                "ordinal": 0,
+                "delta": "late text",
+            },
+        }), [])
+        translator.feed({
+            "type": "session.tool.input.started",
+            "data": {
+                "sessionID": "ses_root",
+                "assistantMessageID": "msg_r",
+                "id": "task_call",
+                "name": "task",
+            },
+        })
+        called = translator.feed({
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses_root",
+                "assistantMessageID": "msg_r",
+                "id": "task_call",
+                "input": {"description": "Investigate late child", "prompt": "SECRET_PROMPT"},
+            },
+        })
+        self.assertEqual(called[0]["line"], "🤖 task: Investigate late child")
+        completed = translator.feed({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses_root",
+                "assistantMessageID": "msg_r",
+                "id": "task_call",
+                "metadata": {"sessionID": pending_id},
+            },
+        })
+        kinds = [event["kind"] for event in completed]
+        self.assertIn("subagent_start", kinds)
+        start = next(event for event in completed if event["kind"] == "subagent_start")
+        self.assertEqual(start["subagent_id"], pending_id)
+        self.assertEqual(start["description"], "Investigate late child")
+        self.assertIn("text_delta", kinds)
+        flushed = next(event for event in completed if event["kind"] == "text_delta")
+        self.assertEqual(flushed["subagent_id"], pending_id)
+        self.assertEqual(flushed["delta"], "late text")
+        self.assertNotIn("SECRET_PROMPT", json.dumps(completed))
+
+    def test_late_parent_session_created_flushes_nested_child(self) -> None:
+        translator = V2EventTranslator("ses_root")
+        # Grandchild arrives before its parent is linked; keep it pending.
+        self.assertEqual(translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_grandchild", "parentID": "ses_child", "title": "Nested"},
+        }), [])
+        created = translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_child", "parentID": "ses_root", "title": "Parent child"},
+        })
+        kinds = [event["kind"] for event in created]
+        self.assertEqual(kinds, ["subagent_start", "subagent_start"])
+        self.assertEqual(created[0]["subagent_id"], "ses_child")
+        self.assertEqual(created[0]["depth"], 1)
+        self.assertEqual(created[1]["subagent_id"], "ses_grandchild")
+        self.assertEqual(created[1]["parent_session_id"], "ses_child")
+        self.assertEqual(created[1]["root_session_id"], "ses_root")
+        self.assertEqual(created[1]["depth"], 2)
+        self.assertTrue(translator.belongs_to_job("ses_grandchild"))
+
+    def test_task_tool_called_metadata_links_child_session(self) -> None:
+        translator = V2EventTranslator("ses_root")
+        translator.feed({
+            "type": "session.tool.input.started",
+            "data": {
+                "sessionID": "ses_root", "assistantMessageID": "msg_r",
+                "id": "task_call_2", "name": "task",
+            },
+        })
+        called = translator.feed({
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses_root",
+                "assistantMessageID": "msg_r",
+                "id": "task_call_2",
+                "input": {"description": "Check called metadata"},
+                "metadata": {"sessionID": "ses_called_child"},
+            },
+        })
+        kinds = [event["kind"] for event in called]
+        self.assertEqual(kinds, ["subagent_start", "tool"])
+        self.assertEqual(called[0]["subagent_id"], "ses_called_child")
+        self.assertEqual(called[0]["description"], "Check called metadata")
+        self.assertIn("ses_called_child", translator.subagents)
+        child_text = translator.feed({
+            "type": "session.text.delta",
+            "data": {
+                "sessionID": "ses_called_child",
+                "assistantMessageID": "msg_c",
+                "ordinal": 0,
+                "delta": "linked",
+            },
+        })
+        self.assertEqual(child_text[0]["subagent_id"], "ses_called_child")
+
+    def test_child_failure_and_interrupt_do_not_finish_root(self) -> None:
+        translator = V2EventTranslator("ses_root")
+        translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_fail", "parentID": "ses_root", "title": "Failing child"},
+        })
+        translator.feed({
+            "type": "session.created",
+            "data": {"id": "ses_stop", "parentID": "ses_root", "title": "Interrupted child"},
+        })
+        failed = translator.feed({
+            "type": "session.execution.failed",
+            "data": {
+                "sessionID": "ses_fail",
+                "error": {"message": "child boom token=SECRET"},
+            },
+        })
+        self.assertEqual([event["kind"] for event in failed], ["subagent_end"])
+        self.assertEqual(failed[0]["status"], "error")
+        self.assertIn("child boom", failed[0]["error"])
+        self.assertNotIn("SECRET", json.dumps(failed))
+        self.assertIsNone(translator.last_error)
+        self.assertIsNone(translator.idle_outcome)
+
+        stopped = translator.feed({
+            "type": "session.execution.interrupted",
+            "data": {"sessionID": "ses_stop"},
+        })
+        self.assertEqual(stopped[0]["kind"], "subagent_end")
+        self.assertEqual(stopped[0]["status"], "interrupted")
+        self.assertIsNone(translator.idle_outcome)
+
+        # Duplicate terminal child event is ignored; root still finishes.
+        self.assertEqual(translator.feed({
+            "type": "session.execution.failed",
+            "data": {"sessionID": "ses_fail"},
+        }), [])
+        idle = translator.feed({
+            "type": "session.execution.succeeded",
+            "data": {"sessionID": "ses_root"},
+        })
+        self.assertEqual(idle, [{"kind": "idle", "outcome": "succeeded"}])
 
 
 class FakeServerClient:
@@ -1067,6 +1366,59 @@ class RunServerAgentTests(unittest.TestCase):
         self.assertEqual(result.session_id, "ses_fake_123")
 
 
+    def test_run_server_agent_auto_approves_child_permission_and_ignores_child_error(self) -> None:
+        events = [
+            {"id": "s0", "type": "server.connected", "data": {}},
+            {"id": "c0", "type": "session.created", "data": {
+                "id": "ses_child", "parentID": "ses_fake_123", "title": "Review child",
+            }},
+            {"id": "p0", "type": "permission.asked", "data": {
+                "id": "perm_child", "sessionID": "ses_child", "action": "edit",
+            }},
+            {"id": "t0", "type": "session.text.started", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "ordinal": 0,
+            }},
+            {"id": "t1", "type": "session.text.ended", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "ordinal": 0,
+                "text": "Child saw a problem",
+            }},
+            {"id": "f0", "type": "session.execution.failed", "data": {
+                "sessionID": "ses_child", "error": {"message": "child failed"},
+            }},
+            {"id": "r0", "type": "session.text.started", "data": {
+                "sessionID": "ses_fake_123", "assistantMessageID": "msg_r", "ordinal": 0,
+            }},
+            {"id": "r1", "type": "session.text.ended", "data": {
+                "sessionID": "ses_fake_123", "assistantMessageID": "msg_r", "ordinal": 0,
+                "text": "Root done",
+            }},
+            {"id": "r2", "type": "session.execution.succeeded", "data": {
+                "sessionID": "ses_fake_123",
+            }},
+        ]
+        client = FakeServerClient(events=events)
+        safe_events: list[dict] = []
+        result = run_server_agent(
+            client,
+            directory=str(self.worktree),
+            prompt="Do the task",
+            timeout_seconds=5.0,
+            on_event=safe_events.append,
+        )
+        self.assertEqual(result.outcome, "succeeded")
+        self.assertEqual(result.exit_code, 0)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.final_text, "Root done")
+        self.assertEqual(client.permissions, [("ses_child", "perm_child", "once")])
+        kinds = [event.get("kind") for event in safe_events]
+        self.assertIn("subagent_start", kinds)
+        self.assertIn("subagent_end", kinds)
+        sub_end = next(event for event in safe_events if event.get("kind") == "subagent_end")
+        self.assertEqual(sub_end["status"], "error")
+        self.assertEqual(sub_end["error"], "child failed")
+        self.assertIn("idle", kinds)
+
+
 class RunnerServerIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -1126,13 +1478,12 @@ class RunnerServerIntegrationTests(unittest.TestCase):
             check=True,
         )
 
-    def make_runner(self, client: FakeServerClient, transport=None, **kwargs) -> LocalRunner:
+    def make_runner(self, client: FakeServerClient, **kwargs) -> LocalRunner:
         kwargs.setdefault("timeout_minutes", 1)
         return LocalRunner(
             self.repo,
             opencode_bin="opencode-not-used",
             gh_bin=str(self.fake_gh),
-            telegram_transport=transport,
             opencode_client=client,
             **kwargs,
         )
@@ -1149,12 +1500,11 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         }
 
     def test_server_full_streaming_job_state_report_and_raw_log(self) -> None:
-        from tests.test_notifications import RecordingTransport
-
-        client = FakeServerClient(events=server_events())
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
+        client = FakeServerClient(events=server_events(), secrets=("SECRET_VALUE",))
+        runner = self.make_runner(client)
+        with mock.patch.dict(os.environ, self.env(), clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                contextlib.redirect_stdout(io.StringIO()):
             outcome = runner.worktree("Implement widget tests", job_id="server-job-1", notify="full")
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(outcome.url, "https://example.test/pull/77")
@@ -1166,40 +1516,16 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         self.assertNotEqual(Path(client.created["directory"]).resolve(), self.repo.resolve())
         self.assertEqual(client.permissions, [("ses_fake_123", "perm_1", "once")])
 
-        all_text = transport.join_all
-        # Reasoning is streamed as an escaped expandable HTML quote.
-        reasoning_sends = [item for item in transport.sent if item["parse_mode"] == "HTML"]
-        self.assertTrue(reasoning_sends)
-        self.assertIn("<blockquote expandable>", reasoning_sends[0]["text"])
-        self.assertIn("&lt;x&gt;", reasoning_sends[0]["text"])
-        self.assertIn("token=[redacted]", reasoning_sends[0]["text"])
-        self.assertIn("Inspecting widget files", all_text)
-        self.assertIn("📖 read path/widget.py", all_text)
-        self.assertIn("🖥 shell: pytest -k token=[redacted]", all_text)
-        self.assertIn("Final answer text", all_text)
-        final = transport.sent[-1]
-        self.assertFalse(final["disable_notification"])
-        self.assertIn("Draft PR opened", final["text"])
-        self.assertIn("https://example.test/pull/77", final["text"])
-        self.assertIn("Added widget and tests.", final["text"])
-        self.assertIn("server-job-1", final["text"])
-        self.assertTrue(all(item["disable_notification"] for item in transport.sent[:-1]))
-        self.assertEqual(sum(1 for item in transport.sent if not item["disable_notification"]), 1)
-        for secret in (
-            "SECRET_FILE_CONTENT_OUTPUT",
-            "SECRET_CMD_TOKEN",
-            "SECRET_TOOL_OUTPUT",
-            "SECRET_VALUE",
-            "/very/secret/path",
-        ):
-            self.assertNotIn(secret, all_text)
-
         job = runner.job_status("server-job-1")
+        self.assertEqual(job["schema"], JOURNAL_SCHEMA)
         self.assertEqual(job["status"], "changed")
         self.assertEqual(job["phase"], "pr_opened")
         self.assertEqual(job["session_id"], "ses_fake_123")
         self.assertEqual(job["url"], "https://example.test/pull/77")
         self.assertEqual(job["last_action"], "text: Final answer text")
+        self.assertEqual(job["final_answer"], "Final answer text")
+        self.assertTrue(job["journal_final_written"])
+        self.assertNotIn("notify_finalized", job)
         report_path = Path(job["report"])
         self.assertTrue(report_path.is_file())
         report = report_path.read_text(encoding="utf-8")
@@ -1211,11 +1537,62 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         self.assertIn("## Tests / checks", report)
         self.assertIn("`pytest -k token=[redacted]`", report)
         self.assertIn("tests/test_widget_extra.py", report)
+        self.assertIn("## Subagents", report)
         self.assertIn("https://example.test/pull/77", report)
         run_log = Path(job["run_log"]).read_text(encoding="utf-8")
         self.assertIn("session: ses_fake_123", run_log)
         self.assertIn('"type": "session.text.delta"', run_log)
         self.assertIn('"type": "session.execution.succeeded"', run_log)
+
+        events = read_events(Path(job["events_file"]))
+        self.assertEqual([event["seq"] for event in events], list(range(1, len(events) + 1)))
+        for event in events:
+            self.assertEqual(event["schema"], JOURNAL_SCHEMA)
+            self.assertEqual(event["job_id"], "server-job-1")
+            self.assertEqual(event["id"], f"server-job-1:{event['seq']}")
+            self.assertIn("data", event)
+        kinds = [event["kind"] for event in events]
+        for kind in ("phase", "block_start", "block_delta", "block_end", "tool", "step", "final"):
+            self.assertIn(kind, kinds)
+        reasoning_events = [
+            event for event in events
+            if event["kind"] == "block_end" and event["data"].get("block_kind") == "reasoning"
+        ]
+        self.assertTrue(reasoning_events)
+        self.assertIn("SECRET_REASONING <x> token=[redacted]", reasoning_events[-1]["data"]["text"])
+        self.assertIn("block_start", kinds)
+        text_events = [
+            event for event in events
+            if event["kind"] == "block_end" and event["data"].get("block_kind") == "text"
+        ]
+        self.assertEqual(text_events[-1]["data"]["text"], "Final answer text")
+        tool_events = [event for event in events if event["kind"] == "tool"]
+        self.assertTrue(any("📖 read path/widget.py" in event["data"]["line"] for event in tool_events))
+        self.assertTrue(any(event["data"].get("state") == "completed" for event in tool_events))
+        finals = [event for event in events if event["kind"] == "final"]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["seq"], job["final_seq"])
+        final_data = finals[0]["data"]
+        self.assertEqual(final_data["status"], "changed")
+        self.assertEqual(final_data["phase"], "pr_opened")
+        self.assertEqual(final_data["answer"], "Final answer text")
+        self.assertEqual(final_data["summary"], "Added widget and tests.")
+        self.assertEqual(final_data["url"], "https://example.test/pull/77")
+        self.assertEqual(final_data["report"], str(report_path))
+        self.assertEqual(final_data["session_id"], "ses_fake_123")
+
+        serialized = json.dumps(events)
+        for secret in (
+            "SECRET_FILE_CONTENT_OUTPUT",
+            "SECRET_CMD_TOKEN",
+            "SECRET_TOOL_OUTPUT",
+            "SECRET_VALUE",
+            "/very/secret/path",
+        ):
+            self.assertNotIn(secret, serialized)
+            self.assertNotIn(secret, report)
+        self.assertNotIn("SECRET_VALUE", json.dumps(job))
+        self.assertNotIn("SECRET_VALUE", run_log)
 
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -1228,105 +1605,75 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("session: ses_fake_123", output)
         self.assertIn(f"report: {report_path}", output)
+        self.assertIn("phase: pr_opened", output)
+        self.assertNotIn("telegram", output.lower())
 
-    def test_server_compact_mode_streams_text_only(self) -> None:
-        from tests.test_notifications import RecordingTransport
+    def test_server_notify_presets_persist_but_journal_is_mode_independent(self) -> None:
+        for mode in ("compact", "slim", "off"):
+            with self.subTest(mode=mode):
+                client = FakeServerClient(events=server_events())
+                runner = self.make_runner(client)
+                job_id = f"server-{mode}-job"
+                with mock.patch.dict(os.environ, self.env(), clear=False), \
+                        mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    outcome = runner.worktree("Implement widget tests", job_id=job_id, notify=mode)
+                self.assertEqual(outcome.status, "changed")
+                job = runner.job_status(job_id)
+                self.assertEqual(job["notify"], mode)
+                self.assertEqual(job["session_id"], "ses_fake_123")
+                self.assertEqual(job["final_answer"], "Final answer text")
+                self.assertTrue(job["journal_final_written"])
+                self.assertTrue(Path(job["report"]).is_file())
+                events = read_events(Path(job["events_file"]))
+                kinds = [event["kind"] for event in events]
+                self.assertIn("block_start", kinds)
+                self.assertIn("tool", kinds)
+                finals = [event for event in events if event["kind"] == "final"]
+                self.assertEqual(len(finals), 1)
+                self.assertEqual(finals[0]["data"]["answer"], "Final answer text")
+                self.assertEqual(finals[0]["data"]["status"], "changed")
 
-        client = FakeServerClient(events=server_events())
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Implement widget tests", notify="compact")
-        self.assertEqual(outcome.status, "changed")
-        all_text = transport.join_all
-        self.assertIn("Inspecting widget files", all_text)
-        self.assertIn("Final answer text", all_text)
-        final = transport.sent[-1]
-        self.assertFalse(final["disable_notification"])
-        self.assertIn("https://example.test/pull/77", final["text"])
-        self.assertTrue(all(item["disable_notification"] for item in transport.sent[:-1]))
-        self.assertTrue(all(item["parse_mode"] is None for item in transport.sent))
-        for hidden in (
-            "SECRET_REASONING",
-            "📖 read path/widget.py",
-            "🖥 shell: pytest",
-            "SECRET_FILE_CONTENT_OUTPUT",
-            "SECRET_CMD_TOKEN",
-        ):
-            self.assertNotIn(hidden, all_text)
-
-    def test_server_slim_mode_sends_only_final_with_final_answer(self) -> None:
-        from tests.test_notifications import RecordingTransport
-
-        client = FakeServerClient(events=server_events())
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Implement widget tests", notify="slim")
-        self.assertEqual(outcome.status, "changed")
-        self.assertEqual(len(transport.sent), 1)
-        self.assertEqual(transport.edits, [])
-        final = transport.sent[0]
-        self.assertFalse(final["disable_notification"])
-        self.assertIn("Final answer text", final["text"])
-        self.assertIn("Added widget and tests.", final["text"])
-        self.assertIn("https://example.test/pull/77", final["text"])
-        self.assertNotIn("SECRET_REASONING", final["text"])
-        self.assertNotIn("📖 read path/widget.py", final["text"])
-
-    def test_server_off_mode_silent_but_job_and_report_written(self) -> None:
-        from tests.test_notifications import RecordingTransport
-
-        client = FakeServerClient(events=server_events())
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Implement widget tests", job_id="server-off-job", notify="off")
-        self.assertEqual(outcome.status, "changed")
-        self.assertEqual(transport.texts, [])
-        job = runner.job_status("server-off-job")
-        self.assertEqual(job["session_id"], "ses_fake_123")
-        self.assertEqual(job["notify"], "off")
-        self.assertTrue(Path(job["report"]).is_file())
-
-    def test_server_timeout_interrupts_and_notifies_final(self) -> None:
-        from tests.test_notifications import RecordingTransport
-
+    def test_server_timeout_interrupts_and_writes_timeout_final(self) -> None:
         client = FakeServerClient(hang=True)
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport, timeout_minutes=0.002)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
+        runner = self.make_runner(client, timeout_minutes=0.002)
+        with mock.patch.dict(os.environ, self.env(), clear=False), \
+                contextlib.redirect_stdout(io.StringIO()):
             outcome = runner.worktree("Hanging server task", job_id="server-timeout-job", notify="full")
         self.assertEqual(outcome.status, "timeout")
         self.assertTrue(client.interrupted)
         self.assertTrue(Path(outcome.worktree).is_dir())
-        final = transport.sent[-1]
-        self.assertFalse(final["disable_notification"])
-        self.assertIn("Timed out", final["text"])
-        self.assertIn("timed out", final["text"])
         job = runner.job_status("server-timeout-job")
         self.assertEqual(job["status"], "timeout")
+        self.assertEqual(job["phase"], "timeout")
         self.assertEqual(job["session_id"], "ses_fake_123")
         self.assertTrue(Path(job["report"]).is_file())
+        events = read_events(Path(job["events_file"]))
+        finals = [event for event in events if event["kind"] == "final"]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["data"]["status"], "timeout")
+        self.assertIn("timed out", finals[0]["data"]["error"])
 
-    def test_server_failure_notifies_concise_error(self) -> None:
-        from tests.test_notifications import RecordingTransport
-
+    def test_server_failure_records_sanitized_error_final(self) -> None:
         client = FakeServerClient(events=server_events(fail=True))
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Failing server task", notify="full")
+        runner = self.make_runner(client)
+        with mock.patch.dict(os.environ, self.env(), clear=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Failing server task", job_id="server-fail-job", notify="full")
         self.assertEqual(outcome.status, "failed")
-        final = transport.sent[-1]
-        self.assertFalse(final["disable_notification"])
-        self.assertIn("Failed", final["text"])
-        self.assertIn("boom", final["text"])
-        self.assertNotIn("123456789:", transport.join_all)
+        job = runner.job_status("server-fail-job")
+        self.assertEqual(job["status"], "failed")
+        events = read_events(Path(job["events_file"]))
+        finals = [event for event in events if event["kind"] == "final"]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["data"]["status"], "failed")
+        self.assertIn("boom", finals[0]["data"]["error"])
+        self.assertNotIn("123456789:", json.dumps(events))
+        report = Path(job["report"]).read_text(encoding="utf-8")
+        self.assertIn("**Status:** failed", report)
+        self.assertIn("Error: boom", report)
 
-    def test_server_secrets_are_redacted_in_messages_report_job_and_raw_log(self) -> None:
-        from tests.test_notifications import RecordingTransport
-
+    def test_server_secrets_are_redacted_in_journal_report_job_and_raw_log(self) -> None:
         events = json.loads(json.dumps(server_events()))
         for event in events:
             if event.get("type") in ("session.reasoning.delta", "session.reasoning.ended"):
@@ -1353,24 +1700,114 @@ class RunnerServerIntegrationTests(unittest.TestCase):
                 return result
 
         client = SecretEchoClient(events=events, secrets=("SERVER_PW_VALUE",))
-        transport = RecordingTransport()
-        runner = self.make_runner(client, transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
+        runner = self.make_runner(client)
+        with mock.patch.dict(os.environ, self.env(), clear=False), \
+                contextlib.redirect_stdout(io.StringIO()):
             outcome = runner.worktree(
                 "Implement widget tests", job_id="server-secret-job", notify="full"
             )
         self.assertEqual(outcome.status, "changed")
-        all_text = transport.join_all
-        self.assertNotIn("SERVER_PW_VALUE", all_text)
-        self.assertIn("[redacted]", all_text)
         job = runner.job_status("server-secret-job")
+        events_dump = Path(job["events_file"]).read_text(encoding="utf-8")
+        self.assertNotIn("SERVER_PW_VALUE", events_dump)
+        self.assertIn("[redacted]", events_dump)
         self.assertNotIn("SERVER_PW_VALUE", json.dumps(job))
         self.assertIn("[redacted]", job.get("last_action", "") + job.get("message", ""))
+        self.assertIn("[redacted]", job.get("final_answer", ""))
         report = Path(job["report"]).read_text(encoding="utf-8")
         self.assertNotIn("SERVER_PW_VALUE", report)
         run_log = Path(job["run_log"]).read_text(encoding="utf-8")
         self.assertNotIn("SERVER_PW_VALUE", run_log)
         self.assertIn("[redacted]", run_log)
+
+    def test_server_subagent_events_permissions_and_report_section(self) -> None:
+        events = [
+            {"id": "e0", "type": "session.execution.started", "data": {"sessionID": "ses_fake_123"}},
+            {"id": "e1", "type": "session.created", "data": {
+                "id": "ses_child", "parentID": "ses_fake_123",
+                "title": "Review the diff", "agent": "autopilot-reviewer",
+            }},
+            {"id": "e2", "type": "permission.asked", "data": {
+                "id": "perm_child", "sessionID": "ses_child", "action": "edit",
+            }},
+            {"id": "e3", "type": "session.text.started", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "ordinal": 0,
+            }},
+            {"id": "e4", "type": "session.text.delta", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "ordinal": 0,
+                "delta": "Child inspection",
+            }},
+            {"id": "e5", "type": "session.text.ended", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "ordinal": 0,
+                "text": "Child inspection",
+            }},
+            {"id": "e6", "type": "session.tool.input.started", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "id": "call_c", "name": "read",
+            }},
+            {"id": "e7", "type": "session.tool.called", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "id": "call_c",
+                "input": {"filePath": "/a/b/child.py"},
+            }},
+            {"id": "e8", "type": "session.tool.success", "data": {
+                "sessionID": "ses_child", "assistantMessageID": "msg_c", "id": "call_c",
+                "metadata": {},
+            }},
+            {"id": "e9", "type": "session.execution.failed", "data": {
+                "sessionID": "ses_child",
+                "error": {"message": "child boom token=CHILD_SECRET"},
+            }},
+            {"id": "e10", "type": "session.text.started", "data": {
+                "sessionID": "ses_fake_123", "assistantMessageID": "msg_r", "ordinal": 0,
+            }},
+            {"id": "e11", "type": "session.text.ended", "data": {
+                "sessionID": "ses_fake_123", "assistantMessageID": "msg_r", "ordinal": 0,
+                "text": "Root done",
+            }},
+            {"id": "e12", "type": "session.execution.succeeded", "data": {"sessionID": "ses_fake_123"}},
+        ]
+        client = FakeServerClient(events=events, secrets=("CHILD_SECRET",))
+        runner = self.make_runner(client)
+        with mock.patch.dict(os.environ, self.env(), clear=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Implement widget tests", job_id="server-subagent-job")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(client.permissions, [("ses_child", "perm_child", "once")])
+        job = runner.job_status("server-subagent-job")
+        self.assertEqual(job["final_answer"], "Root done")
+        events_log = read_events(Path(job["events_file"]))
+        kinds = [event["kind"] for event in events_log]
+        self.assertIn("subagent_start", kinds)
+        self.assertIn("subagent_end", kinds)
+        start = next(event for event in events_log if event["kind"] == "subagent_start")
+        self.assertEqual(start["data"]["description"], "Review the diff")
+        self.assertEqual(start["subagent_id"], "ses_child")
+        end = next(event for event in events_log if event["kind"] == "subagent_end")
+        self.assertEqual(end["data"]["status"], "error")
+        self.assertIn("child boom", end["data"]["error"])
+        self.assertNotIn("CHILD_SECRET", json.dumps(events_log))
+        child_blocks = [
+            event for event in events_log
+            if event["kind"] == "block_end" and event.get("subagent_id") == "ses_child"
+        ]
+        self.assertTrue(child_blocks)
+        self.assertEqual(child_blocks[-1]["data"]["text"], "Child inspection")
+        child_tools = [
+            event for event in events_log
+            if event["kind"] == "tool" and event.get("subagent_id") == "ses_child"
+        ]
+        self.assertTrue(child_tools)
+        self.assertEqual(child_tools[-1]["data"]["line"], "📖 read b/child.py")
+        finals = [event for event in events_log if event["kind"] == "final"]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["data"]["status"], "changed")
+        self.assertEqual(finals[0]["data"]["answer"], "Root done")
+        report = Path(job["report"]).read_text(encoding="utf-8")
+        self.assertIn("## Subagents", report)
+        self.assertIn("Review the diff", report)
+        self.assertIn("error", report)
+        self.assertIn("child boom", report)
+        self.assertIn("📖 read b/child.py", report)
+        self.assertNotIn("CHILD_SECRET", report)
 
     def test_server_transport_missing_config_fails_instead_of_cli(self) -> None:
         runner = LocalRunner(
@@ -1395,12 +1832,19 @@ class RunnerServerIntegrationTests(unittest.TestCase):
             "XDG_STATE_HOME",
         ):
             env[key] = ""
-        with mock.patch.dict(os.environ, env, clear=False):
-            outcome = runner.worktree("Task without server")
+        with mock.patch.dict(os.environ, env, clear=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            outcome = runner.worktree("Task without server", job_id="server-missing-config")
         self.assertEqual(outcome.status, "failed")
         self.assertIn("not configured", runner._last_agent_error or "")
-        if outcome.report:
-            self.assertIn("not configured", Path(outcome.report).read_text(encoding="utf-8"))
+        job = runner.job_status("server-missing-config")
+        self.assertTrue(job["journal_final_written"])
+        events = read_events(Path(job["events_file"]))
+        finals = [event for event in events if event["kind"] == "final"]
+        self.assertEqual(len(finals), 1)
+        self.assertIn("not configured", finals[0]["data"]["error"])
+        self.assertTrue(Path(job["report"]).is_file())
+        self.assertIn("not configured", Path(job["report"]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
