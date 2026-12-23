@@ -155,6 +155,7 @@ scripts/autopilot-local research "Does X improve Y? Run a small benchmark."
 scripts/autopilot-local prompt "Implement the feature described in ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
+scripts/autopilot-local worktree --base 15 "..."   # stack on a parent PR/branch/job ref
 scripts/autopilot-local worktree --detach "..."    # background job, prints job id
 scripts/autopilot-local worktree --notify compact "..."   # text blocks + final only
 scripts/autopilot-local worktree --notify slim "..."      # final result only
@@ -163,9 +164,11 @@ scripts/autopilot-local job <job-id>               # show job status/phase/progr
 scripts/autopilot-local dispatch "..."             # default local worktree route
 scripts/autopilot-local dispatch --notify compact "..."   # text blocks + final only
 scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
+scripts/autopilot-local dispatch --route queue --base 15 "..."  # stacked issue; base persisted in issue metadata
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
+#          --base REF (worktree/dispatch/task; default origin/main)
 #          --notify {full,compact,slim,off} (worktree/dispatch; default full)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
@@ -176,7 +179,8 @@ settings, Telegram notification mode/credentials paths) come from
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
 clean-worktree check for checkout-in-place modes; `git fetch origin main`;
-fresh `local/*` branch from `origin/main`; headless agent execution through the
+fresh `local/*` branch from `origin/main` (or from a resolved `--base` ref, see
+below); headless agent execution through the
 local **OpenCode v2 server API + SSE event stream** (session created in the
 active worktree directory, agent/model selected, prompt sent, events streamed
 until idle; `permission.asked` is auto-approved with `once` for a deterministic
@@ -211,11 +215,46 @@ Modes:
 | `task N` | `local/issue-N-slug-YYYYMMDD` | `local_issue.md` (or `local_research.md` with `research` label) | claims issue via `local-wip` + comment, PR with `Closes #N` |
 | `research "Q"` | `local/research-slug-YYYYMMDD` | `local_research.md` | updates `HYPOTHESES.md`/`JOURNAL.md` (+ report per `AGENTS.md`) |
 | `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
-| `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` under `.autopilot/worktrees/`; main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
-| `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`); `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
+| `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` (or `--base REF`); main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
+| `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`), persisting `--base REF` in issue metadata; `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
 | `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, phase/elapsed/last action, notify mode, session id, report path, PR/issue URL, message, logs; `--json` for raw) |
 | `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
+
+### Stacked task bases (`--base`)
+
+`worktree`, `dispatch` (local and queue routes), and `task` accept
+`--base REF` to start the new branch from another task's branch instead of
+`origin/main`:
+
+- `REF` may be a PR number (`15`, `#15`), a PR URL, a branch name, or a
+  detached job id (resolved from `.autopilot/jobs/<id>.json` branch/PR info).
+- PR resolution uses `gh pr view` in the current repository and requires a
+  same-repository head (fork PRs are refused). An open PR resolves to its head
+  branch, which must exist on `origin`; a merged PR (or closed PR with
+  `mergedAt`) bases from freshly fetched `origin/main`; a closed-unmerged PR
+  fails clearly.
+- Branch refs are verified with `git ls-remote --heads origin <branch>` and
+  fetched (`git fetch origin <branch>`), then used as `origin/<branch>`.
+- An explicit base never silently falls back to `origin/main`: if it cannot be
+  resolved (missing branch, closed-unmerged/fork PR, job without a branch/PR),
+  the runner fails with a clear `RunnerError` before creating the branch. In
+  queue execution this follows the normal failure path (claim comment,
+  `local-wip` released, log written).
+- `dispatch --route queue --base REF` persists the reference in the created
+  issue as a machine-readable HTML-comment marker
+  (`<!-- autopilot-meta {"base":"..."} -->`, hyphen-escaped JSON). The runner
+  parses it at execution time (the base may not exist when the issue is
+  created — the queue is serial and oldest-issue-first, so the parent task
+  finishes first) and strips the marker from the issue body shown to the agent.
+  `queue` and `worktree --issue` both honor the marker; an explicit `--base`
+  overrides it.
+- PRs are still opened against `main` (`--base main`). The stacked branch keeps
+  the parent commits in its ancestry. **Parent PRs must be merged with a merge
+  commit (repo convention; do not squash)** so the parent's commits become
+  ancestors of `main`; the child PR's diff against `main` then contains only
+  the child's own changes and merges without conflicts. No force-push or
+  `git reset --hard` is used.
 
 Isolated worktree and dispatch behaviour:
 

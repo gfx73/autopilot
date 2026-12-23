@@ -118,7 +118,11 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   (generated from `agents/` + config; model `opencode-go/deepseek-v4.1-flash`,
   configured in `autopilot.config.json` and `opencode.jsonc`).
 - Runner: `scripts/autopilot-local <cycle|task N|research "Q"|prompt "..."|worktree "..."|dispatch "..."|job ID|queue|doctor>`
-  (lock, fresh `local/*` branch or isolated worktree from `origin/main`, headless
+  (lock, fresh `local/*` branch or isolated worktree from `origin/main` or an
+  explicit `--base REF` stacked parent — PR number/URL, branch, or job id;
+  queue issues persist the base in metadata and resolve it at execution time,
+  parent PRs merge with merge commits not squash, unresolved bases fail clearly;
+  headless
   `opencode run --standalone --auto`, draft PR via `gh`; `worktree`/`dispatch`
   can run detached background jobs and auto-create labelled GitHub issues). Permissions deny reading `.env*`, OpenCode secrets and
   Telegram files; deny editing `.github/workflows/`, `.git/`, `autopilot/**`,

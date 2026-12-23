@@ -100,6 +100,87 @@ class TaskOutcome:
     report: str | None = None
 
 
+@dataclasses.dataclass
+class ResolvedBase:
+    """Resolved starting point for a new task branch."""
+
+    requested: str
+    kind: str
+    ref: str
+    branch: str | None = None
+    pr_number: int | None = None
+    merged: bool = False
+    note: str = ""
+
+
+_ISSUE_META_RE = re.compile(r"<!--\s*autopilot-meta\s+(\{.*?\})\s*-->", re.DOTALL)
+_PR_URL_RE = re.compile(r"^https?://[^/\s]+/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:[/?#].*)?$")
+_PR_NUMBER_RE = re.compile(r"^#?(\d+)$")
+
+
+def encode_issue_metadata(metadata: dict[str, Any]) -> str:
+    """Encode machine-readable runner metadata as an HTML comment marker."""
+
+    payload = json.dumps(metadata, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    # Escape hyphens so the JSON cannot terminate the HTML comment early.
+    payload = payload.replace("-", "\\u002d")
+    return f"<!-- autopilot-meta {payload} -->"
+
+
+def parse_issue_metadata(body: str) -> tuple[dict[str, Any], str]:
+    """Parse and remove the runner metadata marker from an issue body."""
+
+    matches = list(_ISSUE_META_RE.finditer(body))
+    if not matches:
+        if "<!-- autopilot-meta" in body:
+            raise RunnerError("invalid autopilot metadata marker in issue body")
+        return {}, body
+    if len(matches) > 1:
+        raise RunnerError("multiple autopilot metadata markers in issue body")
+    match = matches[0]
+    try:
+        data = json.loads(match.group(1))
+    except ValueError as exc:
+        raise RunnerError(f"invalid autopilot metadata JSON in issue body: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RunnerError("autopilot metadata marker must contain a JSON object")
+    cleaned = (body[:match.start()] + body[match.end():]).strip("\n")
+    if cleaned and body.endswith("\n"):
+        cleaned += "\n"
+    return data, cleaned
+
+
+def parse_issue_base(body: str) -> tuple[str | None, str]:
+    """Extract the stacked-task base reference and cleaned issue body."""
+
+    metadata, cleaned = parse_issue_metadata(body)
+    base = metadata.get("base")
+    if base is None:
+        return None, cleaned
+    if not isinstance(base, str) or not base.strip():
+        raise RunnerError("invalid 'base' value in autopilot issue metadata")
+    return base.strip(), cleaned
+
+
+def is_valid_branch_name(name: str) -> bool:
+    if not name or len(name) > 250:
+        return False
+    if name.startswith("-") or name.startswith("/") or name.endswith("/") or name.endswith("."):
+        return False
+    if name == "HEAD" or name.startswith("refs/"):
+        return False
+    if ".." in name or "//" in name or "@{" in name:
+        return False
+    if any(ch in name for ch in " ~^:?*[\\"):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    for part in name.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            return False
+    return True
+
+
 def utc_now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -294,6 +375,7 @@ class LocalRunner:
         self.log: RunLog | None = None
         self.branch: str | None = None
         self._start_branch: str | None = None
+        self._base_ref = "origin/main"
         self._active_root: Path | None = None
         self.isolated_worktree: Path | None = None
         self.timed_out = False
@@ -815,20 +897,165 @@ class LocalRunner:
     def fetch_main(self) -> None:
         self._git("fetch", "origin", "main")
 
-    def create_branch(self, name: str) -> str:
+    def _resolve_branch_base(self, branch: str, requested: str) -> ResolvedBase:
+        if not is_valid_branch_name(branch):
+            raise RunnerError(f"invalid base branch name: {branch!r}")
+        probe = self._git("ls-remote", "--heads", "origin", branch, check=False)
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout or "").strip()[-500:]
+            raise RunnerError(
+                f"could not check base branch {branch!r} on origin: {detail or 'git ls-remote failed'}"
+            )
+        refs = {line.split()[1] for line in probe.stdout.splitlines() if len(line.split()) >= 2}
+        if f"refs/heads/{branch}" not in refs:
+            raise RunnerError(
+                f"base branch {branch!r} not found on origin "
+                "(the parent task may have failed or not opened/pushed its branch yet)"
+            )
+        try:
+            self._git(
+                "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+            )
+        except RunnerError as exc:
+            raise RunnerError(f"could not fetch base branch {branch!r}: {exc}") from exc
+        verify = self._git(
+            "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False
+        )
+        if verify.returncode != 0:
+            raise RunnerError(
+                f"base branch {branch!r} was fetched but ref origin/{branch} is unavailable"
+            )
+        return ResolvedBase(
+            requested=requested,
+            kind="branch",
+            branch=branch,
+            ref=f"origin/{branch}",
+            note=f"base branch {branch}",
+        )
+
+    def _origin_repo_slug(self) -> str | None:
+        proc = self._git("remote", "get-url", "origin", check=False)
+        if proc.returncode != 0:
+            return None
+        url = proc.stdout.strip()
+        patterns = (
+            re.compile(r"^git@[^:]+:(.+?)(?:\.git)?$"),
+            re.compile(r"^ssh://[^/]+/(.+?)(?:\.git)?$"),
+            re.compile(r"^https?://[^/]+/(.+?)(?:\.git)?$"),
+        )
+        for pattern in patterns:
+            match = pattern.match(url)
+            if match:
+                slug = match.group(1).strip("/")
+                parts = slug.split("/")
+                if len(parts) == 2:
+                    return f"{parts[0]}/{parts[1]}"
+        return None
+
+    def _check_pr_url_repo(self, owner: str, repo: str) -> None:
+        origin = self._origin_repo_slug()
+        if origin and origin.lower() != f"{owner}/{repo}".lower():
+            raise RunnerError(
+                f"base PR URL points to {owner}/{repo}, which is not this repository's origin ({origin})"
+            )
+
+    def _resolve_pr_base(self, raw: str, number: int) -> ResolvedBase:
+        try:
+            proc = self._gh(
+                "pr", "view", str(number), "--json",
+                "headRefName,headRepository,headRepositoryOwner,isCrossRepository,state,mergedAt,baseRefName,url",
+            )
+        except RunnerError as exc:
+            raise RunnerError(f"could not resolve base PR #{number}: {exc}") from exc
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise RunnerError(f"could not parse base PR #{number} JSON") from exc
+        if not isinstance(data, dict):
+            raise RunnerError(f"base PR #{number} JSON is not an object")
+        if data.get("isCrossRepository") is True:
+            raise RunnerError(
+                f"base PR #{number} comes from a fork; only same-repository PR branches can be used as a base"
+            )
+        state = str(data.get("state") or "").upper()
+        merged = state == "MERGED" or bool(data.get("mergedAt"))
+        if merged:
+            base_branch = data.get("baseRefName")
+            if isinstance(base_branch, str) and base_branch and base_branch != "main":
+                raise RunnerError(
+                    f"base PR #{number} was merged into {base_branch!r}, not main; "
+                    "its commits are not in origin/main"
+                )
+            self.fetch_main()
+            return ResolvedBase(
+                requested=raw,
+                kind="pr",
+                ref="origin/main",
+                pr_number=number,
+                merged=True,
+                note=f"base PR #{number} is already merged; using fresh origin/main",
+            )
+        if state == "OPEN":
+            head = str(data.get("headRefName") or "").strip()
+            if not head:
+                raise RunnerError(f"base PR #{number} has no head branch")
+            resolved = self._resolve_branch_base(head, raw)
+            resolved.pr_number = number
+            resolved.note = f"base PR #{number} branch {head}"
+            return resolved
+        if state == "CLOSED":
+            raise RunnerError(
+                f"base PR #{number} is closed without being merged; cannot use it as a base"
+            )
+        raise RunnerError(f"base PR #{number} has unsupported state {state or 'unknown'}")
+
+    def resolve_base(self, raw: str) -> ResolvedBase:
+        """Resolve an explicit ``--base`` reference to a fetched git ref.
+
+        Never falls back to origin/main when the reference cannot be resolved.
+        """
+
+        ref = raw.strip()
+        if not ref:
+            raise RunnerError("base reference must not be empty")
+        url_match = _PR_URL_RE.match(ref)
+        if url_match:
+            self._check_pr_url_repo(url_match.group(1), url_match.group(2))
+            return self._resolve_pr_base(ref, int(url_match.group(3)))
+        number_match = _PR_NUMBER_RE.match(ref)
+        if number_match:
+            return self._resolve_pr_base(ref, int(number_match.group(1)))
+        if self._JOB_ID_RE.match(ref) and ".." not in ref:
+            job_path = self.job_dir / f"{ref}.json"
+            if job_path.is_file():
+                data = self.read_job(ref)
+                branch = data.get("branch")
+                if isinstance(branch, str) and branch.strip():
+                    return self._resolve_branch_base(branch.strip(), ref)
+                url = data.get("url")
+                if isinstance(url, str):
+                    url_match = _PR_URL_RE.match(url.strip())
+                    if url_match:
+                        self._check_pr_url_repo(url_match.group(1), url_match.group(2))
+                        return self._resolve_pr_base(ref, int(url_match.group(3)))
+                raise RunnerError(f"base job {ref} has no branch or PR information")
+        return self._resolve_branch_base(ref, ref)
+
+    def create_branch(self, name: str, base_ref: str = "origin/main") -> str:
         existing = self._git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False)
         if existing.returncode == 0:
             name = f"{name}-{stamp()}"
         self._start_branch = self.current_branch()
-        self._git("checkout", "-b", name, "origin/main")
+        self._git("checkout", "-b", name, base_ref)
         self.branch = name
+        self._base_ref = base_ref
         return name
 
     def has_changes(self) -> bool:
         status = self._git("status", "--porcelain").stdout.strip()
         if status:
             return True
-        ahead = self._git("rev-list", "--count", "origin/main..HEAD").stdout.strip()
+        ahead = self._git("rev-list", "--count", f"{self._base_ref}..HEAD").stdout.strip()
         try:
             return int(ahead) > 0
         except ValueError:
@@ -854,6 +1081,7 @@ class LocalRunner:
             finally:
                 self.isolated_worktree = None
                 self.branch = None
+                self._base_ref = "origin/main"
             return
         if not self.branch:
             return
@@ -862,6 +1090,7 @@ class LocalRunner:
             self._git("branch", "-D", self.branch, check=False)
         finally:
             self.branch = None
+            self._base_ref = "origin/main"
 
     def _working_tree_dirty(self) -> bool:
         proc = self._git_main("status", "--porcelain", check=False)
@@ -913,11 +1142,12 @@ class LocalRunner:
             self._git_main("worktree", "prune", check=False)
         return removed
 
-    def create_worktree(self, branch_prefix: str) -> tuple[str, Path]:
-        """Create a fresh linked worktree on a new branch from origin/main.
+    def create_worktree(self, branch_prefix: str, base_ref: str = "origin/main") -> tuple[str, Path]:
+        """Create a fresh linked worktree on a new branch from *base_ref*.
 
         The main checkout is never checked out or modified; its dirty state is
-        irrelevant to the isolated run.
+        irrelevant to the isolated run. *base_ref* defaults to ``origin/main``
+        and may be a fetched stacked parent ref such as ``origin/<branch>``.
         """
 
         self.ensure_git_repo()
@@ -932,8 +1162,9 @@ class LocalRunner:
         while path.exists():
             path = self.worktree_root / f"{slug}-{stamp()}-{counter}"
             counter += 1
-        self._git_main("worktree", "add", "-b", branch, str(path), "origin/main")
+        self._git_main("worktree", "add", "-b", branch, str(path), base_ref)
         self.branch = branch
+        self._base_ref = base_ref
         self.isolated_worktree = path
         self._active_root = path
         return branch, path
@@ -1442,7 +1673,7 @@ class LocalRunner:
 
         commit_message = result.title or default_title
         self.commit_if_needed(commit_message)
-        diff_proc = self._git("diff", "--name-only", "origin/main...HEAD", check=False)
+        diff_proc = self._git("diff", "--name-only", f"{self._base_ref}...HEAD", check=False)
         self._last_changed_files = [
             line.strip() for line in diff_proc.stdout.splitlines() if line.strip()
         ][:200]
@@ -1469,6 +1700,7 @@ class LocalRunner:
         else:
             self._git("checkout", self._start_branch or "main", check=False)
             self.branch = None
+            self._base_ref = "origin/main"
         return url
 
     # -- modes -----------------------------------------------------------
@@ -1536,7 +1768,11 @@ class LocalRunner:
                 default_title=f"Local task {today()}",
             )
 
-    def task(self, issue_number: int, *, force: bool = False) -> str | None:
+    def task(self, issue_number: int, *, force: bool = False, base: str | None = None) -> str | None:
+        if base is not None:
+            base = base.strip()
+            if not base:
+                raise RunnerError("base reference must not be empty")
         with run_lock(self.lock_path, f"task-{issue_number}"):
             log = self._open_log(f"task-{issue_number}")
             claimed = False
@@ -1555,7 +1791,7 @@ class LocalRunner:
                         f"issue #{issue_number} is not labelled '{self.approved_label}' (use --force to override)"
                     )
                 title = issue.get("title", f"issue-{issue_number}")
-                body = issue.get("body") or ""
+                raw_body = issue.get("body") or ""
                 labels_text = ", ".join(sorted(labels)) or "(none)"
                 slug = (slugify(title)[:40].strip("-") or f"issue-{issue_number}")
                 branch_prefix = f"{self.branch_prefix}issue-{issue_number}-{slug}-{today().replace('-', '')}"
@@ -1568,7 +1804,13 @@ class LocalRunner:
                         "--body", f"🤖 Local autopilot claimed this issue (branch `{branch_prefix}`) at {utc_now()}.",
                     )
 
-                branch = self.create_branch(branch_prefix)
+                issue_base, body = parse_issue_base(raw_body)
+                effective_base = base or issue_base
+                resolved_base = self.resolve_base(effective_base) if effective_base else None
+                base_ref = resolved_base.ref if resolved_base else "origin/main"
+                if resolved_base is not None:
+                    self._info(f"using stacked base {resolved_base.note} ({base_ref})")
+                branch = self.create_branch(branch_prefix, base_ref=base_ref)
                 self._info(f"created branch {branch}")
                 template = "local_research.md" if self.research_label in labels else "local_issue.md"
                 values = {
@@ -1633,21 +1875,29 @@ class LocalRunner:
 
     def worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
                  detach: bool = False, job_id: str | None = None,
-                 research: bool = False, notify: str | None = None) -> TaskOutcome:
-        """Run a task prompt in an isolated git worktree from origin/main."""
+                 research: bool = False, notify: str | None = None,
+                 base: str | None = None) -> TaskOutcome:
+        """Run a task prompt in an isolated git worktree from origin/main or --base."""
 
         if not instructions.strip():
             raise RunnerError("task prompt must not be empty")
+        if base is not None:
+            base = base.strip()
+            if not base:
+                raise RunnerError("base reference must not be empty")
         notify_mode = self._resolve_notify_mode(notify)
         if detach and job_id is None:
             return self._detach_worktree(
-                instructions, issue=issue, force=force, research=research, notify=notify_mode
+                instructions, issue=issue, force=force, research=research,
+                notify=notify_mode, base=base,
             )
-        if job_id and notify is None:
+        if job_id:
             try:
                 job_data = self.read_job(job_id)
-                if isinstance(job_data.get("notify"), str):
+                if notify is None and isinstance(job_data.get("notify"), str):
                     notify_mode = self._resolve_notify_mode(job_data["notify"])
+                if base is None and isinstance(job_data.get("base_ref"), str) and job_data["base_ref"].strip():
+                    base = job_data["base_ref"].strip()
             except RunnerError:
                 pass
         lock_mode = (
@@ -1662,11 +1912,12 @@ class LocalRunner:
                 research=research,
                 job_id=job_id,
                 notify=notify_mode,
+                base=base,
             )
 
     def _run_worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
                       research: bool = False, job_id: str | None = None,
-                      notify: str | None = None) -> TaskOutcome:
+                      notify: str | None = None, base: str | None = None) -> TaskOutcome:
         mode = (
             f"worktree-issue-{issue}" if issue is not None
             else ("worktree-research" if research else "worktree")
@@ -1700,6 +1951,8 @@ class LocalRunner:
         previous_active = self._active_root
         previous_worktree = self.isolated_worktree
         previous_branch = self.branch
+        previous_base_ref = self._base_ref
+        effective_base: str | None = base
         claimed = False
         opened_pr = False
         keep_worktree = False
@@ -1723,7 +1976,7 @@ class LocalRunner:
             self.ensure_git_repo()
             if self._working_tree_dirty():
                 self._info(
-                    "main working tree is dirty; isolated worktree task continues from origin/main "
+                    "main working tree is dirty; isolated worktree task continues "
                     "without touching it"
                 )
             self.fetch_main()
@@ -1774,7 +2027,15 @@ class LocalRunner:
                     "--body", f"🤖 Local autopilot claimed this issue (worktree branch `{branch_prefix}`) at {utc_now()}.",
                 )
 
-            branch_name, worktree_path = self.create_worktree(branch_prefix)
+            issue_base: str | None = None
+            if issue is not None:
+                issue_base, body = parse_issue_base(body)
+            effective_base = base or issue_base
+            resolved_base = self.resolve_base(effective_base) if effective_base else None
+            base_ref = resolved_base.ref if resolved_base else "origin/main"
+            if resolved_base is not None:
+                self._info(f"using stacked base {resolved_base.note} ({base_ref})")
+            branch_name, worktree_path = self.create_worktree(branch_prefix, base_ref=base_ref)
             self._info(f"created isolated worktree {worktree_path} on branch {branch_name}")
             self._notify_phase(
                 notifier,
@@ -1921,6 +2182,7 @@ class LocalRunner:
             self._active_root = previous_active
             self.isolated_worktree = previous_worktree
             self.branch = previous_branch
+            self._base_ref = previous_base_ref
             if claimed and not self.dry_run and not opened_pr:
                 with contextlib.suppress(RunnerError):
                     self._gh("issue", "edit", str(issue), "--remove-label", self.wip_label)
@@ -1984,6 +2246,8 @@ class LocalRunner:
                 }
                 if self.session_id:
                     final_updates["session_id"] = self.session_id
+                if effective_base:
+                    final_updates["base_ref"] = effective_base
                 self._update_job(job_id, **final_updates)
                 self._append_job_event(
                     job_id,
@@ -2018,19 +2282,20 @@ class LocalRunner:
 
     def _detach_worktree(self, instructions: str, *, issue: int | None = None,
                          force: bool = False, research: bool = False,
-                         notify: str = DEFAULT_NOTIFY_MODE) -> TaskOutcome:
+                         notify: str = DEFAULT_NOTIFY_MODE,
+                         base: str | None = None) -> TaskOutcome:
         slug = (slugify(instructions)[:24].strip("-") or "task")
         job_id = f"{stamp()}-{slug}"
-        base = job_id
+        base_job_id = job_id
         counter = 1
         while self._job_path(job_id).exists():
-            job_id = f"{base}-{counter}"
+            job_id = f"{base_job_id}-{counter}"
             counter += 1
         job_log = self.job_dir / f"{job_id}.log"
         events_path = self._events_path(job_id)
         now_iso = utc_now()
         self.job_dir.mkdir(parents=True, exist_ok=True)
-        self._write_job(job_id, {
+        job_record: dict[str, Any] = {
             "job_id": job_id,
             "kind": "worktree",
             "status": "queued",
@@ -2045,7 +2310,10 @@ class LocalRunner:
             "repo": str(self.repo),
             "instructions": instructions[:200],
             "log": str(job_log),
-        })
+        }
+        if base:
+            job_record["base_ref"] = base
+        self._write_job(job_id, job_record)
         self._append_job_event(
             job_id,
             {"phase": "queued", "status": "queued", "elapsed_seconds": 0.0, "detail": "background job queued"},
@@ -2068,6 +2336,8 @@ class LocalRunner:
             argv.append("--force")
         if research:
             argv.append("--research")
+        if base:
+            argv += ["--base", base]
         argv += ["--notify", notify]
         argv.append(instructions)
         env = os.environ.copy()
@@ -2098,11 +2368,16 @@ class LocalRunner:
 
     def dispatch(self, instructions: str, *, route: str | None = None, title: str | None = None,
                  research: bool = False, detach: bool = False, issue: int | None = None,
-                 force: bool = False, notify: str | None = None) -> TaskOutcome:
+                 force: bool = False, notify: str | None = None,
+                 base: str | None = None) -> TaskOutcome:
         """Route a formal task: local isolated worktree or auto-created GitHub issue."""
 
         if not instructions.strip():
             raise RunnerError("task prompt must not be empty")
+        if base is not None:
+            base = base.strip()
+            if not base:
+                raise RunnerError("base reference must not be empty")
         selected = (route or self.dispatch_route or "local").strip().lower()
         notify_mode = self._resolve_notify_mode(notify)
         if selected in ("local", "worktree", "isolated"):
@@ -2113,18 +2388,22 @@ class LocalRunner:
                 detach=detach,
                 research=research,
                 notify=notify_mode,
+                base=base,
             )
         if selected in ("queue", "github", "github-local", "local-queue"):
             if issue is not None:
                 raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
             return self._dispatch_issue(
-                instructions, route="queue", title=title, research=research, notify=notify_mode
+                instructions, route="queue", title=title, research=research,
+                notify=notify_mode, base=base,
             )
         if selected in ("cloud", "repo-assist"):
             if issue is not None:
                 raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
             if research:
                 raise RunnerError("research tasks belong to the local queue route (use --route queue)")
+            if base:
+                raise RunnerError("--base is only supported for the local and queue routes")
             return self._dispatch_issue(
                 instructions, route="cloud", title=title, research=False, notify=notify_mode
             )
@@ -2139,17 +2418,20 @@ class LocalRunner:
         return first or f"Autopilot task {today()}"
 
     def _dispatch_issue(self, instructions: str, *, route: str, title: str | None,
-                        research: bool, notify: str | None = None) -> TaskOutcome:
+                        research: bool, notify: str | None = None,
+                        base: str | None = None) -> TaskOutcome:
         if not self.auto_issue:
             raise RunnerError("automatic GitHub issue creation is disabled (dispatch.auto_issue=false)")
         self.ensure_git_repo()
         notify_mode = self._resolve_notify_mode(notify)
+        metadata = encode_issue_metadata({"base": base}) if base else ""
         body = self.render_prompt(
             "dispatch_issue.md",
             route=route,
             repo=str(self.repo),
             instructions=instructions,
             date=today(),
+            base_metadata=metadata,
         )
         issue_title = self._dispatch_title(instructions, title)
         proc = self._gh("issue", "create", "--title", issue_title, "--body", body)
@@ -2173,6 +2455,8 @@ class LocalRunner:
             except RunnerError as exc:
                 raise RunnerError(f"created issue {url} but could not apply labels: {exc}") from exc
         message = f"created issue #{number} with labels {', '.join(labels)}"
+        if base:
+            message += f" (stacked base: {base})"
         self._info(message)
         if notify_mode != "off":
             try:
@@ -2392,16 +2676,24 @@ def build_parser() -> argparse.ArgumentParser:
     task = sub.add_parser("task", help="implement a specific GitHub issue")
     task.add_argument("issue", type=int)
     task.add_argument("--force", action="store_true", help="allow issues without the approved label")
+    task.add_argument(
+        "--base", default=None,
+        help="stack on a base ref (PR number/#N/URL, branch, or detached job id) instead of origin/main",
+    )
     research = sub.add_parser("research", help="run a research question and open a report PR")
     research.add_argument("question")
     prompt = sub.add_parser("prompt", help="run an arbitrary long task prompt")
     prompt.add_argument("instructions")
-    worktree = sub.add_parser("worktree", help="run a task in an isolated git worktree from origin/main")
+    worktree = sub.add_parser("worktree", help="run a task in an isolated git worktree from origin/main or --base")
     worktree.add_argument("instructions")
     worktree.add_argument("--issue", type=int, default=None, help="attach a GitHub issue (claim local-wip, Closes #N)")
     worktree.add_argument("--force", action="store_true", help="allow issues without the approved label")
     worktree.add_argument("--research", action="store_true", help="run the research prompt template")
     worktree.add_argument("--detach", action="store_true", help="run in the background and return a job id")
+    worktree.add_argument(
+        "--base", default=None,
+        help="stack on a base ref (PR number/#N/URL, branch, or detached job id) instead of origin/main",
+    )
     worktree.add_argument(
         "--notify",
         choices=list(NOTIFY_MODES),
@@ -2420,6 +2712,11 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--detach", action="store_true", help="run a local worktree task in the background")
     dispatch.add_argument("--issue", type=int, default=None, help="attach a GitHub issue for the local route")
     dispatch.add_argument("--force", action="store_true", help="allow issues without the approved label")
+    dispatch.add_argument(
+        "--base", default=None,
+        help="stack on a base ref (PR number/#N/URL, branch, or detached job id) instead of origin/main; "
+             "queue route persists it in the issue",
+    )
     dispatch.add_argument(
         "--notify",
         choices=list(NOTIFY_MODES),
@@ -2485,7 +2782,7 @@ def main(argv: list[str] | None = None) -> int:
             url = runner.cycle()
             print(f"result: {url or 'no PR'}")
         elif args.command == "task":
-            url = runner.task(args.issue, force=args.force)
+            url = runner.task(args.issue, force=args.force, base=args.base)
             print(f"result: {url or 'no PR'}")
         elif args.command == "research":
             url = runner.research(args.question)
@@ -2502,6 +2799,7 @@ def main(argv: list[str] | None = None) -> int:
                 job_id=args.job_id,
                 research=args.research,
                 notify=args.notify,
+                base=args.base,
             )
             _print_outcome(outcome)
         elif args.command == "dispatch":
@@ -2514,6 +2812,7 @@ def main(argv: list[str] | None = None) -> int:
                 issue=args.issue,
                 force=args.force,
                 notify=args.notify,
+                base=args.base,
             )
             _print_outcome(outcome)
         elif args.command == "job":
