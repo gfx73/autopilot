@@ -12,6 +12,7 @@ from autopilot_lane.config import ConfigError, load_config, template_variables
 from autopilot_lane.local_runner import LocalRunner
 
 ROOT = Path(__file__).resolve().parents[1]
+FRAMEWORK_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
 CONSUMER_CONFIG = {
     "version": 1,
@@ -108,7 +109,7 @@ class VendorAndSyncTests(SyncTestBase):
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["repo"], "example/autopilot")
         self.assertEqual(lock["framework"]["commit"], head)
-        self.assertEqual(lock["framework"]["version"], "0.2.1")
+        self.assertEqual(lock["framework"]["version"], FRAMEWORK_VERSION)
         self.assertEqual(lock["framework"]["vendored_at"], "autopilot")
         self.assertEqual(lock["framework"]["tree_sha256"], sync_mod.tree_sha256(self.consumer / "autopilot"))
 
@@ -154,8 +155,11 @@ class VendorAndSyncTests(SyncTestBase):
 
         agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
         self.assertTrue(agent.startswith("---\n# DO NOT EDIT:"))
+        self.assertEqual(agent.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
+        self.assertNotIn(head[:12], agent.splitlines()[1])
+        self.assertNotIn(FRAMEWORK_VERSION, agent.splitlines()[1])
         self.assertIn("Demo Project", agent)
-        self.assertIn(f"example/autopilot@{head[:12]}", agent)
+        self.assertNotIn(f"example/autopilot@{head[:12]}", agent)
         self.assertNotIn("{{PROTECTED_PATHS_DENY}}", agent)
         self.assertIn('resource: "autopilot/**"', agent)
         self.assertIn('resource: "docs/VISION.md"', agent)
@@ -167,6 +171,7 @@ class VendorAndSyncTests(SyncTestBase):
 
         prompt = (self.consumer / "prompts" / "local_cycle.md").read_text(encoding="utf-8")
         self.assertTrue(prompt.startswith("<!-- DO NOT EDIT:"))
+        self.assertTrue(prompt.startswith("<!-- " + sync_mod.GENERATED_HEADER + " -->"))
         self.assertIn("Demo Project", prompt)
         self.assertIn("`scripts/autopilot check`", prompt)
         self.assertIn("`make test`", prompt)
@@ -199,6 +204,7 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn("<!-- DO NOT EDIT:", launchd)
 
         setup_labels = (self.consumer / "scripts" / "setup-labels.sh").read_text(encoding="utf-8")
+        self.assertEqual(setup_labels.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
         self.assertIn("create autopilot-upstream", setup_labels)
         self.assertTrue(os.access(self.consumer / "scripts" / "autopilot", os.X_OK))
 
@@ -349,7 +355,7 @@ class DriftDetectionTests(SyncTestBase):
 
 
 class UpdateTests(SyncTestBase):
-    def add_new_framework_feature(self, version: str = "0.3.0") -> str:
+    def add_new_framework_feature(self, version: str = "0.4.0") -> str:
         """Simulate an upstream update with a new template variable and file."""
 
         (self.upstream / "VERSION").write_text(version + "\n", encoding="utf-8")
@@ -368,16 +374,20 @@ class UpdateTests(SyncTestBase):
         old_lock = self.read_lock()
         old_agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
 
-        (self.upstream / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+        (self.upstream / "VERSION").write_text("0.4.0\n", encoding="utf-8")
         template = self.upstream / "agents" / "autopilot.md"
         template.write_text(template.read_text(encoding="utf-8") + "\n- New upstream rule.\n", encoding="utf-8")
-        new_head = commit_all(self.upstream, "bump to 0.3.0")
+        new_head = commit_all(self.upstream, "bump to 0.4.0")
 
         code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream, dry_run=True)
         self.assertEqual(code, 0, out)
         self.assertIn("dry-run", out)
-        self.assertIn("0.3.0", out)
-        self.assertEqual((self.consumer / "autopilot" / "VERSION").read_text(encoding="utf-8").strip(), "0.2.1")
+        self.assertIn("0.4.0", out)
+        self.assertIn(
+            f"https://github.com/example/autopilot/compare/{old_lock['framework']['commit']}...{new_head}", out
+        )
+        self.assertIn("vendored files changed:", out)
+        self.assertEqual((self.consumer / "autopilot" / "VERSION").read_text(encoding="utf-8").strip(), FRAMEWORK_VERSION)
         self.assertEqual(self.read_lock()["framework"]["commit"], old_lock["framework"]["commit"])
         self.assertEqual((self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8"), old_agent)
 
@@ -385,18 +395,22 @@ class UpdateTests(SyncTestBase):
         self.assertEqual(code, 0, out)
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["commit"], new_head)
-        self.assertEqual(lock["framework"]["version"], "0.3.0")
+        self.assertEqual(lock["framework"]["version"], "0.4.0")
+        self.assertIn("generated files changed: 1", out)
+        self.assertIn("updated: .opencode/agents/autopilot.md", out)
         agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
         self.assertIn("New upstream rule.", agent)
-        self.assertIn(f"example/autopilot@{new_head[:12]}", agent)
-        self.assertIn("v0.3.0", agent)
+        self.assertEqual(agent.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
+        self.assertNotIn(f"example/autopilot@{new_head[:12]}", agent)
+        self.assertNotIn("v0.4.0", agent)
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 0, out)
 
     def test_update_remote_resolves_commit_and_clones_with_gh(self) -> None:
         self.bootstrap()
-        (self.upstream / "VERSION").write_text("0.4.0\n", encoding="utf-8")
-        new_head = commit_all(self.upstream, "bump to 0.4.0")
+        old_head = self.read_lock()["framework"]["commit"]
+        (self.upstream / "VERSION").write_text("0.5.0\n", encoding="utf-8")
+        new_head = commit_all(self.upstream, "bump to 0.5.0")
 
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
@@ -424,19 +438,25 @@ class UpdateTests(SyncTestBase):
             code, out = run_capture(sync_mod.update_repo, self.consumer, upstream="example/autopilot", ref="main")
         self.assertEqual(code, 0, out)
         self.assertIn("example/autopilot@" + new_head[:12], out)
+        self.assertIn(f"compare: https://github.com/example/autopilot/compare/{old_head}...{new_head}", out)
+        self.assertIn("vendored files changed: 1", out)
+        self.assertIn("generated files changed: 0", out)
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["commit"], new_head)
-        self.assertEqual(lock["framework"]["version"], "0.4.0")
+        self.assertEqual(lock["framework"]["version"], "0.5.0")
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 0, out)
 
     def test_update_with_no_sync_leaves_generated_files_stale(self) -> None:
         self.bootstrap()
-        (self.upstream / "VERSION").write_text("0.3.0\n", encoding="utf-8")
-        commit_all(self.upstream, "bump to 0.3.0")
+        (self.upstream / "VERSION").write_text("0.4.0\n", encoding="utf-8")
+        template = self.upstream / "agents" / "autopilot.md"
+        template.write_text(template.read_text(encoding="utf-8") + "\n- No-sync rule.\n", encoding="utf-8")
+        commit_all(self.upstream, "bump to 0.4.0 and edit template")
         code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream, no_sync=True)
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.read_lock()["framework"]["version"], "0.3.0")
+        self.assertIn("generated files changed: pending sync (--no-sync)", out)
+        self.assertEqual(self.read_lock()["framework"]["version"], "0.4.0")
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 1)
         run_capture(sync_mod.sync_repo, self.consumer)
@@ -470,8 +490,9 @@ class UpdateTests(SyncTestBase):
 
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["commit"], new_head)
-        self.assertEqual(lock["framework"]["version"], "0.3.0")
+        self.assertEqual(lock["framework"]["version"], "0.4.0")
         self.assertIn("scripts/new-helper.sh", lock["generated"])
+        self.assertIn("generated files changed: 1", out)
 
         # Fresh consumer CLI uses the newly vendored framework for check too.
         proc = self.run_consumer_cli("check")
@@ -486,7 +507,7 @@ class UpdateTests(SyncTestBase):
         self.assertEqual(code, 0, out)
         self.assertIn("skipping sync (--no-sync)", out)
         self.assertEqual(self.read_lock()["framework"]["commit"], new_head)
-        self.assertEqual(self.read_lock()["framework"]["version"], "0.3.0")
+        self.assertEqual(self.read_lock()["framework"]["version"], "0.4.0")
         self.assertFalse((self.consumer / "scripts" / "new-helper.sh").exists())
 
         proc = self.run_consumer_cli("check")
@@ -504,7 +525,7 @@ class UpdateTests(SyncTestBase):
 
     def test_update_sync_failure_reports_recovery_guidance(self) -> None:
         self.bootstrap()
-        (self.upstream / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+        (self.upstream / "VERSION").write_text("0.4.0\n", encoding="utf-8")
         bad = self.upstream / "templates" / "scripts" / "bad-new.sh"
         bad.write_text('#!/bin/sh\necho "{{UNDEFINED_UPSTREAM_VARIABLE}}"\n', encoding="utf-8")
         new_head = commit_all(self.upstream, "add template with unknown variable")
@@ -550,6 +571,91 @@ class UpdateTests(SyncTestBase):
         self.assertIn("updated: prompts/local_task.md", out)
         self.assertTrue(missing.is_file())
 
+    def test_generated_headers_are_static_and_contain_no_commit_or_version(self) -> None:
+        self.bootstrap()
+        head = self.read_lock()["framework"]["commit"]
+        header = sync_mod.GENERATED_HEADER
+        self.assertNotIn(head[:12], header)
+        self.assertNotIn(FRAMEWORK_VERSION, header)
+        self.assertNotIn("@", header)
+
+        samples = {
+            ".opencode/agents/autopilot.md": "# " + header,
+            "prompts/local_cycle.md": "<!-- " + header + " -->",
+            "scripts/autopilot": "# " + header,
+            "ops/launchd/com.demo-project.queue.plist.template": "<!-- " + header + " -->",
+            ".github/ISSUE_TEMPLATE/autopilot-upstream.md": "<!-- " + header + " -->",
+        }
+        for rel, expected_marker in samples.items():
+            text = (self.consumer / rel).read_text(encoding="utf-8")
+            self.assertIn(expected_marker, text, rel)
+            self.assertNotIn(head[:12], text, rel)
+            self.assertNotIn(FRAMEWORK_VERSION, text, rel)
+
+        workflow = (self.consumer / ".github" / "workflows" / "repo-assist.md").read_text(encoding="utf-8")
+        workflow_header = workflow.splitlines()[1]
+        self.assertNotIn(head[:12], workflow_header)
+        self.assertNotIn(FRAMEWORK_VERSION, workflow_header)
+        self.assertEqual(workflow_header, "# " + sync_mod.WORKFLOW_HEADER)
+
+    def test_version_only_bump_does_not_churn_generated_files(self) -> None:
+        self.bootstrap()
+        old_lock = self.read_lock()
+        old_head = old_lock["framework"]["commit"]
+        generated_before = {
+            rel: (self.consumer / rel).read_text(encoding="utf-8") for rel in old_lock["generated"]
+        }
+        (self.upstream / "VERSION").write_text("0.4.0\n", encoding="utf-8")
+        new_head = commit_all(self.upstream, "bump version only")
+
+        code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream)
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 updated", out)
+        self.assertIn("generated files changed: 0", out)
+        self.assertIn(f"compare: https://github.com/example/autopilot/compare/{old_head}...{new_head}", out)
+        self.assertIn("vendored files changed: 1 (0 added, 1 changed, 0 removed)", out)
+
+        lock = self.read_lock()
+        self.assertEqual(lock["framework"]["version"], "0.4.0")
+        self.assertEqual(lock["framework"]["commit"], new_head)
+        self.assertNotEqual(lock["framework"]["tree_sha256"], old_lock["framework"]["tree_sha256"])
+        # Only the framework pin changed; generated content and hashes are identical.
+        self.assertEqual(lock["generated"], old_lock["generated"])
+        for rel, content in generated_before.items():
+            self.assertEqual((self.consumer / rel).read_text(encoding="utf-8"), content, rel)
+
+        code, out = run_capture(sync_mod.sync_repo, self.consumer)
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 updated", out)
+        code, out = run_capture(sync_mod.check_repo, self.consumer)
+        self.assertEqual(code, 0, out)
+
+    def test_compare_url_requires_known_distinct_commits(self) -> None:
+        old = "a" * 40
+        new = "b" * 40
+        self.assertEqual(
+            sync_mod._compare_url("example/autopilot", old, new),
+            f"https://github.com/example/autopilot/compare/{old}...{new}",
+        )
+        self.assertIsNone(sync_mod._compare_url("example/autopilot", "", new))
+        self.assertIsNone(sync_mod._compare_url("example/autopilot", old, "unknown"))
+        self.assertIsNone(sync_mod._compare_url("example/autopilot", old, old))
+        self.assertIsNone(sync_mod._compare_url("not-a-repo", old, new))
+
+    def test_update_summary_caps_changed_paths(self) -> None:
+        self.bootstrap()
+        for index in range(15):
+            helper = self.upstream / "templates" / "scripts" / f"extra-{index:02d}.sh"
+            helper.write_text("#!/bin/sh\necho extra\n", encoding="utf-8")
+        commit_all(self.upstream, "add many helper templates")
+
+        code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream)
+        self.assertEqual(code, 0, out)
+        # 15 vendored + 15 generated changes; the summary lists only the first 10.
+        self.assertIn("generated files changed: 15", out)
+        self.assertIn("changes (showing 10 of 30):", out)
+        self.assertIn("... and 20 more", out)
+
 
 class SelfHostedFrameworkTests(unittest.TestCase):
     def test_framework_repo_syncs_and_checks_without_lock_or_prompt_rewrite(self) -> None:
@@ -572,7 +678,10 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             self.assertEqual(code, 0, out)
             code, out = run_capture(sync_mod.check_repo, fw)
             self.assertEqual(code, 0, out)
-            self.assertIn("# extra label soon", (fw / "scripts" / "setup-labels.sh").read_text(encoding="utf-8"))
+            setup_labels = (fw / "scripts" / "setup-labels.sh").read_text(encoding="utf-8")
+            self.assertIn("# extra label soon", setup_labels)
+            self.assertEqual(setup_labels.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
+            self.assertNotIn(FRAMEWORK_VERSION, setup_labels.splitlines()[1])
             # prompts/ is the template source in the framework repo; no header is injected.
             self.assertEqual((fw / "prompts" / "local_cycle.md").read_text(encoding="utf-8"), prompt_before)
             self.assertFalse(prompt_before.startswith("<!-- DO NOT EDIT"))

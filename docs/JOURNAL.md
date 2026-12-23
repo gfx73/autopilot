@@ -3,6 +3,32 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Static generated headers and reviewable update summaries
+
+- Generated non-workflow files now use a static `DO NOT EDIT` marker
+  (`GENERATED_HEADER`) with no upstream commit SHA or framework version; the
+  exact pin stays in `autopilot.lock.json`, and workflow `.md` headers remain
+  static as before. Version-only/framework-commit bumps now leave generated
+  file content and lock `generated` hashes unchanged, shrinking consumer
+  update PRs; regenerated the framework's own root generated files via
+  `scripts/autopilot sync`. `FRAMEWORK_VERSION` remains available as a template
+  variable for templates that explicitly need it.
+- `scripts/autopilot update` now prints a concise `update summary:` with the
+  upstream repo old→new commit/version, a GitHub compare URL
+  (`https://github.com/<repo>/compare/<old>...<new>`) when both commits are
+  known, vendored vs generated changed-file counts (added/changed/removed), and
+  a capped list of changed paths; the raw `git status --short` dump is also
+  capped. `--dry-run` prints the same summary fields for vendored changes.
+  Existing output lines (`updated framework:`, sync lines, `next steps`, etc.)
+  remain compatible.
+- Tests: updated sync/update/self-hosted assertions for static headers and added
+  regressions for static markers (no commit/version), version-only updates not
+  churning generated files/hashes, update summary compare URL/counts/capped
+  path list, and no-sync staleness via a template change. Docs
+  (`AUTOPILOT.md`, `FRAMEWORK.md`, `README.md`, `HYPOTHESES.md`) updated;
+  VERSION bumped to 0.3.0. Consumers already pinned to 0.2.x will see a
+  one-time generated header refresh when they update to this commit.
+
 ## 2026-12-23 — Telegram progress notifications for local jobs
 
 - Added `src/autopilot_lane/notifications.py` (stdlib only): one editable

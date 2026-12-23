@@ -61,6 +61,9 @@ Framework-owned — **never hand-edit in a project**:
   `.github/workflows/repo-assist.lock.yml`, `.github/workflows/shared/opencode.md`,
   `.github/aw/actions-lock.json`, `.github/ISSUE_TEMPLATE/autopilot-upstream.md`,
   `.opencode/agents/*.md`, `prompts/*.md`, `scripts/*`, `ops/launchd/*.plist.template`.
+  Their `DO NOT EDIT` markers are static (no upstream commit/version; the pin is
+  in `autopilot.lock.json`), so version-only/commit-only updates do not change
+  generated files whose content is unchanged.
 - `.github/workflows/` is maintained by the owner/upstream; agents never edit
   workflows or lock files.
 
@@ -109,7 +112,9 @@ Framework improvements must not live only in a project.
    (latest `main` or `--ref <sha/tag>`) vendors the new commit, updates
    `autopilot.lock.json`, regenerates root files with the newly vendored
    framework code in a fresh process (so new template variables/files work in
-   one command), and prints the diff/next steps. If sync fails after `autopilot/`
+   one command), and prints a concise summary (upstream repo old→new commit,
+   GitHub compare URL when both commits are known, vendored/generated change
+   counts, and a capped changed-path list) plus next steps. If sync fails after `autopilot/`
    and the lock were replaced, the error states how to recover: fix the cause
    and run `scripts/autopilot sync`, or restore both from git and re-run
    `update`. Review, run `scripts/autopilot check` + project tests +

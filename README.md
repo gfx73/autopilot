@@ -68,12 +68,13 @@ A consumer project commits:
 - `autopilot.lock.json` — pinned upstream commit/version + vendored tree hash +
   hashes of every generated file;
 - the generated root files (workflows, agents, prompts, scripts, launchd
-  templates, issue template) marked `DO NOT EDIT`;
+  templates, issue template) marked `DO NOT EDIT` with a static marker (no
+  upstream commit/version; the pin lives in `autopilot.lock.json`);
 - project-owned overlay: `AGENTS.md`, `opencode.jsonc`, `docs/*`, product code.
 
 ```bash
 # one-time / update: vendor or refresh from the upstream (gh auth required)
-scripts/autopilot update                      # latest upstream main
+scripts/autopilot update                      # latest upstream main; prints a review summary
 scripts/autopilot update --dry-run            # preview changes
 scripts/autopilot update --ref v0.2.0         # pin a tag/branch/commit
 
