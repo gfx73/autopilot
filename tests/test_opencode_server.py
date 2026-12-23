@@ -11,7 +11,6 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from autopilot_lane.job_events import JOURNAL_SCHEMA, read_events
 from autopilot_lane.local_runner import LocalRunner, encode_issue_metadata, main
 from autopilot_lane.opencode_server import (
     DEFAULT_SERVER_URL,
@@ -1697,13 +1696,13 @@ class RunnerServerIntegrationTests(unittest.TestCase):
             **extra,
         }
 
-    def test_server_full_streaming_job_state_report_and_raw_log(self) -> None:
+    def test_server_full_streaming_and_raw_log(self) -> None:
         client = FakeServerClient(events=server_events(), secrets=("SECRET_VALUE",))
         runner = self.make_runner(client)
         with mock.patch.dict(os.environ, self.env(), clear=False), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree("Implement widget tests", job_id="server-job-1", notify="full")
+            outcome = runner.worktree("Implement widget tests")
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(outcome.url, "https://example.test/pull/77")
         self.assertEqual(outcome.session_id, "ses_fake_123")
@@ -1713,165 +1712,39 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         self.assertTrue(client.created["directory"].endswith("autopilot/worktrees/" + Path(client.created["directory"]).name))
         self.assertNotEqual(Path(client.created["directory"]).resolve(), self.repo.resolve())
         self.assertEqual(client.permissions, [("ses_fake_123", "perm_1", "once")])
-
-        job = runner.job_status("server-job-1")
-        self.assertEqual(job["schema"], JOURNAL_SCHEMA)
-        self.assertEqual(job["status"], "changed")
-        self.assertEqual(job["phase"], "pr_opened")
-        self.assertEqual(job["session_id"], "ses_fake_123")
-        self.assertEqual(job["url"], "https://example.test/pull/77")
-        self.assertEqual(job["last_action"], "text: Final answer text")
-        self.assertEqual(job["final_answer"], "Final answer text")
-        self.assertTrue(job["journal_final_written"])
-        self.assertNotIn("notify_finalized", job)
-        report_path = Path(job["report"])
-        self.assertTrue(report_path.is_file())
-        report = report_path.read_text(encoding="utf-8")
-        self.assertIn("# Autopilot job server-job-1", report)
-        self.assertIn("**Session:** ses_fake_123", report)
-        self.assertIn("## Phase timeline", report)
-        self.assertIn("📖 read path/widget.py", report)
-        self.assertIn("🖥 shell: pytest -k token=[redacted]", report)
-        self.assertIn("## Tests / checks", report)
-        self.assertIn("`pytest -k token=[redacted]`", report)
-        self.assertIn("tests/test_widget_extra.py", report)
-        self.assertIn("## Subagents", report)
-        self.assertIn("https://example.test/pull/77", report)
-        run_log = Path(job["run_log"]).read_text(encoding="utf-8")
+        self.assertFalse((self.repo / ".autopilot" / "jobs").exists())
+        run_log = Path(outcome.log).read_text(encoding="utf-8")
         self.assertIn("session: ses_fake_123", run_log)
         self.assertIn('"type": "session.text.delta"', run_log)
         self.assertIn('"type": "session.execution.succeeded"', run_log)
-
-        events = read_events(Path(job["events_file"]))
-        self.assertEqual([event["seq"] for event in events], list(range(1, len(events) + 1)))
-        for event in events:
-            self.assertEqual(event["schema"], JOURNAL_SCHEMA)
-            self.assertEqual(event["job_id"], "server-job-1")
-            self.assertEqual(event["id"], f"server-job-1:{event['seq']}")
-            self.assertIn("data", event)
-        kinds = [event["kind"] for event in events]
-        for kind in ("phase", "block_start", "block_delta", "block_end", "tool", "step", "final"):
-            self.assertIn(kind, kinds)
-        reasoning_events = [
-            event for event in events
-            if event["kind"] == "block_end" and event["data"].get("block_kind") == "reasoning"
-        ]
-        self.assertTrue(reasoning_events)
-        self.assertIn("SECRET_REASONING <x> token=[redacted]", reasoning_events[-1]["data"]["text"])
-        self.assertIn("block_start", kinds)
-        text_events = [
-            event for event in events
-            if event["kind"] == "block_end" and event["data"].get("block_kind") == "text"
-        ]
-        self.assertEqual(text_events[-1]["data"]["text"], "Final answer text")
-        tool_events = [event for event in events if event["kind"] == "tool"]
-        self.assertTrue(any("📖 read path/widget.py" in event["data"]["line"] for event in tool_events))
-        self.assertTrue(any(event["data"].get("state") == "completed" for event in tool_events))
-        finals = [event for event in events if event["kind"] == "final"]
-        self.assertEqual(len(finals), 1)
-        self.assertEqual(finals[0]["seq"], job["final_seq"])
-        final_data = finals[0]["data"]
-        self.assertEqual(final_data["status"], "changed")
-        self.assertEqual(final_data["phase"], "pr_opened")
-        self.assertEqual(final_data["answer"], "Final answer text")
-        self.assertEqual(final_data["summary"], "Added widget and tests.")
-        self.assertEqual(final_data["url"], "https://example.test/pull/77")
-        self.assertEqual(final_data["report"], str(report_path))
-        self.assertEqual(final_data["session_id"], "ses_fake_123")
-
-        serialized = json.dumps(events)
-        for secret in (
-            "SECRET_FILE_CONTENT_OUTPUT",
-            "SECRET_CMD_TOKEN",
-            "SECRET_TOOL_OUTPUT",
-            "SECRET_VALUE",
-            "/very/secret/path",
-        ):
-            self.assertNotIn(secret, serialized)
-            self.assertNotIn(secret, report)
-        self.assertNotIn("SECRET_VALUE", json.dumps(job))
+        self.assertIn("opened draft PR: https://example.test/pull/77", run_log)
         self.assertNotIn("SECRET_VALUE", run_log)
+        self.assertNotIn("123456789:", run_log)
+        self.assertNotIn("SECRET_VALUE", json.dumps(outcome.__dict__))
 
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            code = main([
-                "--repo", str(self.repo),
-                "--gh-bin", str(self.fake_gh),
-                "job", "server-job-1",
-            ])
-        self.assertEqual(code, 0)
-        output = stdout.getvalue()
-        self.assertIn("session: ses_fake_123", output)
-        self.assertIn(f"report: {report_path}", output)
-        self.assertIn("phase: pr_opened", output)
-        self.assertNotIn("telegram", output.lower())
-
-    def test_server_notify_presets_persist_but_journal_is_mode_independent(self) -> None:
-        for mode in ("compact", "slim", "off"):
-            with self.subTest(mode=mode):
-                client = FakeServerClient(events=server_events())
-                runner = self.make_runner(client)
-                job_id = f"server-{mode}-job"
-                with mock.patch.dict(os.environ, self.env(), clear=False), \
-                        mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    outcome = runner.worktree("Implement widget tests", job_id=job_id, notify=mode)
-                self.assertEqual(outcome.status, "changed")
-                job = runner.job_status(job_id)
-                self.assertEqual(job["notify"], mode)
-                self.assertEqual(job["session_id"], "ses_fake_123")
-                self.assertEqual(job["final_answer"], "Final answer text")
-                self.assertTrue(job["journal_final_written"])
-                self.assertTrue(Path(job["report"]).is_file())
-                events = read_events(Path(job["events_file"]))
-                kinds = [event["kind"] for event in events]
-                self.assertIn("block_start", kinds)
-                self.assertIn("tool", kinds)
-                finals = [event for event in events if event["kind"] == "final"]
-                self.assertEqual(len(finals), 1)
-                self.assertEqual(finals[0]["data"]["answer"], "Final answer text")
-                self.assertEqual(finals[0]["data"]["status"], "changed")
-
-    def test_server_timeout_interrupts_and_writes_timeout_final(self) -> None:
+    def test_server_timeout_interrupts_and_keeps_worktree(self) -> None:
         client = FakeServerClient(hang=True)
         runner = self.make_runner(client, timeout_minutes=0.002)
         with mock.patch.dict(os.environ, self.env(), clear=False), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree("Hanging server task", job_id="server-timeout-job", notify="full")
+            outcome = runner.worktree("Hanging server task")
         self.assertEqual(outcome.status, "timeout")
         self.assertTrue(client.interrupted)
         self.assertTrue(Path(outcome.worktree).is_dir())
-        job = runner.job_status("server-timeout-job")
-        self.assertEqual(job["status"], "timeout")
-        self.assertEqual(job["phase"], "timeout")
-        self.assertEqual(job["session_id"], "ses_fake_123")
-        self.assertTrue(Path(job["report"]).is_file())
-        events = read_events(Path(job["events_file"]))
-        finals = [event for event in events if event["kind"] == "final"]
-        self.assertEqual(len(finals), 1)
-        self.assertEqual(finals[0]["data"]["status"], "timeout")
-        self.assertIn("timed out", finals[0]["data"]["error"])
+        self.assertEqual(outcome.session_id, "ses_fake_123")
 
-    def test_server_failure_records_sanitized_error_final(self) -> None:
+    def test_server_failure_records_sanitized_log(self) -> None:
         client = FakeServerClient(events=server_events(fail=True))
         runner = self.make_runner(client)
         with mock.patch.dict(os.environ, self.env(), clear=False), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree("Failing server task", job_id="server-fail-job", notify="full")
+            outcome = runner.worktree("Failing server task")
         self.assertEqual(outcome.status, "failed")
-        job = runner.job_status("server-fail-job")
-        self.assertEqual(job["status"], "failed")
-        events = read_events(Path(job["events_file"]))
-        finals = [event for event in events if event["kind"] == "final"]
-        self.assertEqual(len(finals), 1)
-        self.assertEqual(finals[0]["data"]["status"], "failed")
-        self.assertIn("boom", finals[0]["data"]["error"])
-        self.assertNotIn("123456789:", json.dumps(events))
-        report = Path(job["report"]).read_text(encoding="utf-8")
-        self.assertIn("**Status:** failed", report)
-        self.assertIn("Error: boom", report)
+        run_log = Path(outcome.log).read_text(encoding="utf-8")
+        self.assertNotIn("123456789:", run_log)
+        self.assertIn("boom", run_log)
 
-    def test_server_secrets_are_redacted_in_journal_report_job_and_raw_log(self) -> None:
+    def test_server_secrets_are_redacted_in_log_and_outcome(self) -> None:
         events = json.loads(json.dumps(server_events()))
         for event in events:
             if event.get("type") in ("session.reasoning.delta", "session.reasoning.ended"):
@@ -1901,24 +1774,15 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         runner = self.make_runner(client)
         with mock.patch.dict(os.environ, self.env(), clear=False), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree(
-                "Implement widget tests", job_id="server-secret-job", notify="full"
-            )
+            outcome = runner.worktree("Implement widget tests")
         self.assertEqual(outcome.status, "changed")
-        job = runner.job_status("server-secret-job")
-        events_dump = Path(job["events_file"]).read_text(encoding="utf-8")
-        self.assertNotIn("SERVER_PW_VALUE", events_dump)
-        self.assertIn("[redacted]", events_dump)
-        self.assertNotIn("SERVER_PW_VALUE", json.dumps(job))
-        self.assertIn("[redacted]", job.get("last_action", "") + job.get("message", ""))
-        self.assertIn("[redacted]", job.get("final_answer", ""))
-        report = Path(job["report"]).read_text(encoding="utf-8")
-        self.assertNotIn("SERVER_PW_VALUE", report)
-        run_log = Path(job["run_log"]).read_text(encoding="utf-8")
+        self.assertNotIn("SERVER_PW_VALUE", outcome.message or "")
+        self.assertIn("[redacted]", outcome.message or "")
+        run_log = Path(outcome.log).read_text(encoding="utf-8")
         self.assertNotIn("SERVER_PW_VALUE", run_log)
         self.assertIn("[redacted]", run_log)
 
-    def test_server_subagent_events_permissions_and_report_section(self) -> None:
+    def test_server_subagent_events_permissions(self) -> None:
         events = [
             {"id": "e0", "type": "session.execution.started", "data": {"sessionID": "ses_fake_123"}},
             {"id": "e1", "type": "session.created", "data": {
@@ -1967,45 +1831,12 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         runner = self.make_runner(client)
         with mock.patch.dict(os.environ, self.env(), clear=False), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree("Implement widget tests", job_id="server-subagent-job")
+            outcome = runner.worktree("Implement widget tests")
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(client.permissions, [("ses_child", "perm_child", "once")])
-        job = runner.job_status("server-subagent-job")
-        self.assertEqual(job["final_answer"], "Root done")
-        events_log = read_events(Path(job["events_file"]))
-        kinds = [event["kind"] for event in events_log]
-        self.assertIn("subagent_start", kinds)
-        self.assertIn("subagent_end", kinds)
-        start = next(event for event in events_log if event["kind"] == "subagent_start")
-        self.assertEqual(start["data"]["description"], "Review the diff")
-        self.assertEqual(start["subagent_id"], "ses_child")
-        end = next(event for event in events_log if event["kind"] == "subagent_end")
-        self.assertEqual(end["data"]["status"], "error")
-        self.assertIn("child boom", end["data"]["error"])
-        self.assertNotIn("CHILD_SECRET", json.dumps(events_log))
-        child_blocks = [
-            event for event in events_log
-            if event["kind"] == "block_end" and event.get("subagent_id") == "ses_child"
-        ]
-        self.assertTrue(child_blocks)
-        self.assertEqual(child_blocks[-1]["data"]["text"], "Child inspection")
-        child_tools = [
-            event for event in events_log
-            if event["kind"] == "tool" and event.get("subagent_id") == "ses_child"
-        ]
-        self.assertTrue(child_tools)
-        self.assertEqual(child_tools[-1]["data"]["line"], "📖 read b/child.py")
-        finals = [event for event in events_log if event["kind"] == "final"]
-        self.assertEqual(len(finals), 1)
-        self.assertEqual(finals[0]["data"]["status"], "changed")
-        self.assertEqual(finals[0]["data"]["answer"], "Root done")
-        report = Path(job["report"]).read_text(encoding="utf-8")
-        self.assertIn("## Subagents", report)
-        self.assertIn("Review the diff", report)
-        self.assertIn("error", report)
-        self.assertIn("child boom", report)
-        self.assertIn("📖 read b/child.py", report)
-        self.assertNotIn("CHILD_SECRET", report)
+        run_log = Path(outcome.log).read_text(encoding="utf-8")
+        self.assertNotIn("CHILD_SECRET", run_log)
+        self.assertIn("child boom", run_log)
 
     def test_server_worktree_issue_sets_title_metadata_and_notifies_origin(self) -> None:
         marker = encode_issue_metadata({"origin_session_id": "ses_origin_1"})
@@ -2018,7 +1849,7 @@ class RunnerServerIntegrationTests(unittest.TestCase):
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
                 contextlib.redirect_stdout(io.StringIO()):
             outcome = runner.worktree(
-                "Implement widget tests", issue=7, job_id="server-issue-origin"
+                "Implement widget tests", issue=7
             )
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(outcome.url, "https://example.test/pull/77")
@@ -2054,7 +1885,7 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree("Does the widget improve?", issue=7)
+            outcome = runner.worktree("", issue=7)
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(client.created["title"], "Issue #7: Widget research")
         self.assertEqual(
@@ -2066,7 +1897,7 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(client.synthetics, [])
 
-    def test_server_task_queue_issue_notifies_origin_and_sets_metadata(self) -> None:
+    def test_server_queue_issue_notifies_origin_and_sets_metadata(self) -> None:
         marker = encode_issue_metadata({"origin_session_id": "ses_origin_queue"})
         body = f"Implement widget tests.\n\n{marker}\n"
         client = FakeServerClient(events=server_events())
@@ -2075,8 +1906,8 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
                 contextlib.redirect_stdout(io.StringIO()):
-            url = runner.task(7)
-        self.assertEqual(url, "https://example.test/pull/77")
+            urls = runner.queue(7)
+        self.assertEqual(urls, ["https://example.test/pull/77"])
         self.assertEqual(client.created["title"], "Issue #7: Queue issue")
         self.assertEqual(
             client.created["metadata"],
@@ -2266,17 +2097,12 @@ class RunnerServerIntegrationTests(unittest.TestCase):
             env[key] = ""
         with mock.patch.dict(os.environ, env, clear=False), \
                 contextlib.redirect_stdout(io.StringIO()):
-            outcome = runner.worktree("Task without server", job_id="server-missing-config")
+            outcome = runner.worktree("Task without server")
         self.assertEqual(outcome.status, "failed")
         self.assertIn("not configured", runner._last_agent_error or "")
-        job = runner.job_status("server-missing-config")
-        self.assertTrue(job["journal_final_written"])
-        events = read_events(Path(job["events_file"]))
-        finals = [event for event in events if event["kind"] == "final"]
-        self.assertEqual(len(finals), 1)
-        self.assertIn("not configured", finals[0]["data"]["error"])
-        self.assertTrue(Path(job["report"]).is_file())
-        self.assertIn("not configured", Path(job["report"]).read_text(encoding="utf-8"))
+        run_log = Path(outcome.log).read_text(encoding="utf-8")
+        self.assertIn("not configured", run_log)
+        self.assertFalse((self.repo / ".autopilot" / "jobs").exists())
 
 
 if __name__ == "__main__":

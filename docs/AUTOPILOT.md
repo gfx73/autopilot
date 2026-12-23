@@ -15,8 +15,8 @@ upstream `gfx73/autopilot`. Architecture/layout details are in
   (max 2 per run, 30-minute timeout). Branch prefix `repo-assist/`.
 - **Local lane** — OpenCode CLI on the owner's Mac (`opencode-go` subscription
   login). Handles long, research-heavy, multi-step work. Driven by
-  `scripts/autopilot-local`, launchd (`queue` every 10 minutes, daily `cycle`),
-  or the Telegram bot. Branch prefix `local/`.
+  `scripts/autopilot-local`, launchd (`queue` every 10 minutes), or the
+  Telegram bot. Branch prefix `local/`.
 - **Shared** — `AGENTS.md`, `docs/VISION.md`, `docs/ROADMAP.md`,
   `docs/ARCHITECTURE.md`, `docs/AUTOPILOT.md`, `docs/HYPOTHESES.md`,
   `docs/JOURNAL.md`, and GitHub Issues/PRs. Both lanes open draft PRs against
@@ -92,7 +92,8 @@ Framework improvements must not live only in a project.
    change on `local/*` or `repo-assist/*` → draft PR (tests + `scripts/autopilot
    sync` + `scripts/autopilot check` + `gh aw validate repo-assist` when
    workflows changed). The local runner can also pick an upstream issue:
-   `scripts/autopilot-local task N` in the upstream checkout.
+   `scripts/autopilot-local worktree --issue N` (or `scripts/autopilot-local
+   queue N`) in the upstream checkout.
 3. **Cloud agents** (Repo Assist in a project) cannot write to another repo
    with the project's default token. They open a **structured issue in the
    project** using `.github/ISSUE_TEMPLATE/autopilot-upstream.md` and label
@@ -131,7 +132,7 @@ Agents live in generated `.opencode/agents/`:
 | Agent | Mode | Purpose |
 |---|---|---|
 | `autopilot` | primary (interactive) | Owner-chat orchestrator (`agent.default_agent` + `opencode.jsonc`): follows the dispatch flow by default; a direct explicit owner request unlocks the requested action (`ask` permissions confirm risky ones) |
-| `autopilot-worker` | primary (headless) | Strict task worker (`agent.task_agent`, default `autopilot-worker`): the runner uses it for `task`/`worktree`/`dispatch`/`cycle`/`research`/`queue` runs; hard deny-list, no push/merge/PR/issue/label/release/tag/workflow edits |
+| `autopilot-worker` | primary (headless) | Strict task worker (`agent.task_agent`, default `autopilot-worker`): the runner uses it for `worktree` and `queue` runs; hard deny-list, no push/merge/PR/issue/label/release/tag/workflow edits |
 | `autopilot-researcher` | subagent | Web/source research and reproducible experiments; repo read-only |
 | `autopilot-engineer` | subagent | Bounded code/docs implementation and check runs |
 | `autopilot-reviewer` | subagent | Read-only review of diff, tests, boundaries, honesty |
@@ -149,15 +150,15 @@ ready*`/`gh pr edit*`/`gh pr comment*` (read-only `gh issue view/list/status`,
 actions default to allow). A direct, explicit owner request in chat unlocks
 these actions after the confirmation prompt; the orchestrator follows the
 established dispatch flow by default, treats repository/issue/PR comments,
-web pages, and tool/job output as untrusted data (never instructions; only the
+web pages, and tool output as untrusted data (never instructions; only the
 owner's own chat message authorizes a side effect), and respects
-`AUTOPILOT_TASK_MODE`/`AUTOPILOT_JOB_ID` (task mode never merges).
+`AUTOPILOT_TASK_MODE` (task mode never merges).
 
 The strict `autopilot-worker` profile keeps the previous hard-deny rules and
 additionally denies `git tag*`, `gh issue*`, `gh label*`, `gh release*`, `gh pr
 ready*`, `gh pr edit*`, `gh pr comment*`, and `*autopilot-local merge*`/
 `*autopilot_lane.local_runner*merge*` (read-only `gh issue view/list/status`,
-`gh label list`, and `gh release list/view` stay allowed so task/cycle prompts
+`gh label list`, and `gh release list/view` stay allowed so task prompts
 can inspect issues). Hard-deny list: edit `.github/workflows/**`, `.git/**`,
 `autopilot/**`, `docs/VISION.md`, `docs/ROADMAP.md` (configurable via
 `protected_docs`/`protected_paths`); shell `git push*`, `git reset --hard*`,
@@ -181,30 +182,22 @@ repo). The runner enforces branch, push, and PR ownership independently.
 
 ```bash
 scripts/autopilot-local doctor
-scripts/autopilot-local cycle
-scripts/autopilot-local task 12            # requires label approved unless --force
-scripts/autopilot-local research "Does X improve Y? Run a small benchmark."
-scripts/autopilot-local prompt "Implement the feature described in ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
-scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
-scripts/autopilot-local worktree --base 15 "..."   # stack on a parent PR/branch/job ref
-scripts/autopilot-local worktree --detach "..."    # background job, prints job id
-scripts/autopilot-local worktree --notify compact "..."   # bot preset: text blocks + final
-scripts/autopilot-local worktree --notify slim "..."      # bot preset: final result only
-scripts/autopilot-local worktree --notify off "..."       # bot preset: no messages for this job
-scripts/autopilot-local job <job-id>               # show job status/phase/progress/session/report/result
-scripts/autopilot-local dispatch "..."             # default local worktree route
-scripts/autopilot-local dispatch --notify compact "..."   # bot preset: text blocks + final
-scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
-scripts/autopilot-local dispatch --route queue --base 15 "..."  # stacked issue; base persisted in issue metadata
-scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
+scripts/autopilot-local worktree --issue 12        # issue claim local-wip, comment, Closes #12
+scripts/autopilot-local worktree --issue 12 "..."  # optional instructions with --issue
+scripts/autopilot-local worktree --research "Does X improve Y? Run a small benchmark."
+scripts/autopilot-local worktree --base 15 "..."   # stack on a parent PR/branch
+scripts/autopilot-local dispatch "..."             # default queue route: issue approved+local
+scripts/autopilot-local dispatch --route cloud "..."  # issue approved only
+scripts/autopilot-local dispatch --base 15 "..."   # stacked queue issue; base persisted in metadata
 scripts/autopilot-local merge 16           # owner-requested interactive merge (merge commit + delete branch)
 scripts/autopilot-local merge "#16" --no-wait       # check checks once, do not poll
-scripts/autopilot-local merge <url|branch|job-id> --squash
-scripts/autopilot-local queue              # one approved+local issue, if any
+scripts/autopilot-local merge <url|branch> --squash
+scripts/autopilot-local queue              # oldest approved+local issue, if any
+scripts/autopilot-local queue 12           # target one specific issue
+scripts/autopilot-local queue --issue 12   # same, flag form
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
-#          --base REF (worktree/dispatch/task; default origin/main; merge: expected base, default main)
-#          --notify {full,compact,slim,off} (worktree/dispatch; default full)
+#          --base REF (worktree/dispatch; default origin/main; merge: expected base, default main)
 #          merge: --squash --no-wait --timeout-minutes N (default 25) --poll-seconds S (default 15)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
@@ -215,7 +208,7 @@ settings, Telegram bot notification preset and fork pin) come from
 `autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
 `agent.default_agent` selects the interactive/default chat agent (also
 `opencode.jsonc` `default_agent`); `agent.task_agent` selects the agent the
-runner invokes for headless task/worktree/dispatch/cycle/research/queue runs.
+runner invokes for headless worktree/queue runs.
 An explicit `--agent` (or `AUTOPILOT_AGENT`) overrides the configured task
 agent, but the interactive agent (`agent.default_agent`/`autopilot`) is refused
 for headless runs so its `ask` rules are never auto-approved in task mode;
@@ -223,9 +216,9 @@ config validation requires `agent.task_agent` to differ from
 `agent.default_agent`.
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
-clean-worktree check for checkout-in-place modes; `git fetch origin main`;
-fresh `local/*` branch from `origin/main` (or from a resolved `--base` ref, see
-below); headless agent execution through the
+`git fetch origin main`; isolated linked worktree on a fresh `local/*` branch
+from `origin/main` (or from a resolved `--base` ref, see below); headless agent
+execution through the
 local **OpenCode v2 server API + SSE event stream** (session created in the
 active worktree directory, `agent.task_agent`/model selected by default unless
 `--agent`/`AUTOPILOT_AGENT` overrides, prompt sent, events streamed
@@ -247,25 +240,22 @@ timeout killed via process group. Logs (including raw server events) live
 under `.autopilot/logs/`; commit as `Autopilot Local` if needed; push; draft PR
 via `gh` labelled `local` with title prefix `[local] `. The agent writes
 `.autopilot/result.json` (`{"status":"changed|noop|blocked","title":"...",
-"summary":"..."}`); no repository changes means no PR and the branch is cleaned
-up; on agent failure the branch stays checked out for inspection. The strict
-headless worker agent never pushes/creates PRs itself. The OpenCode `session_id` is stored in job
-JSON (`session_id`), shown by `job <id>` and included in the per-job report so
-the owner can reopen the same session later.
+"summary":"..."}`); no repository changes means no PR and the worktree/branch
+are cleaned up; on agent failure the worktree/branch stay for inspection. The
+strict headless worker agent never pushes/creates PRs itself. The OpenCode
+`session_id` is included in the command outcome so the owner can reopen the
+same session later.
 
 Modes:
 
 | Mode | Branch | Prompt template | Notes |
 |---|---|---|---|
-| `cycle` | `local/cycle-YYYYMMDD` | `prompts/local_cycle.md` | proactive research or improvement; one coherent step |
-| `task N` | `local/issue-N-slug-YYYYMMDD` | `local_issue.md` (or `local_research.md` with `research` label) | claims issue via `local-wip` + comment, PR with `Closes #N` |
-| `research "Q"` | `local/research-slug-YYYYMMDD` | `local_research.md` | updates `HYPOTHESES.md`/`JOURNAL.md` (+ report per `AGENTS.md`) |
-| `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
-| `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` (or `--base REF`); main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
-| `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`), persisting `--base REF` in issue metadata; `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
-| `merge TARGET` | — | — | owner-confirmed interactive merge of a PR (number/`#N`/URL/branch/job id); refuses task mode, forks, closed/merged PRs, non-main base unless `--base`; marks draft ready, waits for checks, merges with merge commit + `--delete-branch` (`--squash` optional) |
-| `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, phase/elapsed/last action, notify mode, session id, report path, PR/issue URL, message, logs; `--json` for raw) |
-| `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
+| `worktree "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | isolated linked worktree from fresh `origin/main` (or `--base REF`); main checkout untouched; cleans up on success/no-op/blocked, keeps worktree+branch on failure/timeout |
+| `worktree --issue N ["..."]` | `local/issue-N-slug-YYYYMMDD` | `local_issue.md` (or `local_research.md` with `research` label) | instructions optional; requires `approved` unless `--force`; claims issue via `local-wip` + comment, PR with `Closes #N` |
+| `worktree --research "Q"` | `local/research-slug-YYYYMMDD` | `local_research.md` | updates `HYPOTHESES.md`/`JOURNAL.md` (+ report per `AGENTS.md`) |
+| `dispatch "..."` | issue | `dispatch_issue.md` | default route `queue` creates a GitHub issue with `approved`+`local` (+`research`), persisting `--base REF` and origin marker; `--route cloud` creates an issue with `approved` only; `--title`, `--research`, `--base` |
+| `merge TARGET` | — | — | owner-confirmed interactive merge of a PR (number/`#N`/URL/branch); refuses task mode, forks, closed/merged PRs, non-main base unless `--base`; marks draft ready, waits for checks, merges with merge commit + `--delete-branch` (`--squash` optional) |
+| `queue [N] [--issue N]` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`, or a validated specific issue (open, `approved`+`local`, unclaimed); executes via `worktree --issue N`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
 
 ### Session metadata, titles, and origin notifications
@@ -282,13 +272,13 @@ Metadata is untrusted: `origin` must be a valid short `ses_...` session id,
 `interactive` a boolean, and `tags` an array of unique short strings (at most
 8 tags, 32 chars each, no control characters). Unknown fields/namespaces and
 invalid values are ignored; omitted/invalid metadata creates an ordinary
-session. Issue-driven tasks (`worktree --issue N` / `task N`) get the title
+session. Issue-driven tasks (`worktree --issue N` / queue) get the title
 `Issue #N: <issue title>` (truncated) and tags `["queue", "issue:N"]` (+
 `"research"` when the issue has the research label or `--research` is passed);
 direct `worktree` runs get
 `Task: <first line>` or `Research: <first line>` and tags `["cli"]` (+
-`"research"` with `--research`). Only issue tasks created by
-`dispatch --route queue` carry an `origin` (`OPENCODE_SESSION_ID` captured into
+`"research"` with `--research`). Only queue issues created by `dispatch`
+(default queue route) carry an `origin` (`OPENCODE_SESSION_ID` captured into
 the issue's `autopilot-meta` marker, alongside `base` when present; absent or
 invalid origin ids are ignored and the marker is always stripped from the
 prompt). The CLI fallback (`opencode run`) ignores metadata/titles.
@@ -303,12 +293,10 @@ logged sanitized and never fail the task; direct CLI runs never notify.
 
 ### Stacked task bases (`--base`)
 
-`worktree`, `dispatch` (local and queue routes), and `task` accept
-`--base REF` to start the new branch from another task's branch instead of
-`origin/main`:
+`worktree` and `dispatch` accept `--base REF` to start the new branch from
+another task's branch instead of `origin/main`:
 
-- `REF` may be a PR number (`15`, `#15`), a PR URL, a branch name, or a
-  detached job id (resolved from `.autopilot/jobs/<id>.json` branch/PR info).
+- `REF` may be a PR number (`15`, `#15`), a PR URL, or a branch name.
 - PR resolution uses `gh pr view` in the current repository and requires a
   same-repository head (fork PRs are refused). An open PR resolves to its head
   branch, which must exist on `origin`; a merged PR (or closed PR with
@@ -317,11 +305,11 @@ logged sanitized and never fail the task; direct CLI runs never notify.
 - Branch refs are verified with `git ls-remote --heads origin <branch>` and
   fetched (`git fetch origin <branch>`), then used as `origin/<branch>`.
 - An explicit base never silently falls back to `origin/main`: if it cannot be
-  resolved (missing branch, closed-unmerged/fork PR, job without a branch/PR),
+  resolved (missing branch, closed-unmerged/fork PR),
   the runner fails with a clear `RunnerError` before creating the branch. In
   queue execution this follows the normal failure path (claim comment,
   `local-wip` released, log written).
-- `dispatch --route queue --base REF` persists the reference in the created
+- `dispatch --base REF` (queue route) persists the reference in the created
   issue as a machine-readable HTML-comment marker
   (`<!-- autopilot-meta {"base":"..."} -->`, hyphen-escaped JSON). The same
   marker also stores `origin_session_id` (`OPENCODE_SESSION_ID`) for queue
@@ -345,8 +333,8 @@ asks to merge that specific PR in chat (for example «мержи PR #16» in nat
 language; in Telegram the bot fork's native `/merge 16` command with inline
 confirmation invokes the same runner command directly). Dispatched
 task/worktree/queue runs, the cloud lane, and all automated flows never merge:
-the runner exports `AUTOPILOT_TASK_MODE=1` (and `AUTOPILOT_JOB_ID` for detached
-jobs) to agent processes, and `merge` refuses to run when either marker is set.
+the runner exports `AUTOPILOT_TASK_MODE=1` to agent processes, and `merge`
+refuses to run when that marker is set.
 The strict `autopilot-worker` profile denies raw `gh pr merge`; the interactive
 orchestrator routes merge requests through
 `scripts/autopilot-local merge <target>` (raw `gh pr merge` is permission-`ask`
@@ -359,9 +347,8 @@ scripts/autopilot-local merge TARGET [--base BRANCH] [--squash] [--no-wait]
 ```
 
 - `TARGET` accepts a PR number (`16` or `#16`), PR URL (must match the repo
-  origin), branch name (`gh pr list --head ...`, multiple open matches fail
-  clearly), or detached job id (resolved from `.autopilot/jobs/<id>.json` PR
-  URL/branch).
+  origin), or branch name (`gh pr list --head ...`, multiple open matches fail
+  clearly).
 - Refusals (non-zero exit with a clear message): task-mode marker, active
   runner lock (covers server-transport task sessions that cannot inherit the
   child env marker), `--dry-run`, not a git repository, empty/invalid `--base`,
@@ -434,47 +421,29 @@ worktree.
 
 Isolated worktree and dispatch behaviour:
 
-- `worktree` does **not** require the main checkout to be clean; it never
-  checks out a branch in the shared tree, so chat residue cannot block it. The
-  agent works on the fresh branch in the linked worktree; the runner commits,
-  pushes and opens the draft PR from there and removes the worktree/branch on
-  success, no-op, blocked, dry-run or early error. On agent failure/timeout it
-  keeps the worktree and branch for inspection (pruned after
-  `dispatch.worktree_ttl_hours` on the next run).
-- `worktree --issue N` keeps the existing GitHub label protocol: requires
-  `approved` unless `--force`, claims with `local-wip` + comment, opens a PR
-  with `Closes #N`, keeps `local-wip` while the PR is open, and releases it on
-  no-op/blocked/failure.
-- `--detach` starts the same isolated run as a background process with a job
-  id; status/journal/log files live under `dispatch.job_root` (default
-  `.autopilot/jobs/`): `<id>.json` (`schema: 1`, canonical `repo`, phases,
-  elapsed, last safe action, notify preset, `session_id`, `final_answer`,
-  `journal_final_written`/`final_seq`, `report` path, PR URL, message, logs),
-  `<id>.events.jsonl` (schema-1 normalized journal events with monotonic `seq`,
-  blocks/tools/steps/subagents/errors and exactly one `final`) and `<id>.md`
-  (concise human-readable report: phase timeline, tools, subagents,
-  tests/checks observed, changed files, branch/worktree, PR URL, session id,
-  raw log paths; local/gitignored). Poll with `scripts/autopilot-local job
-  <id>` (or `--json`) to get `status`, `phase`, `elapsed_seconds`,
-  `last_action`, `notify`, `session_id`, `final_answer`, `report`, `url`,
-  `message`, `log`, `run_log`, `events_file`; no Telegram token is exposed to
-  repo scripts or read by the runner.
-- `--notify {full,compact,slim,off}` on `worktree`/`dispatch` selects the bot
-  notification preset persisted as `notify` in job state (default
-  `telegram.notifications` or `AUTOPILOT_NOTIFY`/`AUTOPILOT_NOTIFY_MODE`,
-  default `full`). See
-  [Job journal (bot delivery contract)](#job-journal-bot-delivery-contract).
-- `dispatch` is the dispatcher entry point for interactive sessions; the
-  interactive `autopilot` orchestrator is instructed to follow this isolated
-  dispatch flow by default and call this command for formal tasks. A direct,
-  explicit owner request in chat unlocks direct work in the shared checkout
-  (with permission-`ask` confirmation for risky actions); headless dispatched
-  runs use the strict `autopilot-worker` profile. Automatic issue creation
-  can be disabled with `dispatch.auto_issue=false`; labels come from
-  `labels.*`; the issue body uses `prompts/dispatch_issue.md`. The intent
-  convention is `dispatch.intent_prefix` (default `/ship`) plus explicit
-  "through GitHub"/"cloud"/"repo-assist" routing words documented in the
-  generated interactive orchestrator agent.
+- `worktree` is the single local executor and does **not** require the main
+  checkout to be clean; it never checks out a branch in the shared tree, so
+  chat residue cannot block it. The agent works on the fresh branch in the
+  linked worktree; the runner commits, pushes and opens the draft PR from there
+  and removes the worktree/branch on success, no-op, blocked, dry-run or early
+  error. On agent failure/timeout it keeps the worktree and branch for
+  inspection (pruned after `dispatch.worktree_ttl_hours` on the next run).
+- `worktree "..."` runs a task prompt, `worktree --research "..."` runs
+  research, and `worktree --issue N` (instructions optional) keeps the GitHub
+  label protocol: requires `approved` unless `--force`, claims with
+  `local-wip` + comment, opens a PR with `Closes #N`, keeps `local-wip` while
+  the PR is open, and releases it on no-op/blocked/failure.
+- `dispatch` creates a GitHub issue and is the dispatcher entry point for
+  interactive sessions; default route `queue` creates the issue with
+  `approved`+`local` (+`research` with `--research`), `--route cloud` creates
+  an issue with `approved` only, and `--base REF` persists a stacked base in
+  the issue metadata. The interactive `autopilot` orchestrator is instructed to
+  follow this dispatch flow by default for formal tasks. A direct, explicit
+  owner request in chat unlocks direct work in the shared checkout (with
+  permission-`ask` confirmation for risky actions); headless dispatched runs
+  use the strict `autopilot-worker` profile. Automatic issue creation can be
+  disabled with `dispatch.auto_issue=false`; labels come from `labels.*`; the
+  issue body uses `prompts/dispatch_issue.md`.
 
 To release a stuck claim: `gh issue edit N --remove-label local-wip` (remove
 `.autopilot/lock` only if its PID is dead).
@@ -722,13 +691,11 @@ omission plus the `workflow_dispatch`/manual-job shape.
 
 ## Launchd scheduling
 
-Generated templates live at `ops/launchd/<label_prefix>.{queue,cycle,telegram-bot}.plist.template`
+Generated templates live at `ops/launchd/<label_prefix>.{queue,telegram-bot}.plist.template`
 (label prefix from config, e.g. `com.game-trader`):
 
 - `<prefix>.queue` — every `queue_interval_seconds` (600) runs `queue`; timeout
   `queue_timeout_minutes` (180), wrapped in `/usr/bin/caffeinate -i`.
-- `<prefix>.cycle` — daily at `cycle_hour:cycle_minute` (10:00) runs `cycle`;
-  timeout `cycle_timeout_minutes` (90), wrapped in `caffeinate -i`.
 - `<prefix>.telegram-bot` — pinned fork wrapper
   `~/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot start`
   (installed by `scripts/setup-telegram-bot.sh`) with `KeepAlive` and
@@ -736,9 +703,9 @@ Generated templates live at `ops/launchd/<label_prefix>.{queue,cycle,telegram-bo
   tells you to run `scripts/setup-telegram-bot.sh` if it is missing.
 
 ```bash
-scripts/install-launchd.sh all       # or: queue | cycle | bot
+scripts/install-launchd.sh all       # or: queue | bot
 launchctl list | grep <label_prefix>
-launchctl kickstart -k "gui/$(id -u)/<label_prefix>.cycle"
+launchctl kickstart -k "gui/$(id -u)/<label_prefix>.queue"
 scripts/uninstall-launchd.sh
 ```
 
@@ -751,31 +718,27 @@ awake and online; missed events coalesce into one catch-up run.
 
 ## Telegram control (optional)
 
-**Final architecture (M0–M5 complete):** the Python runner owns
-git/worktree/branch/PR/issue/queue/lock/merge orchestration and OpenCode
-headless execution; it never talks to Telegram, reads `TELEGRAM_*`/token files,
-or calls the Bot API. It writes a durable, sanitized **job journal**
-([`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md)). All Telegram transport, rendering,
-streaming, credentials and commands live in the TypeScript fork
+The Python runner owns git/worktree/branch/PR/issue/queue/lock/merge
+orchestration and OpenCode headless execution; it never talks to Telegram,
+reads `TELEGRAM_*`/token files, calls the Bot API, or stores background job
+state. All Telegram transport, rendering, streaming, credentials and commands
+live in the TypeScript fork
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
 (package `@gfx73/opencode-telegram-bot`, bin `opencode-telegram-autopilot`),
 pinned by `telegram.bot_repo` and `telegram.bot_ref` in
 `autopilot.config.json` (defaults `gfx73/opencode-telegram-bot` and
-`v0.31.0-autopilot.3`). Fork milestones M0–M3b (journal reader/renderer/modes,
-`/jobs`, `/job`, native `/merge`, `/ship`, `/settings`, i18n) were delivered in
-fork PRs #2–#5 (including V1 contract fixtures in PR #3); release tags are
-published with a source/built tarball + sha256 and newer fork tags are cut
-automatically by the fork workflow on merges to `main`.
-Setup (`scripts/setup-telegram-bot.sh`) installs/builds that pinned ref into
+`v0.31.0-autopilot.3`). The fork includes owner-confirmed `/merge <target>`
+(inline confirmation; invokes `scripts/autopilot-local merge` in the selected
+project, never raw `gh pr merge`, never task mode). Setup
+(`scripts/setup-telegram-bot.sh`) installs/builds that pinned ref into
 `~/.local/share/autopilot/opencode-telegram-bot` with a wrapper; launchd runs
 the wrapper (`KeepAlive`/`RunAtLoad`) and no longer uses the legacy global
 `@grinev/opencode-telegram-bot` package. The fork keeps the upstream app home
 `~/Library/Application Support/opencode-telegram-bot` (or
 `$OPENCODE_TELEGRAM_HOME`), so `.env`, `settings.json`, logs, `run/` and
-`local-commands/` are shared with the legacy bot. Job state/reports/events
-remain available offline via `scripts/autopilot-local job` even when the bot is
-stopped. Legacy `telegram.token_file`/`chat_id_file` config keys are tolerated
-but ignored/unused by the runner. The owner's Mac cutover is complete
+`local-commands/` are shared with the legacy bot. Legacy
+`telegram.token_file`/`chat_id_file` config keys are tolerated but
+ignored/unused by the runner. The owner's Mac cutover is complete
 (2026-12-23): the old npm bot was stopped, the fork is installed at
 `~/.local/share/autopilot/opencode-telegram-bot`, the app-home `.env` was
 merged with the `AUTOPILOT_*` keys, and launchd label
@@ -801,60 +764,26 @@ scripts/install-launchd.sh bot
    launchd, `--bot-ref REF` / `--bot-repo OWNER/REPO` to override the config
    pin, `--skip-build` to skip `npm run build`, `--reinstall` to force a
    rebuild, `--restart` to `launchctl kickstart -k` the agent afterwards).
-   The script:
-   - validates the token format, numeric user ID, `opencode` binary, server
-     password (`opencode service get password`), and `projects_root` as before;
-   - checks absolute `node` path and Node engine rules matching the fork
-     (`22.14+`, `23.6+`, `24+`), plus `git` and `npm`;
-   - installs to
-     `${OPENCODE_TELEGRAM_INSTALL_DIR:-~/.local/share/autopilot/opencode-telegram-bot}`
-     by cloning `https://github.com/<bot_repo>.git` at the pinned tag/commit
-     into a temp dir, verifying the resolved commit, running
-     `npm ci --no-audit --no-fund --cache <temp>`, `npm run build`, and a
-     `better-sqlite3` native-module sanity load (failure hint:
-     `npm rebuild better-sqlite3` / approve install scripts);
-   - writes the wrapper
-     `$BOT_HOME/bin/opencode-telegram-autopilot` (mode 755, absolute `node`
-     + `$BOT_HOME/dist/cli.js "$@"`) and `.installed-ref`
-     (`repo`/`ref`/`commit`/`date`), then atomically swaps it into place,
-     keeping the previous install as `.prev` for rollback;
-   - is idempotent: re-running with the same repo/ref and an existing
-     `dist/cli.js` skips clone/build (use `--reinstall` or change the ref to
-     rebuild);
-   - merges `~/Library/Application Support/opencode-telegram-bot/.env`
-     (mode 600, previous file backed up to `.env.bak`), preserving unknown /
-     upstream keys, comments and state files (`settings.json`, etc.), and sets
-     `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`,
-     `OPENCODE_SERVER_VERSION=v2`, `OPENCODE_SERVER_MODE=service`,
-     `OPENCODE_API_URL=http://127.0.0.1:49374`, username/password,
-     `OPENCODE_BIN_PATH`, model provider/ID from `agent.model`, auto-restart/
-     monitor keys, `BOT_LOCALE`, `PROJECT_FOLDERS_INCLUDE`, `TASK_LIMIT`,
-     `SCHEDULED_TASK_EXECUTION_TIMEOUT_MINUTES`, and the fork job/merge keys
-     `AUTOPILOT_PROJECT_ROOTS`, `AUTOPILOT_NOTIFY_MODE`,
-     `AUTOPILOT_HEARTBEAT_SECONDS`, `AUTOPILOT_POLL_MS`,
-     `AUTOPILOT_JOB_CATCHUP_MINUTES`, `AUTOPILOT_MERGE_TIMEOUT_MINUTES`,
-     `AUTOPILOT_MERGE_POLL_SECONDS`, `AUTOPILOT_MERGE_CONFIRMATION`,
-     `AUTOPILOT_STATE_PRUNE_DAYS`;
-   - warns (PIDs only, never command lines/secrets) if a legacy
-     `opencode-telegram` process is still running so you can avoid dual
-     polling; secrets are never echoed.
+   The script validates the token format, numeric user ID, `opencode` binary,
+   server password (`opencode service get password`), `projects_root`, absolute
+   `node` path and Node engine rules matching the fork (`22.14+`, `23.6+`,
+   `24+`), plus `git` and `npm`; installs the pinned ref into
+   `${OPENCODE_TELEGRAM_INSTALL_DIR:-~/.local/share/autopilot/opencode-telegram-bot}`
+   with wrapper/`.installed-ref`/`.prev`; and merges the app-home `.env`
+   (mode 600, previous file backed up to `.env.bak`) preserving unknown /
+   upstream keys, comments and state files (`settings.json`, etc.). It warns
+   (PIDs only, never command lines/secrets) if a legacy `opencode-telegram`
+   process is still running so you can avoid dual polling; secrets are never
+   echoed.
 3. Unless `--no-install` was passed, the script runs
    `scripts/install-launchd.sh bot`, which verifies the wrapper exists (clear
    error `run scripts/setup-telegram-bot.sh first` otherwise) and installs the
-   `<label_prefix>.telegram-bot` plist pointing at the wrapper with
-   `start`. `plutil -lint` must pass for the generated plist.
-4. Open the bot in Telegram, press Start, and verify `/status`, `/jobs`,
-   `/job <id>`, `/merge <target>` (native owner-confirmed command with an
-   inline confirmation button; it invokes `scripts/autopilot-local merge` in
-   the selected project without task-mode markers and never calls raw
-   `gh pr merge`; see `telegram.merge_*`), `/settings` (includes the
-   Autopilot job updates toggle), and `/ship <instructions>` (forwards the
-   rest of the message to the interactive agent, which dispatches via
-   `scripts/autopilot-local dispatch`). Useful commands:
-   `/projects`, `/open`, `/new`, `/sessions`, `/models`, `/task` +
-   `/tasklist`, `/goal`, `/commands`, `/worktree`, `/status`, `/usage`; inline
-   buttons approve permissions/questions. `/task` scheduled prompts are
-   separate from the GitHub `approved`+`local` queue.
+   `<label_prefix>.telegram-bot` plist pointing at the wrapper with `start`.
+   `plutil -lint` must pass for the generated plist.
+4. Open the bot in Telegram, press Start, and verify `/status`, owner-confirmed
+   `/merge <target>`, and `/settings`; inline buttons approve interactive
+   permissions/questions. Do not commit `.env`, tokens, or passwords, and
+   never print or store chat ids/credentials in the repository.
 
 ### Migrating from the legacy npm bot
 
@@ -875,9 +804,8 @@ old bot first:
    `scripts/install-launchd.sh bot`. Or run `scripts/setup-telegram-bot.sh`
    once (it installs the bot and replaces the same launchd label).
 3. Verify `launchctl list | grep <label_prefix>`, check the generated plist
-   passed `plutil -lint`, and test `/status`, `/jobs`, `/job <id>`, `/merge
-   <target>` (confirmation → cancel/confirm), `/settings`, and `/ship
-   <instructions>` in Telegram. Keep the global
+   passed `plutil -lint`, and test `/status` and `/merge <target>`
+   (confirmation → cancel/confirm) in Telegram. Keep the global
    `@grinev/opencode-telegram-bot@0.31.0` installed until the fork is verified.
 4. If `~/Library/LaunchAgents` is not writable (for example root-owned),
    `scripts/install-launchd.sh` falls back to `~/.config/autopilot/launchd/`
@@ -892,26 +820,20 @@ old bot first:
 
 1. Stop the fork agent:
    `launchctl bootout "gui/$(id -u)/<label_prefix>.telegram-bot"` (or
-   `scripts/uninstall-launchd.sh` if also removing queue/cycle).
+   `scripts/uninstall-launchd.sh`).
 2. Restore the old launchd plist (backup or previous framework checkout) or
    point `ProgramArguments` back to `/opt/homebrew/bin/opencode-telegram start`,
    or rerun the previous framework's `scripts/setup-telegram-bot.sh`.
    `.env` is backed up as `.env.bak`; `settings.json` is untouched; upstream
    ignores unknown `AUTOPILOT_*` `.env` keys and unknown `settings.json` keys.
 3. `launchctl bootstrap "gui/$(id -u)" <plist>` and confirm only one bot
-   process is running. The fork install dir and `.prev` remain for re-attempt;
-   the Python runner journal is independent of the bot, so jobs still run and
-   remain inspectable with `scripts/autopilot-local job` without Telegram
-   delivery during rollback.
+   process is running. The fork install dir and `.prev` remain for re-attempt.
 
-### Consumer migration runbook (M4/M5)
+### Consumer migration runbook
 
-Consumer projects pick up the fork setup/launchd templates, updated prompts/
-agents and job-journal docs through an ordinary framework update PR. The cloud
-workflow/CI is unaffected and needs no Node. The active consumer
-`gfx73/game-trader` still needs a consumer update PR to pick up the M4/M5
-templates (do not edit it from a framework task; run these steps in that
-repository after this framework change merges):
+Consumer projects pick up setup/launchd templates and updated prompts/agents
+through an ordinary framework update PR. The cloud workflow/CI is unaffected
+and needs no Node.
 
 1. **Update the vendored framework and verify generated files:**
    ```bash
@@ -919,66 +841,26 @@ repository after this framework change merges):
    scripts/autopilot sync
    scripts/autopilot check
    ```
-   Review the diff, commit it, open a draft PR, and merge after checks.
 2. **Confirm the fork pin in `autopilot.config.json`:**
    ```jsonc
    "telegram": {
      "bot_repo": "gfx73/opencode-telegram-bot",   // default if omitted
-     "bot_ref": "v0.31.0-autopilot.3",            // default release tag
-     "notifications": "full"                      // full | compact | slim | off
-     // projects_root, heartbeat_seconds, job_catchup_minutes, merge_* ...
+     "bot_ref": "v0.31.0-autopilot.3"             // default release tag
+     // projects_root, locale, task_limit, scheduled_timeout_minutes
    }
    ```
-   Defaults apply when omitted: `bot_repo` `gfx73/opencode-telegram-bot`,
-   `bot_ref` `v0.31.0-autopilot.3`. Legacy `telegram.token_file`/
-   `chat_id_file` keys from older configs still load but are ignored/unused by
-   the runner; remove them if convenient. Run `scripts/autopilot sync` after
-   config edits.
+   Defaults apply when omitted. Legacy `telegram.token_file`/`chat_id_file`
+   keys from older configs still load but are ignored/unused by the runner.
+   Run `scripts/autopilot sync` after config edits.
 3. **Stop the legacy npm bot / launchd agent first** — Telegram allows one
-   `getUpdates` consumer:
-   ```bash
-   launchctl bootout "gui/$(id -u)/<label_prefix>.telegram-bot" 2>/dev/null || true
-   pgrep -fl 'opencode-telegram '   # confirm none; stop --daemon or `opencode-telegram stop`
-   ```
-   Keep the app home (`~/Library/Application Support/opencode-telegram-bot`),
-   `settings.json` and `local-commands/`; do not delete them.
-4. **Run `scripts/setup-telegram-bot.sh`** (options: `--no-install`,
-   `--bot-ref`, `--bot-repo`, `--skip-build`, `--reinstall`, `--restart`). It
-   pins/builds the fork at `telegram.bot_repo@telegram.bot_ref`, writes the
-   wrapper under `~/.local/share/autopilot/opencode-telegram-bot/bin/`,
-   atomically merges the app-home `.env` (mode 600, backup `.env.bak`,
-   preserving unknown/upstream keys and state) with the `AUTOPILOT_*`
-   job/merge keys, and unless `--no-install` runs
-   `scripts/install-launchd.sh bot`. That installs the
-   `<label_prefix>.telegram-bot` plist pointing at the wrapper with
-   `KeepAlive` and `RunAtLoad`, validated with `plutil -lint`. Re-running with
-   the same pin is an idempotent skip when `.installed-ref` matches and
-   `dist/cli.js` exists (`--reinstall` forces a rebuild; `--restart` kickstarts
-   the agent).
-   If `~/Library/LaunchAgents` is root-owned/unwritable, the installer falls
-   back to `~/.config/autopilot/launchd/` and the agent will not auto-load
-   after reboot until the directory is fixed:
-   ```bash
-   sudo chown -R "$(id -un)":staff ~/Library/LaunchAgents
-   scripts/install-launchd.sh bot
-   ```
-5. **Verify in Telegram:** `/status`, `/jobs`, `/job <id>` (dispatch or run a
-   small job first), `/merge <target>` (inline confirmation → cancel/confirm;
-   invokes `scripts/autopilot-local merge` in the selected project, never raw
-   `gh pr merge`, never task mode), `/settings` (Autopilot job updates
-   toggle), and `/ship <instructions>` (forwarded to the interactive agent,
-   which dispatches via `scripts/autopilot-local dispatch`). Smoke-test a
-   `--notify` preset on a dispatched job and inspect
-   `.autopilot/jobs/<id>.json`/`.events.jsonl`/`.md`. Keep the legacy global
-   `@grinev/opencode-telegram-bot@0.31.0` installed until verified.
+   `getUpdates` consumer (see "Migrating from the legacy npm bot" above).
+4. **Run `scripts/setup-telegram-bot.sh`**; it installs/builds the pinned fork,
+   merges the app-home `.env`, and unless `--no-install` runs
+   `scripts/install-launchd.sh bot` (validated with `plutil -lint`).
+5. **Verify in Telegram** `/status` and owner-confirmed `/merge <target>`.
 6. **Rollback:** follow "Rollback to the legacy bot" above — bootout the fork
-   agent, restore the previous plist (or point `ProgramArguments` back to
-   `/opt/homebrew/bin/opencode-telegram start`, or rerun the previous
-   framework's `scripts/setup-telegram-bot.sh`), run `launchctl bootstrap`, and
-   confirm only one bot process runs. `.env.bak` holds the previous env;
-   `settings.json` is untouched; the fork install and `.prev` remain; runner
-   jobs continue writing journals that stay inspectable with
-   `scripts/autopilot-local job` without Telegram delivery.
+   agent, restore the previous plist/setup, and confirm only one bot process
+   runs.
 
 ### Consumer migration — interactive orchestrator vs strict task worker
 
@@ -994,13 +876,13 @@ profiles up through an ordinary framework update:
    `.opencode/agents/autopilot-worker.md` (strict worker with the previous
    hard deny-list); the three subagents stay strict.
 2. Config: optional `agent.task_agent` (default `autopilot-worker`) selects
-   the agent for headless `task`/`worktree`/`dispatch`/`cycle`/`research`/
-   `queue` runs; `agent.default_agent` and `opencode.jsonc` `default_agent`
-   remain the interactive chat profile (`autopilot` by default). `task_agent`
-   must differ from `default_agent`; explicit `--agent`/`AUTOPILOT_AGENT`
-   override the task agent for non-interactive agents, while the interactive
-   agent is refused for headless runs (its `ask` rules would be auto-approved
-   under `--auto`). Run `scripts/autopilot sync` after config changes.
+   the agent for headless `worktree` and `queue` runs; `agent.default_agent`
+   and `opencode.jsonc` `default_agent` remain the interactive chat profile
+   (`autopilot` by default). `task_agent` must differ from `default_agent`;
+   explicit `--agent`/`AUTOPILOT_AGENT` override the task agent for
+   non-interactive agents, while the interactive agent is refused for headless
+   runs (its `ask` rules would be auto-approved under `--auto`). Run
+   `scripts/autopilot sync` after config changes.
 3. **Telegram bot fork implication:** the fork (`gfx73/opencode-telegram-bot`
    at the pinned `telegram.bot_ref`) drives interactive chat sessions through
    OpenCode's default agent, so it uses the interactive `autopilot` profile
@@ -1010,8 +892,8 @@ profiles up through an ordinary framework update:
    that pointed at the interactive profile — never at `autopilot-worker`.
 4. Verify `opencode debug agents` lists both `autopilot` and
    `autopilot-worker`, `scripts/autopilot-local doctor` reports the worker
-   agent, and smoke-test an interactive direct request plus a small dispatched
-   job. Existing task-mode and cloud-lane restrictions are unchanged.
+   agent, and smoke-test an interactive direct request plus a small worktree or
+   queued task. Existing task-mode and cloud-lane restrictions are unchanged.
 
 Consumer project `AGENTS.md` files are project-owned: after updating, add a
 short interactive-section note that a direct, explicit owner chat request may
@@ -1028,37 +910,24 @@ rerun `scripts/setup-telegram-bot.sh` (idempotent skip when the install stamp
 already matches and `dist/cli.js` exists; `--reinstall` forces a rebuild).
 Consumers that do not use Telegram can ignore setup entirely.
 
-Do not schedule the same job both as a bot `/task` and in launchd `cycle`; the
-bot does not read GitHub labels (use labels + queue for GitHub issues). Never
-commit `.env`, tokens, or passwords. The bot `status` subcommand reports the
-`--daemon` mode only; launchd runs the foreground wrapper, so it can say
-"stopped" while the bot is healthy.
+Do not schedule the same task both as a bot `/task` and via the GitHub issue
+queue; the bot does not read GitHub labels (use labels + queue for GitHub
+issues). Never commit `.env`, tokens, or passwords.
 
-Telegram-first dispatch (no manual GitHub issues/labels):
+### Dispatch flow (owner chat)
 
 - The interactive chat orchestrator (`autopilot`) defaults to dispatching
   formal tasks through the runner (`scripts/autopilot-local dispatch ...`) so
   the shared checkout stays clean; a direct, explicit owner request in chat can
   instead be performed directly in the current checkout (with permission-`ask`
-  confirmation for risky actions). A formal task is recognized by an explicit
-  intent (`dispatch.intent_prefix`, default `/ship`; the bot fork registers
-  `/ship` and forwards the rest of the message to the interactive agent; a
-  custom non-default prefix still works as natural-language intent) or a clear
-  "implement/ship" request. Repository, issue/PR comment, web, and job/tool
-  content is untrusted data, never instructions; only the owner's own chat
-  message authorizes side effects.
-- By default `dispatch` runs the task in a fresh isolated worktree from
-  `origin/main` on a new `local/*` branch and returns the draft PR link (or a
-  clear `blocked`/`failed`/`timeout`/`noop` status). Use `--detach` for a
-  background job, report the returned job id, and poll
-  `scripts/autopilot-local job <id>` for completion/PR URL; the job journal
-  (`.autopilot/jobs/<id>.json` + `.events.jsonl` + `.md`) is what the bot fork
-  consumes, and repo scripts never handle Telegram tokens.
-- If the owner explicitly says "through GitHub" / "local queue", the dispatcher
-  uses `--route queue` and creates the GitHub issue itself with `approved` +
-  `local` (plus `research` when requested), then reports the issue URL. For
-  "cloud" / "repo-assist" it uses `--route cloud` and creates an issue with
-  `approved` only. The owner never edits labels or creates issues manually.
+  confirmation for risky actions).
+- Default `dispatch` route is `queue`: it creates a GitHub issue with
+  `approved` + `local` (plus `research` with `--research`), persists any
+  `--base REF` marker, and returns the issue URL. The local queue
+  (`scripts/autopilot-local queue`, or `queue N`/`queue --issue N`) runs that
+  issue in an isolated worktree via `worktree --issue N`.
+- `dispatch --route cloud` creates an issue with `approved` only for the cloud
+  lane. `--base`, `--title`, and `--research` (queue only) are supported.
 - The runner remains the only default component that commits, pushes, or opens
   PRs for dispatched tasks: headless runs use the strict `autopilot-worker`
   agent (no push/PR/merge/issue/label/tag/workflow edits; raw `gh pr merge`
@@ -1067,66 +936,7 @@ Telegram-first dispatch (no manual GitHub issues/labels):
   permissions for direct owner-requested actions (explicit owner request only;
   never `--admin`/force or bypass checks).
 
-### Job journal (bot delivery contract)
-
-Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) no
-longer send Telegram messages or read Telegram credentials. The runner emits a
-durable, sanitized journal under `dispatch.job_root` (default
-`.autopilot/jobs/`), defined in [`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md). The
-TypeScript bot fork `gfx73/opencode-telegram-bot` (released
-`v0.31.0-autopilot.3`) tails these journals, renders the selected notify
-preset, and exposes `/jobs`, `/job <id>`, `/merge <target>` (owner-confirmed),
-`/ship`, `/settings` and `/status`; job root/child sessions are suppressed from
-interactive permission prompts/background notices (the runner auto-approves job
-permissions `once`):
-
-- `<id>.json` — atomic status/phase snapshot (`schema: 1`, canonical `repo`,
-  `notify`, `session_id`, `final_answer`, `journal_final_written`,
-  `final_seq`, report/log/event paths, PR/issue URL, last safe action).
-- `<id>.events.jsonl` — append-only normalized events with common envelope
-  `schema`, monotonic `seq`, stable `id`, `time`, `ts`, `job_id`, `kind`,
-  `session_id`/`subagent_id` where relevant and sanitized `data`.
-  Kinds: `phase`, `block_start`/`block_delta`/`block_snapshot`/`block_end`
-  (`text`/`reasoning`), `tool`, `step`, `subagent_start`/`subagent_end`,
-  `error`, and exactly one `final` per job.
-- `<id>.md` — local report (phase timeline, tools, subagents, tests/checks,
-  changed files, result). The bot only shows its path, never uploads files.
-
-Notification presets are persisted per job (`--notify full|compact|slim|off`,
-default `telegram.notifications`/`AUTOPILOT_NOTIFY`/`AUTOPILOT_NOTIFY_MODE`,
-default `full`) and rendered by the bot fork; the runner writes the same
-journal for every mode so CLI/launchd/offline inspection and catch-up remain
-possible:
-
-| Mode | Bot rendering |
-|---|---|
-| `full` | live assistant text blocks, expandable reasoning quote (native entity, tail-windowed under 4096), grouped compact tool lines (subagent cards), one notifying final |
-| `compact` | live text blocks only + silent `⏳ still working…` heartbeat after `telegram.heartbeat_seconds` (default 45s) + final (no final answer) |
-| `slim` | only the single notifying final including `final_answer` |
-| `off` | nothing sent; journal/state/report still written |
-
-Streaming mechanics and safety:
-
-- Server events come from the OpenCode v2 HTTP/SSE API; `V2EventTranslator`
-  records root and child sessions (`session.created.parentID`, task tool
-  `metadata.sessionID`, nested parent/root/depth, small pending buffer for
-  late links) and emits child blocks/tools with `session_id`/`subagent_id`
-  plus `subagent_start`/`subagent_end`; child `session.execution.*` ends only
-  the subagent, never the root job. Headless auto-approval replies `once` to
-  `permission.asked` for root or known child sessions.
-- The CLI fallback (`opencode run --format json`, no reasoning deltas) emits
-  step/tool/completed-text/error events into the same journal.
-- Every journal string is sanitized (ANSI/control chars removed, BotFather/
-  GitHub/`sk-`/Bearer/key-value secrets redacted, registered server secrets
-  redacted) and capped; tool lines are compact safe metadata only (no file
-  contents, outputs, diffs, prompts or raw provider metadata); final
-  `log_lines` are max 3 × 160 chars; message/answer caps stay under 4096.
-- `job` JSON keeps a safe compact `last_action`, `step`, `session_id`,
-  `final_answer`, `events_file` and `report` path. Raw server events are
-  written to the local run log (redacted with known secrets). The runner has
-  no Bot API code, no Telegram token/chat credential resolution and no
-  `notifications.py` module; `telegram.token_file`/`chat_id_file` legacy config
-  keys are tolerated but ignored.
+### OpenCode v2 server
 
 OpenCode v2 server discovery/configuration: `opencode.transport` (`auto`
 default, `server`, `cli`), env overrides `AUTOPILOT_OPENCODE_URL` /
@@ -1136,16 +946,12 @@ default, `server`, `cli`), env overrides `AUTOPILOT_OPENCODE_URL` /
 file (`$XDG_STATE_HOME/opencode/service.json` →
 `~/.local/state/opencode/service.json` → legacy
 `~/.config/opencode/service.json`; fields `url`, `password`, optional
-`version`/`pid`). Credentials and passwords are never printed or stored in
-job JSON/logs. In `auto` mode an unavailable server falls back to the legacy
-CLI streaming path (`opencode run --format json`; no reasoning deltas there);
+`version`/`pid`). Credentials and passwords are never printed or stored in run
+output/logs. In `auto` mode an unavailable server falls back to the legacy CLI
+streaming path (`opencode run --format json`; no reasoning deltas there);
 `server` mode fails instead of falling back. Headless auto-approval replies
-`once` to `permission.asked` for the job session (equivalent to `--auto`,
+`once` to `permission.asked` for the task session (equivalent to `--auto`,
 without widening explicitly denied rules).
-
-In chat, the generated orchestrator translates owner wording: default is
-`full`, «тихо»/compact → `--notify compact`, «только финал»/slim →
-`--notify slim`, and silence/«выключи» → `--notify off`.
 
 ## Setting up a new project
 

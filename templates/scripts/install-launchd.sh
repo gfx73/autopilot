@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install (or reinstall) local autopilot launchd agents for this repository.
-# Usage: scripts/install-launchd.sh [all|queue|cycle|bot]
+# Usage: scripts/install-launchd.sh [all|queue|bot]
 set -eu
 
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -78,7 +78,6 @@ install_one() {
 case "$MODE" in
   all)
     install_one queue
-    install_one cycle
     if [ -f "$BOT_ENV" ]; then
       check_bot
       install_one telegram-bot
@@ -86,7 +85,7 @@ case "$MODE" in
       echo "skipping telegram-bot: $BOT_ENV not configured (run scripts/setup-telegram-bot.sh)"
     fi
     ;;
-  queue|cycle|bot)
+  queue|bot)
     if [ "$MODE" = "bot" ]; then
       check_bot
       install_one telegram-bot
@@ -95,7 +94,7 @@ case "$MODE" in
     fi
     ;;
   *)
-    echo "usage: $0 [all|queue|cycle|bot]" >&2
+    echo "usage: $0 [all|queue|bot]" >&2
     exit 2
     ;;
 esac

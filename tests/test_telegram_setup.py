@@ -220,14 +220,17 @@ class TelegramSetupTests(unittest.TestCase):
         self.assertIn("TASK_LIMIT=10\n", content)
         self.assertIn("SCHEDULED_TASK_EXECUTION_TIMEOUT_MINUTES=180\n", content)
         self.assertIn(f"AUTOPILOT_PROJECT_ROOTS={self.home}/opencode\n", content)
-        self.assertIn("AUTOPILOT_NOTIFY_MODE=full\n", content)
-        self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=45", content)
         self.assertIn("AUTOPILOT_POLL_MS=1000\n", content)
-        self.assertIn("AUTOPILOT_JOB_CATCHUP_MINUTES=60\n", content)
-        self.assertIn("AUTOPILOT_MERGE_TIMEOUT_MINUTES=25\n", content)
-        self.assertIn("AUTOPILOT_MERGE_POLL_SECONDS=15\n", content)
-        self.assertIn("AUTOPILOT_MERGE_CONFIRMATION=true\n", content)
         self.assertIn("AUTOPILOT_STATE_PRUNE_DAYS=14\n", content)
+        for removed in (
+            "AUTOPILOT_NOTIFY_MODE",
+            "AUTOPILOT_HEARTBEAT_SECONDS",
+            "AUTOPILOT_JOB_CATCHUP_MINUTES",
+            "AUTOPILOT_MERGE_TIMEOUT_MINUTES",
+            "AUTOPILOT_MERGE_POLL_SECONDS",
+            "AUTOPILOT_MERGE_CONFIRMATION",
+        ):
+            self.assertNotIn(removed, content)
 
         self.assertTrue((self.install_dir / "dist" / "cli.js").is_file())
         stamp = (self.install_dir / ".installed-ref").read_text(encoding="utf-8")
@@ -606,33 +609,34 @@ class TemplateRenderingTests(unittest.TestCase):
             {
                 "bot_repo": "example/fork-bot",
                 "bot_ref": "v0.31.2-autopilot.7",
-                "notifications": "slim",
-                "heartbeat_seconds": 30,
-                "job_catchup_minutes": 5,
-                "merge_timeout_minutes": 40,
-                "merge_poll_seconds": 7,
-                "merge_confirmation": False,
             }
         )
         variables = template_variables(cfg, ROOT)
         self.assertEqual(variables["TELEGRAM_BOT_REPO"], "example/fork-bot")
         self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.2-autopilot.7")
-        self.assertEqual(variables["TELEGRAM_HEARTBEAT_SECONDS"], "30")
-        self.assertEqual(variables["TELEGRAM_JOB_CATCHUP_MINUTES"], "5")
-        self.assertEqual(variables["TELEGRAM_MERGE_TIMEOUT_MINUTES"], "40")
-        self.assertEqual(variables["TELEGRAM_MERGE_POLL_SECONDS"], "7")
-        self.assertEqual(variables["TELEGRAM_MERGE_CONFIRMATION"], "false")
+        for removed in (
+            "TELEGRAM_NOTIFICATIONS",
+            "TELEGRAM_HEARTBEAT_SECONDS",
+            "TELEGRAM_JOB_CATCHUP_MINUTES",
+            "TELEGRAM_MERGE_TIMEOUT_MINUTES",
+            "TELEGRAM_MERGE_POLL_SECONDS",
+            "TELEGRAM_MERGE_CONFIRMATION",
+        ):
+            self.assertNotIn(removed, variables)
 
         script = render_template((ROOT / "templates" / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8"), variables)
         self.assertIn("BOT_REPO='example/fork-bot'", script)
         self.assertIn("BOT_REF='v0.31.2-autopilot.7'", script)
         self.assertIn("PROJECTS_ROOT='~/opencode'", script)
-        self.assertIn("AUTOPILOT_NOTIFY_MODE=%s\\n' \"slim\"", script)
-        self.assertIn("AUTOPILOT_HEARTBEAT_SECONDS=%s\\n' \"30\"", script)
-        self.assertIn("AUTOPILOT_JOB_CATCHUP_MINUTES=%s\\n' \"5\"", script)
-        self.assertIn("AUTOPILOT_MERGE_TIMEOUT_MINUTES=%s\\n' \"40\"", script)
-        self.assertIn("AUTOPILOT_MERGE_POLL_SECONDS=%s\\n' \"7\"", script)
-        self.assertIn("AUTOPILOT_MERGE_CONFIRMATION=%s\\n' \"false\"", script)
+        for removed in (
+            "AUTOPILOT_NOTIFY_MODE",
+            "AUTOPILOT_HEARTBEAT_SECONDS",
+            "AUTOPILOT_JOB_CATCHUP_MINUTES",
+            "AUTOPILOT_MERGE_TIMEOUT_MINUTES",
+            "AUTOPILOT_MERGE_POLL_SECONDS",
+            "AUTOPILOT_MERGE_CONFIRMATION",
+        ):
+            self.assertNotIn(removed, script)
         self.assertIsNone(re.search(r"\{\{[A-Z_]+\}\}", script))
 
         plist = render_template(PLIST_TEMPLATE.read_text(encoding="utf-8"), variables)

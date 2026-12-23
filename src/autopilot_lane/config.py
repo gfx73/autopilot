@@ -19,12 +19,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .job_events import (
-    DEFAULT_HEARTBEAT_SECONDS,
-    DEFAULT_NOTIFY_MODE,
-    NOTIFY_MODES,
-)
-
 CONFIG_FILENAME = "autopilot.config.json"
 LOCK_FILENAME = "autopilot.lock.json"
 VERSION_FILENAME = "VERSION"
@@ -54,9 +48,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_timeout_minutes": 180,
         "queue_interval_seconds": 600,
         "queue_timeout_minutes": 180,
-        "cycle_timeout_minutes": 90,
-        "cycle_hour": 10,
-        "cycle_minute": 0,
     },
     "agent": {
         "default_agent": "autopilot",
@@ -79,11 +70,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "upstream": "autopilot-upstream",
     },
     "dispatch": {
-        "default_route": "local",
+        "default_route": "queue",
         "command": "scripts/autopilot-local",
-        "intent_prefix": "/ship",
         "worktree_root": ".autopilot/worktrees",
-        "job_root": ".autopilot/jobs",
         "worktree_ttl_hours": 72,
         "auto_issue": True,
         "notify_origin_resume": False,
@@ -93,14 +82,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "locale": "ru",
         "task_limit": 10,
         "scheduled_timeout_minutes": 180,
-        "notifications": DEFAULT_NOTIFY_MODE,
-        "heartbeat_seconds": DEFAULT_HEARTBEAT_SECONDS,
         "bot_repo": DEFAULT_TELEGRAM_BOT_REPO,
         "bot_ref": DEFAULT_TELEGRAM_BOT_REF,
-        "job_catchup_minutes": 60,
-        "merge_confirmation": True,
-        "merge_timeout_minutes": 25,
-        "merge_poll_seconds": 15,
     },
     "opencode": {
         "transport": "auto",
@@ -202,21 +185,19 @@ def validate_config(cfg: dict[str, Any]) -> None:
         problems.append("dispatch must be an object")
     else:
         dispatch = dispatch or {}
-        if dispatch.get("default_route", "local") not in ("local", "queue", "cloud"):
-            problems.append("dispatch.default_route must be local, queue, or cloud")
-        for key in ("command", "intent_prefix"):
-            value = dispatch.get(key, "")
-            if not isinstance(value, str) or not value.strip():
-                problems.append(f"dispatch.{key} must be a non-empty string")
-        for key in ("worktree_root", "job_root"):
-            value = dispatch.get(key, "")
-            if (
-                not isinstance(value, str)
-                or not value.strip()
-                or value.startswith("/")
-                or ".." in value.split("/")
-            ):
-                problems.append(f"dispatch.{key} must be a relative path inside the project")
+        if dispatch.get("default_route", "queue") not in ("queue", "cloud"):
+            problems.append("dispatch.default_route must be queue or cloud")
+        value = dispatch.get("command", "")
+        if not isinstance(value, str) or not value.strip():
+            problems.append("dispatch.command must be a non-empty string")
+        value = dispatch.get("worktree_root", "")
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or value.startswith("/")
+            or ".." in value.split("/")
+        ):
+            problems.append("dispatch.worktree_root must be a relative path inside the project")
         ttl = dispatch.get("worktree_ttl_hours", 72)
         if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl < 0:
             problems.append("dispatch.worktree_ttl_hours must be a non-negative number")
@@ -228,14 +209,6 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if telegram is not None and not isinstance(telegram, dict):
         problems.append("telegram must be an object")
     elif isinstance(telegram, dict):
-        notifications = telegram.get("notifications", DEFAULT_NOTIFY_MODE)
-        if notifications not in NOTIFY_MODES:
-            problems.append(
-                "telegram.notifications must be one of " + ", ".join(NOTIFY_MODES)
-            )
-        value = telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-            problems.append("telegram.heartbeat_seconds must be a positive number")
         bot_repo = telegram.get("bot_repo", DEFAULT_TELEGRAM_BOT_REPO)
         if not isinstance(bot_repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", bot_repo or ""):
             problems.append("telegram.bot_repo must look like OWNER/REPO")
@@ -254,20 +227,6 @@ def validate_config(cfg: dict[str, Any]) -> None:
             problems.append(
                 "telegram.projects_root must be a non-empty path without control characters or single quotes"
             )
-        for key, default_value, minimum in (
-            ("job_catchup_minutes", 60, 0),
-            ("merge_timeout_minutes", 25, 0),
-            ("merge_poll_seconds", 15, 0),
-        ):
-            value = telegram.get(key, default_value)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or value < minimum
-            ):
-                problems.append(f"telegram.{key} must be a non-negative number")
-        if not isinstance(telegram.get("merge_confirmation", True), bool):
-            problems.append("telegram.merge_confirmation must be true or false")
     opencode = cfg.get("opencode")
     if opencode is not None and not isinstance(opencode, dict):
         problems.append("opencode must be an object")
@@ -421,9 +380,6 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "DEFAULT_TIMEOUT_MINUTES": str(runner.get("default_timeout_minutes", 180)),
         "QUEUE_INTERVAL_SECONDS": str(runner.get("queue_interval_seconds", 600)),
         "QUEUE_TIMEOUT_MINUTES": str(runner.get("queue_timeout_minutes", 180)),
-        "CYCLE_TIMEOUT_MINUTES": str(runner.get("cycle_timeout_minutes", 90)),
-        "CYCLE_HOUR": str(runner.get("cycle_hour", 10)),
-        "CYCLE_MINUTE": str(runner.get("cycle_minute", 0)),
         "MODEL": model,
         "MODEL_PROVIDER": provider,
         "MODEL_ID": model_id,
@@ -435,20 +391,13 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "TELEGRAM_LOCALE": str(telegram.get("locale", "ru")),
         "TELEGRAM_TASK_LIMIT": str(telegram.get("task_limit", 10)),
         "TELEGRAM_SCHEDULED_TIMEOUT_MINUTES": str(telegram.get("scheduled_timeout_minutes", 180)),
-        "TELEGRAM_NOTIFICATIONS": str(telegram.get("notifications", DEFAULT_NOTIFY_MODE)),
         "TELEGRAM_BOT_REPO": str(telegram.get("bot_repo", DEFAULT_TELEGRAM_BOT_REPO)),
         "TELEGRAM_BOT_REF": str(telegram.get("bot_ref", DEFAULT_TELEGRAM_BOT_REF)),
-        "TELEGRAM_HEARTBEAT_SECONDS": str(telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)),
-        "TELEGRAM_JOB_CATCHUP_MINUTES": str(telegram.get("job_catchup_minutes", 60)),
-        "TELEGRAM_MERGE_CONFIRMATION": "true" if telegram.get("merge_confirmation", True) else "false",
-        "TELEGRAM_MERGE_TIMEOUT_MINUTES": str(telegram.get("merge_timeout_minutes", 25)),
-        "TELEGRAM_MERGE_POLL_SECONDS": str(telegram.get("merge_poll_seconds", 15)),
         "UPSTREAM_LABEL": str(labels.get("upstream", "autopilot-upstream")),
         "BRANCH_LOCAL_PREFIX": str(branches.get("local_prefix", "local/")),
         "BRANCH_CLOUD_PREFIX": str(branches.get("cloud_prefix", "repo-assist/")),
         "DISPATCH_COMMAND": str(dispatch.get("command", "scripts/autopilot-local")),
-        "DISPATCH_INTENT_PREFIX": str(dispatch.get("intent_prefix", "/ship")),
-        "DISPATCH_DEFAULT_ROUTE": str(dispatch.get("default_route", "local")),
+        "DISPATCH_DEFAULT_ROUTE": str(dispatch.get("default_route", "queue")),
         "DISPATCH_WORKTREE_ROOT": str(dispatch.get("worktree_root", ".autopilot/worktrees")),
         "DISPATCH_AUTO_ISSUE": "true" if dispatch.get("auto_issue", True) else "false",
     }

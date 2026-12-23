@@ -1,6 +1,6 @@
 #!/bin/sh
 # Thin wrapper for the local autopilot runner.
-# Usage: scripts/autopilot-local [options] <cycle|task|research|prompt|worktree|dispatch|merge|job|queue|doctor>
+# Usage: scripts/autopilot-local [options] <worktree|dispatch|merge|queue|doctor>
 set -eu
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 if [ -f "$REPO_ROOT/autopilot/VERSION" ]; then

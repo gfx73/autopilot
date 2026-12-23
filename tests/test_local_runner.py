@@ -13,6 +13,7 @@ from unittest import mock
 from autopilot_lane.local_runner import (
     LocalRunner,
     RunnerError,
+    build_parser,
     encode_issue_metadata,
     main as runner_main,
     parse_issue_base,
@@ -39,7 +40,7 @@ if args[:2] == ["issue", "view"]:
         "body": os.environ.get("FAKE_ISSUE_BODY", "Add tests for the widget."),
         "labels": [{"name": name} for name in labels],
         "comments": [],
-        "state": "OPEN",
+        "state": os.environ.get("FAKE_ISSUE_STATE", "OPEN"),
     }))
 elif args[:2] == ["issue", "edit"]:
     print("")
@@ -94,7 +95,6 @@ if env_log:
             "PWD": os.environ.get("PWD"),
             "cwd": os.getcwd(),
             "AUTOPILOT_TASK_MODE": os.environ.get("AUTOPILOT_TASK_MODE"),
-            "AUTOPILOT_JOB_ID": os.environ.get("AUTOPILOT_JOB_ID"),
         }, fh)
 
 mode = os.environ.get("FAKE_OPENCODE_MODE", "changed")
@@ -284,23 +284,22 @@ class LocalRunnerTestBase(unittest.TestCase):
             "TELEGRAM_BOT_TOKEN": "",
             "TELEGRAM_ALLOWED_USER_ID": "",
             "AUTOPILOT_TASK_MODE": "",
-            "AUTOPILOT_JOB_ID": "",
             "OPENCODE_SESSION_ID": "",
             **extra,
         }
 
 
-class TaskModeTests(LocalRunnerTestBase):
-    def test_task_claims_commits_pushes_and_opens_draft_pr(self) -> None:
+class WorktreeIssueTests(LocalRunnerTestBase):
+    def test_worktree_issue_claims_commits_pushes_and_opens_draft_pr(self) -> None:
         runner = self.make_runner()
         env_log = self.root / "opencode-env.json"
         with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_ENV=str(env_log)), clear=False):
-            url = runner.task(7)
+            outcome = runner.worktree("", issue=7)
 
-        self.assertEqual(url, "https://example.test/pull/99")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(outcome.url, "https://example.test/pull/99")
         env_data = json.loads(env_log.read_text())
-        self.assertEqual(Path(env_data["PWD"]).resolve(), self.repo.resolve())
-        self.assertEqual(Path(env_data["cwd"]).resolve(), self.repo.resolve())
+        self.assertTrue(Path(env_data["cwd"]).is_relative_to(self.repo.resolve()))
         commands = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
         self.assertIn(["issue", "view", "7", "--json", "number,title,body,labels,comments,state"], commands)
         self.assertIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
@@ -327,22 +326,24 @@ class TaskModeTests(LocalRunnerTestBase):
         self.assertEqual(call[call.index("--agent") + 1], "autopilot-worker")
         self.assertIn("--model", call)
         self.assertTrue(any("Add tests for the widget." in part for part in call))
+        self.assertFalse(any("{{" in part for part in call))
         self.assertEqual(runner.current_branch(), "main")
 
     def test_unapproved_issue_is_rejected_without_claiming(self) -> None:
         with mock.patch.dict(os.environ, self.env(FAKE_ISSUE_LABELS='["local"]'), clear=False):
             with self.assertRaisesRegex(RunnerError, "not labelled 'approved'"):
-                self.make_runner().task(7)
+                self.make_runner().worktree("", issue=7)
 
         commands = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
         self.assertNotIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
         self.assertFalse(self.opencode_log.exists())
 
-    def test_noop_task_creates_no_pr_and_cleans_branch(self) -> None:
+    def test_worktree_issue_noop_cleans_branch_and_releases_wip(self) -> None:
         with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="noop"), clear=False):
-            url = self.make_runner().task(7)
+            outcome = self.make_runner().worktree("", issue=7)
 
-        self.assertIsNone(url)
+        self.assertEqual(outcome.status, "noop")
+        self.assertIsNone(outcome.url)
         commands = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
         self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in commands))
         self.assertIn(["issue", "edit", "7", "--remove-label", "local-wip"], commands)
@@ -350,15 +351,17 @@ class TaskModeTests(LocalRunnerTestBase):
         self.assertNotIn("local/issue-7", branches)
         self.assertEqual(self.make_runner().current_branch(), "main")
 
-    def test_agent_failure_is_reported_and_unclaims(self) -> None:
+    def test_worktree_issue_agent_failure_is_reported_and_unclaims(self) -> None:
         with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="fail"), clear=False):
-            url = self.make_runner().task(7)
+            outcome = self.make_runner().worktree("", issue=7)
 
-        self.assertIsNone(url)
+        self.assertEqual(outcome.status, "failed")
+        self.assertIsNone(outcome.url)
         commands = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
         comments = [cmd for cmd in commands if cmd[:2] == ["issue", "comment"]]
         self.assertTrue(any("failed with exit code 3" in cmd[-1] for cmd in comments))
         self.assertIn(["issue", "edit", "7", "--remove-label", "local-wip"], commands)
+        self.assertTrue(Path(outcome.worktree).is_dir())
 
 
 class AgentSelectionTests(LocalRunnerTestBase):
@@ -424,7 +427,7 @@ class AgentSelectionTests(LocalRunnerTestBase):
                     "--gh-bin", str(self.fake_gh),
                     "--timeout-minutes", "1",
                     "--agent", "cli-worker",
-                    "worktree", "--notify", "off", "Noop task",
+                    "worktree", "Noop task",
                 ])
         self.assertEqual(code, 0, out.getvalue())
         calls = self.opencode_calls()
@@ -579,36 +582,48 @@ class IsolatedWorktreeTests(LocalRunnerTestBase):
         self.assertNotIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
         self.assertFalse(self.opencode_log.exists())
 
-    def test_worktree_detach_runs_background_job_and_reports_status(self) -> None:
-        runner = self.make_runner()
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Implement widget tests", detach=True)
-            self.assertEqual(outcome.status, "detached")
-            self.assertIsNotNone(outcome.job_id)
-            job_id = outcome.job_id
-            deadline = time.time() + 30
-            data = runner.job_status(job_id)
-            while data.get("status") in ("queued", "running") and time.time() < deadline:
-                time.sleep(0.1)
-                data = runner.job_status(job_id)
-        self.assertNotIn(data.get("status"), ("queued", "running"))
-        self.assertEqual(data.get("status"), "changed")
-        self.assertEqual(data.get("url"), "https://example.test/pull/99")
-        self.assertTrue(Path(data["log"]).is_file())
-        self.assertEqual(git(self.repo, "status", "--porcelain").stdout.strip(), "")
-        worktrees = self.repo / ".autopilot" / "worktrees"
-        if worktrees.exists():
-            self.assertEqual([p for p in worktrees.iterdir()], [])
-
-    def test_dispatch_local_default_uses_worktree_without_issue(self) -> None:
+    def test_dispatch_default_creates_queue_issue_with_approved_local_labels(self) -> None:
         with mock.patch.dict(os.environ, self.env(), clear=False):
             outcome = self.make_runner().dispatch("Implement widget tests")
 
-        self.assertEqual(outcome.status, "changed")
-        self.assertEqual(outcome.url, "https://example.test/pull/99")
+        self.assertEqual(outcome.status, "issue-created")
+        self.assertEqual(outcome.url, "https://example.test/issues/42")
+        self.assertEqual(outcome.issue_number, 42)
         commands = self.gh_commands()
-        self.assertFalse(any(cmd[:2] == ["issue", "create"] for cmd in commands))
-        self.assertTrue(any(cmd[:2] == ["pr", "create"] for cmd in commands))
+        self.assertIn(
+            ["issue", "edit", "42", "--add-label", "approved", "--add-label", "local"],
+            commands,
+        )
+        create = [cmd for cmd in commands if cmd[:2] == ["issue", "create"]][0]
+        body = create[create.index("--body") + 1]
+        self.assertIn("Implement widget tests", body)
+        self.assertIn("Route: queue", body)
+        self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in commands))
+        self.assertFalse(self.opencode_log.exists())
+
+    def test_dispatch_rejects_local_route_and_removed_flags(self) -> None:
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            with self.assertRaisesRegex(RunnerError, "unknown dispatch route: local"):
+                self.make_runner().dispatch("Implement widget tests", route="local")
+        parser = build_parser()
+        for argv in (
+            ["dispatch", "--detach", "task"],
+            ["dispatch", "--notify", "off", "task"],
+            ["dispatch", "--issue", "7", "task"],
+            ["dispatch", "--force", "task"],
+            ["worktree", "--detach", "task"],
+            ["worktree", "--notify", "off", "task"],
+            ["worktree", "--job-id", "x", "task"],
+            ["cycle"],
+            ["task", "7"],
+            ["research", "question"],
+            ["prompt", "instructions"],
+            ["job", "abc"],
+        ):
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        parser.parse_args(argv)
 
     def test_dispatch_queue_creates_issue_with_approved_local_labels(self) -> None:
         with mock.patch.dict(os.environ, self.env(), clear=False):
@@ -682,7 +697,7 @@ class IsolatedWorktreeTests(LocalRunnerTestBase):
         metadata3, _ = parse_issue_metadata(body3)
         self.assertNotIn("origin_session_id", metadata3)
 
-    def test_cli_fallback_with_origin_marker_skips_notification_gracefully(self) -> None:
+    def test_cli_fallback_worktree_issue_skips_notification_gracefully(self) -> None:
         marker = encode_issue_metadata({"origin_session_id": "ses_origin_queue"})
         body = f"Add tests for the widget.\n\n{marker}\n"
         env = self.env(
@@ -695,9 +710,10 @@ class IsolatedWorktreeTests(LocalRunnerTestBase):
         )
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
-            url = self.make_runner().task(7)
+            outcome = self.make_runner().worktree("", issue=7)
 
-        self.assertEqual(url, "https://example.test/pull/99")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(outcome.url, "https://example.test/pull/99")
         calls = [json.loads(line) for line in self.opencode_log.read_text().splitlines()]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], "run")
@@ -780,30 +796,6 @@ class IsolatedWorktreeTests(LocalRunnerTestBase):
         self.assertFalse(stale_path.exists())
         self.assertNotIn(old_branch, git(self.repo, "branch", "--list").stdout)
         self.assertFalse(Path(outcome.worktree).exists())
-
-    def test_detach_lock_contention_marks_job_failed(self) -> None:
-        runner = self.make_runner()
-        with run_lock(runner.lock_path, "holder"):
-            with mock.patch.dict(os.environ, self.env(), clear=False):
-                outcome = runner.worktree("Implement widget tests", detach=True)
-                self.assertEqual(outcome.status, "detached")
-                job_id = outcome.job_id
-                deadline = time.time() + 20
-                data = runner.job_status(job_id)
-                while data.get("status") in ("queued", "running") and time.time() < deadline:
-                    time.sleep(0.1)
-                    data = runner.job_status(job_id)
-        self.assertEqual(data.get("status"), "failed")
-        self.assertIn("another local autopilot run is active", data.get("message", ""))
-        self.assertTrue(Path(data["log"]).is_file())
-
-    def test_job_status_missing_job_raises(self) -> None:
-        runner = self.make_runner()
-        with self.assertRaisesRegex(RunnerError, "job not found"):
-            runner.job_status("no-such-job")
-        with self.assertRaisesRegex(RunnerError, "invalid job id"):
-            runner.job_status("../autopilot.config")
-
 
 class StackedBaseTests(LocalRunnerTestBase):
     def gh_commands(self) -> list[list[str]]:
@@ -901,7 +893,7 @@ class StackedBaseTests(LocalRunnerTestBase):
         self.assertNotIn(outcome.branch, remote_heads)
         self.assertFalse(Path(outcome.worktree).exists())
 
-    def test_resolve_base_formats_and_job_lookup(self) -> None:
+    def test_resolve_base_formats_without_job_lookup(self) -> None:
         self.create_parent_branch()
         runner = self.make_runner()
         with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW=self.open_pr_json()), clear=False):
@@ -915,17 +907,9 @@ class StackedBaseTests(LocalRunnerTestBase):
             self.assertEqual(resolved.kind, "branch")
             self.assertEqual(resolved.ref, "origin/feature/parent")
 
-            runner.job_dir.mkdir(parents=True, exist_ok=True)
-            runner._write_job("job-abc", {"job_id": "job-abc", "branch": "feature/parent"})
-            resolved = runner.resolve_base("job-abc")
-            self.assertEqual(resolved.ref, "origin/feature/parent")
-            runner._write_job(
-                "job-url",
-                {"job_id": "job-url", "url": "https://github.com/acme/repo/pull/15"},
-            )
-            resolved = runner.resolve_base("job-url")
-            self.assertEqual(resolved.branch, "feature/parent")
-            self.assertEqual(resolved.pr_number, 15)
+            # Job-id refs are no longer resolved: they are treated as branch names.
+            with self.assertRaisesRegex(RunnerError, "not found on origin"):
+                runner.resolve_base("job-abc")
 
         pr_views = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "view"]]
         self.assertTrue(pr_views)
@@ -986,14 +970,15 @@ class StackedBaseTests(LocalRunnerTestBase):
         self.assertFalse(self.opencode_log.exists())
         self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in self.gh_commands()))
 
-    def test_task_uses_stacked_base_from_issue_metadata_and_strips_marker(self) -> None:
+    def test_worktree_issue_uses_stacked_base_from_issue_metadata_and_strips_marker(self) -> None:
         parent_sha = self.create_parent_branch()
         marker = encode_issue_metadata({"base": "feature/parent"})
         body = f"Add tests for the widget.\n\n{marker}\n"
         with mock.patch.dict(os.environ, self.env(FAKE_ISSUE_BODY=body), clear=False):
-            url = self.make_runner().task(7)
+            outcome = self.make_runner().worktree("", issue=7)
 
-        self.assertEqual(url, "https://example.test/pull/99")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(outcome.url, "https://example.test/pull/99")
         commands = self.gh_commands()
         pr_calls = [cmd for cmd in commands if cmd[:2] == ["pr", "create"]]
         branch = pr_calls[0][pr_calls[0].index("--head") + 1]
@@ -1004,11 +989,12 @@ class StackedBaseTests(LocalRunnerTestBase):
         self.assertIn("Add tests for the widget.", prompt)
         self.assertNotIn("autopilot-meta", prompt)
 
-    def test_task_explicit_base_argument(self) -> None:
+    def test_worktree_issue_explicit_base_argument(self) -> None:
         parent_sha = self.create_parent_branch()
         with mock.patch.dict(os.environ, self.env(), clear=False):
-            url = self.make_runner().task(7, base="feature/parent")
-        self.assertEqual(url, "https://example.test/pull/99")
+            outcome = self.make_runner().worktree("", issue=7, base="feature/parent")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(outcome.url, "https://example.test/pull/99")
         pr_calls = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "create"]]
         branch = pr_calls[0][pr_calls[0].index("--head") + 1]
         self.assertTrue(self.remote_is_ancestor(parent_sha, branch))
@@ -1066,22 +1052,6 @@ class StackedBaseTests(LocalRunnerTestBase):
         self.assertTrue(any("could not complete" in cmd[-1] and "feature/missing" in cmd[-1] for cmd in comments))
         self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in commands))
         self.assertFalse(self.opencode_log.exists())
-
-    def test_detached_worktree_with_base_passes_base_to_job(self) -> None:
-        parent_sha = self.create_parent_branch()
-        runner = self.make_runner()
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Child task", detach=True, base="feature/parent")
-            self.assertEqual(outcome.status, "detached")
-            job_id = outcome.job_id
-            deadline = time.time() + 30
-            data = runner.job_status(job_id)
-            while data.get("status") in ("queued", "running") and time.time() < deadline:
-                time.sleep(0.1)
-                data = runner.job_status(job_id)
-        self.assertEqual(data.get("status"), "changed")
-        self.assertEqual(data.get("base_ref"), "feature/parent")
-        self.assertTrue(self.remote_is_ancestor(parent_sha, data.get("branch")))
 
     def test_worktree_issue_honors_metadata_base_and_explicit_base_overrides(self) -> None:
         parent_sha = self.create_parent_branch()
@@ -1180,17 +1150,107 @@ class IssueMetadataTests(unittest.TestCase):
 
 
 class QueueAndDoctorTests(LocalRunnerTestBase):
+    def gh_commands(self) -> list[list[str]]:
+        if not self.gh_log.exists():
+            return []
+        return [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+
     def test_queue_picks_first_approved_local_issue(self) -> None:
         with mock.patch.dict(os.environ, self.env(), clear=False):
             urls = self.make_runner().queue()
 
         self.assertEqual(urls, ["https://example.test/pull/99"])
-        commands = [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+        commands = self.gh_commands()
         self.assertIn(
             ["issue", "list", "--state", "open", "--label", "approved", "--label", "local",
              "--json", "number,title,labels", "--limit", "50"],
             commands,
         )
+        # The queue executes the picked issue through the isolated worktree
+        # executor, which claims it and opens the draft PR.
+        self.assertIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
+        self.assertTrue(any(cmd[:2] == ["pr", "create"] for cmd in commands))
+
+    def test_queue_specific_issue_targeting(self) -> None:
+        for target in (7,):
+            with self.subTest(target=target):
+                self.gh_log.unlink(missing_ok=True)
+                self.opencode_log.unlink(missing_ok=True)
+                (self.repo / ".autopilot" / "logs").mkdir(parents=True, exist_ok=True)
+                with mock.patch.dict(os.environ, self.env(), clear=False):
+                    urls = self.make_runner().queue(target)
+                self.assertEqual(urls, ["https://example.test/pull/99"])
+                commands = self.gh_commands()
+                self.assertFalse(any(cmd[:2] == ["issue", "list"] for cmd in commands))
+                self.assertIn(["issue", "view", "7", "--json", "number,title,body,labels,comments,state"], commands)
+                self.assertIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
+
+    def test_queue_target_validation_errors(self) -> None:
+        cases = [
+            ({"FAKE_ISSUE_STATE": "CLOSED"}, "not open"),
+            ({"FAKE_ISSUE_LABELS": '["approved"]'}, "missing required label"),
+            ({"FAKE_ISSUE_LABELS": '["local"]'}, "missing required label"),
+            ({"FAKE_ISSUE_LABELS": '["approved", "local", "local-wip"]'}, "already claimed"),
+        ]
+        for extra, pattern in cases:
+            with self.subTest(extra=extra):
+                self.gh_log.unlink(missing_ok=True)
+                with mock.patch.dict(os.environ, self.env(**extra), clear=False):
+                    with self.assertRaisesRegex(RunnerError, pattern):
+                        self.make_runner().queue(7)
+                commands = self.gh_commands()
+                self.assertFalse(any(cmd[:2] == ["issue", "edit"] for cmd in commands))
+                self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in commands))
+                self.assertFalse(self.opencode_log.exists())
+
+    def test_queue_cli_accepts_positional_and_flag_target(self) -> None:
+        for argv_tail in (["queue", "7"], ["queue", "--issue", "7"]):
+            with self.subTest(argv_tail=argv_tail):
+                self.gh_log.unlink(missing_ok=True)
+                self.opencode_log.unlink(missing_ok=True)
+                out = io.StringIO()
+                with mock.patch.dict(
+                    os.environ, self.env(FAKE_OPENCODE_MODE="noop"), clear=False
+                ), contextlib.redirect_stdout(out):
+                    code = runner_main([
+                        "--repo", str(self.repo),
+                        "--opencode-bin", str(self.fake_opencode),
+                        "--gh-bin", str(self.fake_gh),
+                        "--timeout-minutes", "1",
+                        *argv_tail,
+                    ])
+                self.assertEqual(code, 0, out.getvalue())
+                commands = self.gh_commands()
+                self.assertIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
+
+    def test_queue_cli_rejects_conflicting_targets_and_invalid_target(self) -> None:
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(), clear=False), \
+                contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = runner_main([
+                "--repo", str(self.repo),
+                "--opencode-bin", str(self.fake_opencode),
+                "--gh-bin", str(self.fake_gh),
+                "queue", "7", "--issue", "8",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("conflicting queue issue targets", err.getvalue())
+
+        self.gh_log.unlink(missing_ok=True)
+        err = io.StringIO()
+        with mock.patch.dict(
+            os.environ, self.env(FAKE_ISSUE_LABELS='["approved"]'), clear=False
+        ), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = runner_main([
+                "--repo", str(self.repo),
+                "--opencode-bin", str(self.fake_opencode),
+                "--gh-bin", str(self.fake_gh),
+                "queue", "7",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("missing required label", err.getvalue())
 
     def test_doctor_reports_ok_with_fake_binaries(self) -> None:
         with mock.patch.dict(os.environ, self.env(), clear=False):
@@ -1254,7 +1314,7 @@ class MergeCommandTests(LocalRunnerTestBase):
     def write_queue(self, items: list[dict[str, object]]) -> None:
         self.view_queue.write_text(json.dumps(items), encoding="utf-8")
 
-    def test_target_resolution_number_hash_url_branch_and_job_id(self) -> None:
+    def test_target_resolution_number_hash_url_branch(self) -> None:
         runner = self.make_runner()
         list_payload = json.dumps([
             {"number": 16, "state": "OPEN", "url": "https://example.test/pull/16"}
@@ -1272,22 +1332,14 @@ class MergeCommandTests(LocalRunnerTestBase):
             outcome = runner.merge("feature/merge-me", wait=False)
             self.assertEqual(outcome.pr_number, 16)
 
-            runner.job_dir.mkdir(parents=True, exist_ok=True)
-            runner._write_job("job-url", {
-                "job_id": "job-url",
-                "url": "https://example.test/acme/repo/pull/16",
-            })
-            outcome = runner.merge("job-url", wait=False)
-            self.assertEqual(outcome.pr_number, 16)
-
-            runner._write_job("job-branch", {"job_id": "job-branch", "branch": "local/issue-16-feature"})
-            outcome = runner.merge("job-branch", wait=False)
-            self.assertEqual(outcome.pr_number, 16)
-
         commands = self.gh_commands()
         lists = [cmd for cmd in commands if cmd[:2] == ["pr", "list"]]
         self.assertTrue(any("feature/merge-me" in cmd for cmd in lists))
-        self.assertTrue(any("local/issue-16-feature" in cmd for cmd in lists))
+
+    def test_job_id_merge_target_is_not_resolved(self) -> None:
+        with mock.patch.dict(os.environ, self.merge_env(), clear=False):
+            with self.assertRaisesRegex(RunnerError, r"no pull request found|invalid merge target"):
+                self.make_runner().merge("job-empty")
 
     def test_draft_is_marked_ready_then_checks_are_waited_again(self) -> None:
         self.merge_state.write_text(json.dumps(self.pr_json(isDraft=True)), encoding="utf-8")
@@ -1499,20 +1551,31 @@ class MergeCommandTests(LocalRunnerTestBase):
         self.assertEqual(merges, [["pr", "merge", "16", "--squash", "--delete-branch"]])
 
     def test_guard_refuses_task_mode_marker(self) -> None:
-        for marker_env in (
-            {"AUTOPILOT_TASK_MODE": "1"},
-            {"AUTOPILOT_JOB_ID": "job-123"},
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_PR=json.dumps(self.pr_json()),
+                AUTOPILOT_TASK_MODE="1",
+            ),
+            clear=False,
         ):
-            with mock.patch.dict(
-                os.environ,
-                self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json()), **marker_env),
-                clear=False,
-            ):
-                with self.assertRaisesRegex(RunnerError, r"task mode"):
-                    self.make_runner().merge("16")
+            with self.assertRaisesRegex(RunnerError, r"task mode"):
+                self.make_runner().merge("16")
         self.assertEqual(self.gh_commands(), [])
 
-    def test_runner_sets_task_mode_marker_for_agent_and_detached_jobs(self) -> None:
+    def test_legacy_job_id_env_is_ignored_by_merge(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_PR=json.dumps(self.pr_json()),
+                AUTOPILOT_JOB_ID="job-123",
+            ),
+            clear=False,
+        ):
+            outcome = self.make_runner().merge("16", wait=False)
+        self.assertEqual(outcome.pr_number, 16)
+
+    def test_runner_sets_task_mode_marker_for_agent(self) -> None:
         env_log = self.root / "opencode-env.json"
         with mock.patch.dict(
             os.environ, self.merge_env(FAKE_OPENCODE_ENV=str(env_log)), clear=False
@@ -1521,23 +1584,7 @@ class MergeCommandTests(LocalRunnerTestBase):
         self.assertEqual(outcome.status, "changed")
         data = json.loads(env_log.read_text())
         self.assertEqual(data["AUTOPILOT_TASK_MODE"], "1")
-
-        runner = self.make_runner()
-        captured: dict[str, object] = {}
-
-        def fake_popen(argv, **kwargs):
-            captured["argv"] = argv
-            captured["env"] = kwargs.get("env") or {}
-            return mock.Mock()
-
-        with mock.patch.dict(os.environ, self.merge_env(), clear=False):
-            with mock.patch("autopilot_lane.local_runner.subprocess.Popen", side_effect=fake_popen):
-                detached = runner.worktree("Long background task", detach=True)
-        self.assertEqual(detached.status, "detached")
-        env_used = captured["env"]
-        assert isinstance(env_used, dict)
-        self.assertEqual(env_used.get("AUTOPILOT_TASK_MODE"), "1")
-        self.assertEqual(env_used.get("AUTOPILOT_JOB_ID"), detached.job_id)
+        self.assertNotIn("AUTOPILOT_JOB_ID", data)
 
     def test_refuses_fork_closed_merged_and_non_default_base(self) -> None:
         cases = [
@@ -1610,14 +1657,6 @@ class MergeCommandTests(LocalRunnerTestBase):
             with self.assertRaisesRegex(RunnerError, r"multiple open pull requests.*#16, #17"):
                 self.make_runner().merge("feature/merge-me")
         self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self.gh_commands()))
-
-    def test_job_without_pr_or_branch_refused(self) -> None:
-        runner = self.make_runner()
-        runner.job_dir.mkdir(parents=True, exist_ok=True)
-        runner._write_job("job-empty", {"job_id": "job-empty"})
-        with mock.patch.dict(os.environ, self.merge_env(), clear=False):
-            with self.assertRaisesRegex(RunnerError, r"no pull request URL or branch"):
-                runner.merge("job-empty")
 
     def test_gh_merge_failure_is_reported(self) -> None:
         with mock.patch.dict(

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from .job_events import (
+from .agent_output import (
     format_tool_info,
     safe_tool_action,
     sanitize_text,
