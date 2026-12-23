@@ -142,23 +142,31 @@ scripts/autopilot-local cycle
 scripts/autopilot-local task 12            # requires label approved unless --force
 scripts/autopilot-local research "Does X improve Y? Run a small benchmark."
 scripts/autopilot-local prompt "Implement the feature described in ..."
+scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
+scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
+scripts/autopilot-local worktree --detach "..."    # background job, prints job id
+scripts/autopilot-local job <job-id>               # show detached job status/result
+scripts/autopilot-local dispatch "..."             # default local worktree route
+scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
+scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
-Defaults (model, agent, timeout, branch prefix, label names) come from
-`autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
+Defaults (model, agent, timeout, branch prefix, label names, dispatch
+settings) come from `autopilot.config.json`; `AUTOPILOT_*` env vars and CLI
+flags override them.
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
-clean-worktree check; `git fetch origin main`; fresh `local/*` branch from
-`origin/main`; headless `opencode run --standalone --auto --model <model>
---agent <agent> <prompt>` with `PWD` pinned to the project root (OpenCode V2
-resolves the project from `$PWD`), stdin `/dev/null`, Console API-key env vars
-removed so the local subscription login is used, timeout killed via process
-group; logs under `.autopilot/logs/`; commit as `Autopilot Local` if needed;
-push; draft PR via `gh` labelled `local` with title prefix `[local] `. The
-agent writes `.autopilot/result.json`
+clean-worktree check for checkout-in-place modes; `git fetch origin main`;
+fresh `local/*` branch from `origin/main`; headless `opencode run --standalone
+--auto --model <model> --agent <agent> <prompt>` with `PWD` pinned to the
+active repository/worktree (OpenCode V2 resolves the project from `$PWD`),
+stdin `/dev/null`, Console API-key env vars removed so the local subscription
+login is used, timeout killed via process group; logs under `.autopilot/logs/`;
+commit as `Autopilot Local` if needed; push; draft PR via `gh` labelled `local`
+with title prefix `[local] `. The agent writes `.autopilot/result.json`
 (`{"status":"changed|noop|blocked","title":"...","summary":"..."}`); no
 repository changes means no PR and the branch is cleaned up; on agent failure
 the branch stays checked out for inspection. The agent never pushes/creates
@@ -172,8 +180,38 @@ Modes:
 | `task N` | `local/issue-N-slug-YYYYMMDD` | `local_issue.md` (or `local_research.md` with `research` label) | claims issue via `local-wip` + comment, PR with `Closes #N` |
 | `research "Q"` | `local/research-slug-YYYYMMDD` | `local_research.md` | updates `HYPOTHESES.md`/`JOURNAL.md` (+ report per `AGENTS.md`) |
 | `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
+| `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` under `.autopilot/worktrees/`; main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
+| `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`); `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
+| `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, PR/issue URL, message, logs; `--json` for raw) |
 | `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
+
+Isolated worktree and dispatch behaviour:
+
+- `worktree` does **not** require the main checkout to be clean; it never
+  checks out a branch in the shared tree, so chat residue cannot block it. The
+  agent works on the fresh branch in the linked worktree; the runner commits,
+  pushes and opens the draft PR from there and removes the worktree/branch on
+  success, no-op, blocked, dry-run or early error. On agent failure/timeout it
+  keeps the worktree and branch for inspection (pruned after
+  `dispatch.worktree_ttl_hours` on the next run).
+- `worktree --issue N` keeps the existing GitHub label protocol: requires
+  `approved` unless `--force`, claims with `local-wip` + comment, opens a PR
+  with `Closes #N`, keeps `local-wip` while the PR is open, and releases it on
+  no-op/blocked/failure.
+- `--detach` starts the same isolated run as a background process with a job
+  id; status/log files live under `dispatch.job_root` (default
+  `.autopilot/jobs/`). Poll with `scripts/autopilot-local job <id>` (or
+  `--json`) to get `status`, `url`, `message`, `log`, `run_log`; no Telegram
+  token is exposed to repo scripts.
+- `dispatch` is the dispatcher entry point for interactive sessions; the
+  generated orchestrator agent is instructed to keep the shared checkout
+  read-only and call this command for formal tasks. Automatic issue creation
+  can be disabled with `dispatch.auto_issue=false`; labels come from
+  `labels.*`; the issue body uses `prompts/dispatch_issue.md`. The intent
+  convention is `dispatch.intent_prefix` (default `/ship`) plus explicit
+  "through GitHub"/"cloud"/"repo-assist" routing words documented in the
+  generated orchestrator agent.
 
 To release a stuck claim: `gh issue edit N --remove-label local-wip` (remove
 `.autopilot/lock` only if its PID is dead).
@@ -264,6 +302,28 @@ bot does not read GitHub labels (use labels + queue for GitHub issues). Never
 commit `.env`, tokens, or passwords. `opencode-telegram status` reports the
 `--daemon` mode only; launchd runs the foreground command, so it can say
 "stopped" while the bot is healthy.
+
+Telegram-first dispatch (no manual GitHub issues/labels):
+
+- Interactive chats are for questions/discussion; the generated orchestrator
+  agent treats the shared checkout as read-only there. A formal task is
+  recognized by an explicit intent (`dispatch.intent_prefix`, default `/ship`,
+  or a clear "implement/ship" request) and dispatched through
+  `scripts/autopilot-local dispatch "<instructions>"`.
+- By default `dispatch` runs the task in a fresh isolated worktree from
+  `origin/main` on a new `local/*` branch and returns the draft PR link (or a
+  clear `blocked`/`failed`/`timeout`/`noop` status). Use `--detach` for a
+  background job, report the returned job id, and poll
+  `scripts/autopilot-local job <id>` for completion/PR URL; the bot process can
+  send the final status to Telegram without repo scripts handling tokens.
+- If the owner explicitly says "through GitHub" / "local queue", the dispatcher
+  uses `--route queue` and creates the GitHub issue itself with `approved` +
+  `local` (plus `research` when requested), then reports the issue URL. For
+  "cloud" / "repo-assist" it uses `--route cloud` and creates an issue with
+  `approved` only. The owner never edits labels or creates issues manually.
+- The runner remains the only component that commits, pushes, or opens PRs;
+  generated agents still cannot run `git push`/`gh pr create`, and the shared
+  checkout stays clean because worktree tasks never touch it.
 
 ## Setting up a new project
 

@@ -62,7 +62,7 @@ shared across projects without one-off copies drifting apart.
   .opencode/agents/autopilot-researcher.md
   .opencode/agents/autopilot-engineer.md
   .opencode/agents/autopilot-reviewer.md
-  prompts/local_cycle.md local_issue.md local_research.md local_task.md
+  prompts/local_cycle.md local_issue.md local_research.md local_task.md dispatch_issue.md
   scripts/autopilot            sync/check/update CLI wrapper
   scripts/autopilot-local      local runner wrapper
   scripts/install-launchd.sh uninstall-launchd.sh setup-telegram-bot.sh setup-labels.sh
@@ -120,6 +120,15 @@ defaults live in `src/autopilot_lane/config.py`.
   "branches": { "local_prefix": "local/", "cloud_prefix": "repo-assist/" },
   "labels": { "approved": "approved", "local": "local", "wip": "local-wip",
               "research": "research", "upstream": "autopilot-upstream" },
+  "dispatch": {
+    "default_route": "local",            // local | queue | cloud
+    "command": "scripts/autopilot-local", // reported in generated agent/prompt docs
+    "intent_prefix": "/ship",            // explicit formal-task intent in chat
+    "worktree_root": ".autopilot/worktrees",  // gitignored isolated worktrees
+    "job_root": ".autopilot/jobs",            // detached job status/log files
+    "worktree_ttl_hours": 72,            // stale worktrees pruned on next run (0 disables)
+    "auto_issue": true                   // allow dispatcher to create GitHub issues
+  },
   "telegram": { "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
                 "scheduled_timeout_minutes": 180 },
   "docs": {
@@ -166,13 +175,14 @@ the config, framework version, and layout:
 | `PROTECTED_PATHS_DENY` | YAML permission block for `protected_docs` + `protected_paths` + `autopilot/**` |
 | `UPSTREAM_LABEL` | `labels.upstream` |
 | `BRANCH_LOCAL_PREFIX`, `BRANCH_CLOUD_PREFIX` | `branches.*` |
+| `DISPATCH_COMMAND`, `DISPATCH_INTENT_PREFIX`, `DISPATCH_DEFAULT_ROUTE`, `DISPATCH_WORKTREE_ROOT`, `DISPATCH_AUTO_ISSUE` | `dispatch.*` |
 | `TELEGRAM_PROJECTS_ROOT`, `TELEGRAM_LOCALE`, `TELEGRAM_TASK_LIMIT`, `TELEGRAM_SCHEDULED_TIMEOUT_MINUTES` | `telegram.*` |
 
 Unknown `{{UPPER_CASE}}` placeholders are a hard error. Lowercase placeholders
 (`{{repo}}`, `{{branch}}`, `{{date}}`, `{{issue_number}}`, `{{issue_title}}`,
-`{{issue_labels}}`, `{{issue_body}}`, `{{question}}`, `{{instructions}}`) are
-runtime values substituted by the local runner when it builds the prompt; they
-are left intact by `sync`.
+`{{issue_labels}}`, `{{issue_body}}`, `{{question}}`, `{{instructions}}`,
+`{{route}}`) are runtime values substituted by the local runner when it builds
+the prompt; they are left intact by `sync`.
 
 ## Lock file — `autopilot.lock.json`
 
@@ -282,6 +292,12 @@ and no `autopilot/` yet, `update` bootstraps the vendored copy and lock.
 - Project docs are read by the agent from the project root (paths listed in
   `config.docs.read` / `AGENTS.md`); lock, logs, and `.autopilot/result.json`
   stay under the project's gitignored `.autopilot/`.
+- `worktree` mode creates a temporary linked worktree under
+  `dispatch.worktree_root` from fresh `origin/main`, runs the same agent/result/
+  commit/push/draft-PR pipeline there, and removes it on success/no-op (keeping
+  it on failure/timeout for inspection). The main checkout is never touched, so
+  interactive sessions cannot block it with uncommitted changes. Detached jobs
+  store status/log files under `dispatch.job_root` and are queried with `job`.
 - `scripts/autopilot-local` at the project root resolves the vendored
   `autopilot/src` (or `src/` in the framework repo) and forwards all arguments.
 
@@ -311,7 +327,9 @@ In `gfx73/autopilot`:
   or missing files, tampered vendored tree, missing lock entry), wrapper CLI.
 - `test_local_runner.py` — runner tests against a temp git repo with fake
   `opencode`/`gh` binaries (claim, commit, push, draft PR, no-op cleanup,
-  failure handling, unapproved rejection, queue, doctor, lock behavior).
+  failure handling, unapproved rejection, queue, doctor, lock behavior,
+  isolated worktree success/no-op/blocked/failure/timeout/dirty checkout,
+  detach jobs, dispatch routes and auto-created issues).
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
 - `test_text.py` — `slugify`/`word_count`.

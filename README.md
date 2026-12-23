@@ -32,7 +32,7 @@ workflows/                 generic gh-aw workflow sources
 agents/                    generic OpenCode V2 agent templates
   autopilot.md autopilot-researcher.md autopilot-engineer.md autopilot-reviewer.md
 prompts/                   generic local-runner prompt templates
-  local_cycle.md local_issue.md local_research.md local_task.md
+  local_cycle.md local_issue.md local_research.md local_task.md dispatch_issue.md
 templates/
   scripts/                 autopilot, autopilot-local, install/uninstall-launchd,
                            setup-telegram-bot, setup-labels
@@ -86,6 +86,9 @@ scripts/autopilot-local cycle
 scripts/autopilot-local task 12
 scripts/autopilot-local research "Question?"
 scripts/autopilot-local prompt "Implement ..."
+scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
+scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
+scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
 scripts/autopilot-local queue
 
 # cloud lane (after workflow template changes upstream)

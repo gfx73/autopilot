@@ -22,10 +22,12 @@ import dataclasses
 import datetime as _dt
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -55,6 +57,20 @@ class RunResult:
     status: str
     title: str | None = None
     summary: str | None = None
+
+
+@dataclasses.dataclass
+class TaskOutcome:
+    """Result of an isolated worktree or dispatch invocation."""
+
+    status: str
+    url: str | None = None
+    job_id: str | None = None
+    issue_number: int | None = None
+    branch: str | None = None
+    worktree: str | None = None
+    message: str | None = None
+    log: str | None = None
 
 
 def utc_now() -> str:
@@ -194,6 +210,14 @@ class LocalRunner:
         branches = self.config.get("branches") or {}
         prefix = str(branches.get("local_prefix", "local/"))
         self.branch_prefix = prefix if prefix.endswith("/") else prefix + "/"
+        dispatch_cfg = self.config.get("dispatch") or {}
+        self.dispatch_route = str(dispatch_cfg.get("default_route", "local"))
+        self.dispatch_command = str(dispatch_cfg.get("command", "scripts/autopilot-local"))
+        self.intent_prefix = str(dispatch_cfg.get("intent_prefix", "/ship"))
+        self.worktree_root = self._project_path(dispatch_cfg.get("worktree_root", ".autopilot/worktrees"))
+        self.job_dir = self._project_path(dispatch_cfg.get("job_root", ".autopilot/jobs"))
+        self.worktree_ttl_hours = float(dispatch_cfg.get("worktree_ttl_hours", 72) or 0)
+        self.auto_issue = bool(dispatch_cfg.get("auto_issue", True))
         self.dry_run = dry_run
         self.autopilot_dir = self.repo / ".autopilot"
         self.log_dir = self.autopilot_dir / "logs"
@@ -201,6 +225,19 @@ class LocalRunner:
         self.log: RunLog | None = None
         self.branch: str | None = None
         self._start_branch: str | None = None
+        self._active_root: Path | None = None
+        self.isolated_worktree: Path | None = None
+        self.timed_out = False
+        self.last_result: RunResult | None = None
+
+    def _project_path(self, value: Any) -> Path:
+        path = Path(str(value))
+        return path if path.is_absolute() else self.repo / path
+
+    def active_root(self) -> Path:
+        """Working directory for git/agent operations (main repo or worktree)."""
+
+        return self._active_root or self.repo
 
     def _template_variables(self) -> dict[str, str]:
         try:
@@ -222,17 +259,18 @@ class LocalRunner:
 
     # -- process helpers -------------------------------------------------
 
-    def _base_env(self) -> dict[str, str]:
+    def _base_env(self, root: Path | None = None) -> dict[str, str]:
         """Environment for child processes.
 
         OpenCode v2 resolves its project location from ``$PWD`` rather than the
-        process cwd, so always pin it to the repository. Also prevent git/gh
-        prompts and avoid accidentally using a Console API key instead of the
-        local subscription login.
+        process cwd, so always pin it to the active repository (the isolated
+        worktree in worktree mode, otherwise the project root). Also prevent
+        git/gh prompts and avoid accidentally using a Console API key instead
+        of the local subscription login.
         """
 
         env = os.environ.copy()
-        env["PWD"] = str(self.repo)
+        env["PWD"] = str(root or self.active_root())
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
         env.setdefault("GH_PROMPT_DISABLED", "1")
         for key in ("OPENCODE_API_KEY", "OPENCODE_GO_API_KEY", "OPENCODE_ZEN_API_KEY"):
@@ -241,14 +279,15 @@ class LocalRunner:
 
     def _cmd(self, argv: list[str], *, cwd: Path | None = None, check: bool = True,
              env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        root = cwd or self.active_root()
         try:
             proc = subprocess.run(
                 argv,
-                cwd=str(cwd or self.repo),
+                cwd=str(root),
                 text=True,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
-                env=env if env is not None else self._base_env(),
+                env=env if env is not None else self._base_env(root),
                 check=False,
             )
         except FileNotFoundError as exc:
@@ -260,6 +299,9 @@ class LocalRunner:
 
     def _git(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return self._cmd([self.git_bin, *args], check=check)
+
+    def _git_main(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return self._cmd([self.git_bin, *args], cwd=self.repo, check=check)
 
     def _gh(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return self._cmd([self.gh_bin, *args], check=check)
@@ -324,6 +366,20 @@ class LocalRunner:
         self._git("-c", "user.name=Autopilot Local", "-c", "user.email=autopilot-local@users.noreply.github.com", "commit", "-m", message)
 
     def cleanup_branch(self) -> None:
+        if self.isolated_worktree is not None:
+            path = self.isolated_worktree
+            branch = self.branch
+            try:
+                self._git_main("worktree", "remove", "--force", str(path), check=False)
+                if path.exists():
+                    shutil.rmtree(path, ignore_errors=True)
+                if branch:
+                    self._git_main("branch", "-D", branch, check=False)
+                self._git_main("worktree", "prune", check=False)
+            finally:
+                self.isolated_worktree = None
+                self.branch = None
+            return
         if not self.branch:
             return
         try:
@@ -332,14 +388,89 @@ class LocalRunner:
         finally:
             self.branch = None
 
+    def _working_tree_dirty(self) -> bool:
+        proc = self._git_main("status", "--porcelain", check=False)
+        return any(line.strip() for line in proc.stdout.splitlines())
+
+    def _branch_exists(self, name: str) -> bool:
+        proc = self._git_main("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False)
+        return proc.returncode == 0
+
+    def _prune_stale_worktrees(self) -> list[str]:
+        if self.worktree_ttl_hours <= 0 or not self.worktree_root.exists():
+            return []
+        cutoff = time.time() - self.worktree_ttl_hours * 3600
+        proc = self._git_main("worktree", "list", "--porcelain", check=False)
+        removed: list[str] = []
+        current: dict[str, str] = {}
+
+        def consider(entry: dict[str, str]) -> None:
+            path_value = entry.get("worktree")
+            if not path_value:
+                return
+            path = Path(path_value)
+            try:
+                inside = self.worktree_root in path.parents
+            except (OSError, ValueError):
+                inside = False
+            if not inside or path == self.repo or not path.exists():
+                return
+            try:
+                old = path.stat().st_mtime < cutoff
+            except OSError:
+                return
+            if not old:
+                return
+            self._git_main("worktree", "remove", "--force", str(path), check=False)
+            branch_ref = entry.get("branch", "")
+            if branch_ref.startswith("refs/heads/"):
+                self._git_main("branch", "-D", branch_ref[len("refs/heads/"):], check=False)
+            removed.append(str(path))
+
+        for line in proc.stdout.splitlines() + [""]:
+            if not line.strip():
+                consider(current)
+                current = {}
+                continue
+            key, _, value = line.partition(" ")
+            current[key] = value
+        if removed:
+            self._git_main("worktree", "prune", check=False)
+        return removed
+
+    def create_worktree(self, branch_prefix: str) -> tuple[str, Path]:
+        """Create a fresh linked worktree on a new branch from origin/main.
+
+        The main checkout is never checked out or modified; its dirty state is
+        irrelevant to the isolated run.
+        """
+
+        self.ensure_git_repo()
+        self._prune_stale_worktrees()
+        branch = branch_prefix
+        if self._branch_exists(branch):
+            branch = f"{branch}-{stamp()}"
+        self.worktree_root.mkdir(parents=True, exist_ok=True)
+        slug = branch.replace("/", "-")
+        path = self.worktree_root / f"{slug}-{stamp()}"
+        counter = 1
+        while path.exists():
+            path = self.worktree_root / f"{slug}-{stamp()}-{counter}"
+            counter += 1
+        self._git_main("worktree", "add", "-b", branch, str(path), "origin/main")
+        self.branch = branch
+        self.isolated_worktree = path
+        self._active_root = path
+        return branch, path
+
     # -- agent result ----------------------------------------------------
 
     def reset_result(self) -> None:
         with contextlib.suppress(FileNotFoundError):
-            (self.autopilot_dir / "result.json").unlink()
+            (self.active_root() / ".autopilot" / "result.json").unlink()
 
     def read_result(self) -> RunResult:
-        path = self.autopilot_dir / "result.json"
+        path = self.active_root() / ".autopilot" / "result.json"
         if not path.exists():
             return RunResult(status="changed" if self.has_changes() else "noop")
         try:
@@ -374,6 +505,7 @@ class LocalRunner:
 
     def run_agent(self, prompt: str, log: RunLog) -> int:
         argv = self.opencode_command(prompt)
+        self.timed_out = False
         log.write(f"running agent: {argv[0]} run --model {self.model} --agent {self.agent} (prompt {len(prompt)} chars)")
         if self.dry_run:
             log.write("dry-run: not executing OpenCode")
@@ -383,7 +515,7 @@ class LocalRunner:
         try:
             proc = subprocess.Popen(
                 argv,
-                cwd=str(self.repo),
+                cwd=str(self.active_root()),
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -394,6 +526,7 @@ class LocalRunner:
             try:
                 code = proc.wait(timeout=self.timeout_minutes * 60)
             except subprocess.TimeoutExpired:
+                self.timed_out = True
                 log.write(f"agent timed out after {self.timeout_minutes} minutes; terminating")
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -424,6 +557,7 @@ class LocalRunner:
         log = self.log
         assert log is not None
         result = self.read_result()
+        self.last_result = result
         log.write(f"result status={result.status} title={result.title!r}")
 
         if not self.has_changes():
@@ -451,8 +585,11 @@ class LocalRunner:
         )
         url = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
         log.write(f"opened draft PR: {url}")
-        self._git("checkout", self._start_branch or "main", check=False)
-        self.branch = None
+        if self.isolated_worktree is not None:
+            self.cleanup_branch()
+        else:
+            self._git("checkout", self._start_branch or "main", check=False)
+            self.branch = None
         return url
 
     # -- modes -----------------------------------------------------------
@@ -613,6 +750,429 @@ class LocalRunner:
                         self._gh("issue", "edit", str(issue_number), "--remove-label", self.wip_label)
                 log.close()
 
+    # -- isolated worktree / dispatch / background jobs ------------------
+
+    def worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
+                 detach: bool = False, job_id: str | None = None,
+                 research: bool = False) -> TaskOutcome:
+        """Run a task prompt in an isolated git worktree from origin/main."""
+
+        if not instructions.strip():
+            raise RunnerError("task prompt must not be empty")
+        if detach and job_id is None:
+            return self._detach_worktree(instructions, issue=issue, force=force, research=research)
+        lock_mode = (
+            f"worktree-issue-{issue}" if issue is not None
+            else ("worktree-research" if research else "worktree")
+        )
+        with run_lock(self.lock_path, lock_mode):
+            return self._run_worktree(instructions, issue=issue, force=force, research=research, job_id=job_id)
+
+    def _run_worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
+                      research: bool = False, job_id: str | None = None) -> TaskOutcome:
+        mode = (
+            f"worktree-issue-{issue}" if issue is not None
+            else ("worktree-research" if research else "worktree")
+        )
+        log = self._open_log(mode)
+        if job_id:
+            self._update_job(job_id, status="running", pid=os.getpid(), started_at=utc_now(), run_log=str(log.path))
+        outcome = TaskOutcome(status="failed", log=str(log.path))
+        previous_active = self._active_root
+        previous_worktree = self.isolated_worktree
+        previous_branch = self.branch
+        claimed = False
+        opened_pr = False
+        keep_worktree = False
+        try:
+            self._info("checking repository state")
+            self.ensure_git_repo()
+            if self._working_tree_dirty():
+                self._info(
+                    "main working tree is dirty; isolated worktree task continues from origin/main "
+                    "without touching it"
+                )
+            self.fetch_main()
+
+            title: str | None = None
+            body = ""
+            labels: set[str] = set()
+            labels_text = "(none)"
+            if issue is not None:
+                issue_data = self._issue_view(issue)
+                labels = {label["name"] for label in issue_data.get("labels", [])}
+                if self.wip_label in labels:
+                    raise RunnerError(f"issue #{issue} is already claimed (label {self.wip_label})")
+                if self.approved_label not in labels and not force:
+                    raise RunnerError(
+                        f"issue #{issue} is not labelled '{self.approved_label}' (use --force to override)"
+                    )
+                title = issue_data.get("title", f"issue-{issue}")
+                body = issue_data.get("body") or ""
+                labels_text = ", ".join(sorted(labels)) or "(none)"
+                research = research or self.research_label in labels
+
+            date_part = today().replace("-", "")
+            if issue is not None:
+                slug = (slugify(title or "")[:40].strip("-") or f"issue-{issue}")
+                branch_prefix = f"{self.branch_prefix}issue-{issue}-{slug}-{date_part}"
+            elif research:
+                slug = (slugify(instructions)[:48].strip("-") or "question")
+                branch_prefix = f"{self.branch_prefix}research-{slug}-{date_part}"
+            else:
+                slug = (slugify(instructions)[:40].strip("-") or "task")
+                branch_prefix = f"{self.branch_prefix}task-{slug}-{date_part}"
+
+            if issue is not None and not self.dry_run:
+                self._gh("issue", "edit", str(issue), "--add-label", self.wip_label)
+                claimed = True
+                self._gh(
+                    "issue", "comment", str(issue),
+                    "--body", f"🤖 Local autopilot claimed this issue (worktree branch `{branch_prefix}`) at {utc_now()}.",
+                )
+
+            branch_name, worktree_path = self.create_worktree(branch_prefix)
+            self._info(f"created isolated worktree {worktree_path} on branch {branch_name}")
+
+            values: dict[str, str] = {
+                "repo": str(worktree_path),
+                "branch": branch_name,
+                "date": today(),
+            }
+            if issue is not None:
+                values.update({
+                    "issue_number": str(issue),
+                    "issue_title": title or f"issue-{issue}",
+                    "issue_body": body,
+                    "issue_labels": labels_text,
+                })
+            if research:
+                template = "local_research.md"
+                question = f"{title}\n\n{body}".strip() if issue is not None else instructions
+                values["question"] = question
+                default_title = f"Research: {(title or instructions)[:80]}"
+            else:
+                template = "local_issue.md" if issue is not None else "local_task.md"
+                if issue is None:
+                    values["instructions"] = instructions
+                default_title = title or f"Local task {today()}"
+
+            prompt = self.render_prompt(template, **values)
+            self.reset_result()
+            code = self.run_agent(prompt, log)
+            if code != 0:
+                reason = "timed out" if self.timed_out else f"failed with exit code {code}"
+                message = f"agent {reason}; keeping worktree {worktree_path} and branch {branch_name} for inspection"
+                self._info(message)
+                keep_worktree = True
+                outcome = TaskOutcome(
+                    status="timeout" if self.timed_out else "failed",
+                    branch=branch_name,
+                    worktree=str(worktree_path),
+                    message=message,
+                    log=str(log.path),
+                )
+                if claimed and not self.dry_run:
+                    self._gh(
+                        "issue", "comment", str(issue),
+                        "--body", (
+                            f"🤖 Local autopilot agent {reason} at {utc_now()}. "
+                            f"Kept worktree and branch for inspection; see local log `{log.path}`."
+                        ),
+                    )
+            else:
+                mode_note = f"issue #{issue}" if issue is not None else "isolated worktree"
+                extra_body = f"Closes #{issue}." if issue is not None else ""
+                url = self.finalize(mode_note, default_title=default_title, extra_body=extra_body)
+                self._active_root = self.repo
+                result = self.last_result or RunResult(status="noop")
+                summary = result.summary
+                if url:
+                    status = result.status or "changed"
+                    message = summary or "draft PR opened from isolated worktree"
+                    opened_pr = True
+                elif self.dry_run:
+                    status = "dry-run"
+                    message = "dry-run: no push or PR created"
+                elif result.status == "blocked":
+                    status = "blocked"
+                    message = summary or "agent reported blocked"
+                else:
+                    status = "noop"
+                    message = summary or "no repository changes; worktree cleaned up"
+                outcome = TaskOutcome(
+                    status=status,
+                    url=url,
+                    branch=branch_name,
+                    worktree=str(worktree_path),
+                    message=message,
+                    log=str(log.path),
+                )
+                if issue is not None and claimed and not self.dry_run:
+                    if url:
+                        opened_pr = True
+                        self._gh(
+                            "issue", "comment", str(issue),
+                            "--body", (
+                                f"🤖 Local autopilot opened a draft PR: {url}\n\n"
+                                f"`{self.wip_label}` remains until the PR is merged or closed. "
+                                "Remove the label manually to release the issue for a retry."
+                            ),
+                        )
+                    else:
+                        self._gh(
+                            "issue", "comment", str(issue),
+                            "--body", f"🤖 Local autopilot finished with no repository changes ({status}) at {utc_now()}.",
+                        )
+        except RunnerError as exc:
+            outcome = TaskOutcome(
+                status="failed",
+                message=str(exc),
+                branch=self.branch,
+                worktree=str(self.isolated_worktree) if self.isolated_worktree else None,
+                log=str(log.path),
+            )
+            if self.isolated_worktree is not None:
+                # Keep work/commits for inspection on any failure after the
+                # worktree was created (e.g. push or gh pr create failed).
+                keep_worktree = True
+            if claimed and not self.dry_run:
+                with contextlib.suppress(RunnerError):
+                    self._gh(
+                        "issue", "comment", str(issue),
+                        "--body", f"🤖 Local autopilot could not complete: {exc}",
+                    )
+            raise
+        finally:
+            if not keep_worktree and self.isolated_worktree is not None:
+                self.cleanup_branch()
+            if keep_worktree:
+                self.isolated_worktree = None
+                self.branch = None
+            self._active_root = previous_active
+            self.isolated_worktree = previous_worktree
+            self.branch = previous_branch
+            if claimed and not self.dry_run and not opened_pr:
+                with contextlib.suppress(RunnerError):
+                    self._gh("issue", "edit", str(issue), "--remove-label", self.wip_label)
+            log.close()
+            if job_id:
+                self._update_job(
+                    job_id,
+                    status=outcome.status,
+                    url=outcome.url,
+                    message=outcome.message,
+                    branch=outcome.branch,
+                    worktree=outcome.worktree,
+                    run_log=outcome.log,
+                    finished_at=utc_now(),
+                )
+        return outcome
+
+    def _detach_worktree(self, instructions: str, *, issue: int | None = None,
+                         force: bool = False, research: bool = False) -> TaskOutcome:
+        slug = (slugify(instructions)[:24].strip("-") or "task")
+        job_id = f"{stamp()}-{slug}"
+        base = job_id
+        counter = 1
+        while self._job_path(job_id).exists():
+            job_id = f"{base}-{counter}"
+            counter += 1
+        job_log = self.job_dir / f"{job_id}.log"
+        self.job_dir.mkdir(parents=True, exist_ok=True)
+        self._write_job(job_id, {
+            "job_id": job_id,
+            "kind": "worktree",
+            "status": "queued",
+            "created_at": utc_now(),
+            "created_ts": time.time(),
+            "repo": str(self.repo),
+            "instructions": instructions[:200],
+            "log": str(job_log),
+        })
+        argv = [
+            sys.executable, "-m", "autopilot_lane.local_runner",
+            "--repo", str(self.repo),
+            "--opencode-bin", self.opencode_bin,
+            "--gh-bin", self.gh_bin,
+            "--agent", self.agent,
+            "--model", self.model,
+            "--timeout-minutes", str(self.timeout_minutes),
+        ]
+        if self.dry_run:
+            argv.append("--dry-run")
+        argv += ["worktree", "--job-id", job_id]
+        if issue is not None:
+            argv += ["--issue", str(issue)]
+        if force:
+            argv.append("--force")
+        if research:
+            argv.append("--research")
+        argv.append(instructions)
+        env = os.environ.copy()
+        src_dir = str(Path(__file__).resolve().parents[1])
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+        try:
+            with job_log.open("a", encoding="utf-8") as fh:
+                subprocess.Popen(
+                    argv,
+                    cwd=str(self.repo),
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            message = f"could not start background job: {exc}"
+            self._update_job(job_id, status="failed", message=message, finished_at=utc_now())
+            return TaskOutcome(status="failed", job_id=job_id, message=message, log=str(job_log))
+        return TaskOutcome(
+            status="detached",
+            job_id=job_id,
+            message=f"background job started: {job_id}",
+            log=str(job_log),
+        )
+
+    def dispatch(self, instructions: str, *, route: str | None = None, title: str | None = None,
+                 research: bool = False, detach: bool = False, issue: int | None = None,
+                 force: bool = False) -> TaskOutcome:
+        """Route a formal task: local isolated worktree or auto-created GitHub issue."""
+
+        if not instructions.strip():
+            raise RunnerError("task prompt must not be empty")
+        selected = (route or self.dispatch_route or "local").strip().lower()
+        if selected in ("local", "worktree", "isolated"):
+            return self.worktree(instructions, issue=issue, force=force, detach=detach, research=research)
+        if selected in ("queue", "github", "github-local", "local-queue"):
+            if issue is not None:
+                raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
+            return self._dispatch_issue(instructions, route="queue", title=title, research=research)
+        if selected in ("cloud", "repo-assist"):
+            if issue is not None:
+                raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
+            if research:
+                raise RunnerError("research tasks belong to the local queue route (use --route queue)")
+            return self._dispatch_issue(instructions, route="cloud", title=title, research=False)
+        raise RunnerError(f"unknown dispatch route: {selected} (use local, queue, or cloud)")
+
+    def _dispatch_title(self, instructions: str, explicit: str | None) -> str:
+        if explicit and explicit.strip():
+            return explicit.strip()
+        first = instructions.strip().splitlines()[0].strip()
+        if len(first) > 80:
+            first = first[:77].rstrip() + "..."
+        return first or f"Autopilot task {today()}"
+
+    def _dispatch_issue(self, instructions: str, *, route: str, title: str | None,
+                        research: bool) -> TaskOutcome:
+        if not self.auto_issue:
+            raise RunnerError("automatic GitHub issue creation is disabled (dispatch.auto_issue=false)")
+        self.ensure_git_repo()
+        body = self.render_prompt(
+            "dispatch_issue.md",
+            route=route,
+            repo=str(self.repo),
+            instructions=instructions,
+            date=today(),
+        )
+        issue_title = self._dispatch_title(instructions, title)
+        proc = self._gh("issue", "create", "--title", issue_title, "--body", body)
+        output = proc.stdout.strip()
+        url = output.splitlines()[-1].strip() if output else ""
+        match = re.search(r"/issues/(\d+)\b", url)
+        if not match:
+            raise RunnerError(f"could not parse issue number from gh output: {output!r}")
+        number = int(match.group(1))
+        labels = [self.approved_label]
+        if route == "queue":
+            labels.append(self.local_label)
+            if research:
+                labels.append(self.research_label)
+        label_args: list[str] = []
+        for label in labels:
+            label_args.extend(["--add-label", label])
+        if label_args:
+            try:
+                self._gh("issue", "edit", str(number), *label_args)
+            except RunnerError as exc:
+                raise RunnerError(f"created issue {url} but could not apply labels: {exc}") from exc
+        message = f"created issue #{number} with labels {', '.join(labels)}"
+        self._info(message)
+        return TaskOutcome(status="issue-created", url=url, issue_number=number, message=message)
+
+    # -- background job status -------------------------------------------
+
+    _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+    def _job_path(self, job_id: str) -> Path:
+        if not isinstance(job_id, str) or not self._JOB_ID_RE.match(job_id) or ".." in job_id:
+            raise RunnerError(f"invalid job id: {job_id!r}")
+        return self.job_dir / f"{job_id}.json"
+
+    def _write_job(self, job_id: str, data: dict[str, Any]) -> None:
+        self.job_dir.mkdir(parents=True, exist_ok=True)
+        path = self._job_path(job_id)
+        tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _update_job(self, job_id: str, **fields: Any) -> dict[str, Any]:
+        data: dict[str, Any] = {"job_id": job_id}
+        path = self._job_path(job_id)
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+        data.update(fields)
+        data["job_id"] = job_id
+        self._write_job(job_id, data)
+        return data
+
+    def read_job(self, job_id: str) -> dict[str, Any]:
+        path = self._job_path(job_id)
+        if not path.is_file():
+            raise RunnerError(f"job not found: {job_id}")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RunnerError(f"could not read job {job_id}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RunnerError(f"job file is not a JSON object: {path}")
+        data.setdefault("job_id", job_id)
+        return data
+
+    def job_status(self, job_id: str) -> dict[str, Any]:
+        data = self.read_job(job_id)
+        status = data.get("status")
+        pid = data.get("pid")
+        if status in ("queued", "running") and isinstance(pid, int) and pid > 0:
+            alive = True
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                alive = False
+            if not alive:
+                current = self.read_job(job_id)
+                if current.get("status") in ("queued", "running"):
+                    current["status"] = "failed"
+                    current.setdefault("message", "job process is not running")
+                    current["finished_at"] = current.get("finished_at") or utc_now()
+                    self._write_job(job_id, current)
+                return current
+        elif status == "queued" and not isinstance(pid, int):
+            created_ts = data.get("created_ts")
+            if isinstance(created_ts, (int, float)) and time.time() - created_ts > 30:
+                data["status"] = "failed"
+                data.setdefault("message", "job did not start (queued timeout)")
+                data["finished_at"] = data.get("finished_at") or utc_now()
+                self._write_job(job_id, data)
+        return data
+
     def _issue_view(self, issue_number: int) -> dict[str, Any]:
         proc = self._gh(
             "issue", "view", str(issue_number),
@@ -698,7 +1258,7 @@ class LocalRunner:
         print(f"gh auth: {'ok' if auth.returncode == 0 else 'not authenticated'}")
         if auth.returncode != 0:
             problems.append("gh is not authenticated")
-        for template in ("local_cycle.md", "local_issue.md", "local_research.md", "local_task.md"):
+        for template in ("local_cycle.md", "local_issue.md", "local_research.md", "local_task.md", "dispatch_issue.md"):
             if not (self.prompts_dir / template).is_file():
                 problems.append(f"missing prompt template: {template} (looked in {self.prompts_dir})")
         if problems:
@@ -728,14 +1288,51 @@ def build_parser() -> argparse.ArgumentParser:
     research.add_argument("question")
     prompt = sub.add_parser("prompt", help="run an arbitrary long task prompt")
     prompt.add_argument("instructions")
+    worktree = sub.add_parser("worktree", help="run a task in an isolated git worktree from origin/main")
+    worktree.add_argument("instructions")
+    worktree.add_argument("--issue", type=int, default=None, help="attach a GitHub issue (claim local-wip, Closes #N)")
+    worktree.add_argument("--force", action="store_true", help="allow issues without the approved label")
+    worktree.add_argument("--research", action="store_true", help="run the research prompt template")
+    worktree.add_argument("--detach", action="store_true", help="run in the background and return a job id")
+    worktree.add_argument("--job-id", default=None, help=argparse.SUPPRESS)
+    dispatch = sub.add_parser("dispatch", help="route a formal task (local isolated worktree or GitHub issue)")
+    dispatch.add_argument("instructions")
+    dispatch.add_argument(
+        "--route", choices=["local", "queue", "cloud"], default=None,
+        help="local: isolated worktree (default); queue: GitHub issue approved+local; cloud: GitHub issue approved",
+    )
+    dispatch.add_argument("--title", default=None, help="title for an auto-created GitHub issue")
+    dispatch.add_argument("--research", action="store_true", help="label a queue issue as research")
+    dispatch.add_argument("--detach", action="store_true", help="run a local worktree task in the background")
+    dispatch.add_argument("--issue", type=int, default=None, help="attach a GitHub issue for the local route")
+    dispatch.add_argument("--force", action="store_true", help="allow issues without the approved label")
+    job = sub.add_parser("job", help="show status of a detached background job")
+    job.add_argument("job_id")
+    job.add_argument("--json", action="store_true", dest="as_json", help="print the raw job JSON")
     sub.add_parser("queue", help="process one approved+local issue, if any")
     sub.add_parser("doctor", help="check local prerequisites")
     return parser
 
 
+def _print_outcome(outcome: TaskOutcome) -> None:
+    print(f"result: {outcome.url or 'no PR'}")
+    print(f"status: {outcome.status}")
+    if outcome.job_id:
+        print(f"job: {outcome.job_id}")
+    if outcome.issue_number:
+        print(f"issue: #{outcome.issue_number}")
+    if outcome.branch:
+        print(f"branch: {outcome.branch}")
+    if outcome.worktree:
+        print(f"worktree: {outcome.worktree}")
+    if outcome.message:
+        print(f"message: {outcome.message}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    runner: LocalRunner | None = None
     try:
         runner = LocalRunner(
             args.repo,
@@ -746,6 +1343,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout_minutes=args.timeout_minutes,
             dry_run=args.dry_run,
         )
+        if args.command == "worktree" and args.job_id:
+            runner._update_job(args.job_id, status="running", pid=os.getpid(), started_at=utc_now())
         if args.command == "cycle":
             url = runner.cycle()
             print(f"result: {url or 'no PR'}")
@@ -758,6 +1357,42 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "prompt":
             url = runner.prompt(args.instructions)
             print(f"result: {url or 'no PR'}")
+        elif args.command == "worktree":
+            outcome = runner.worktree(
+                args.instructions,
+                issue=args.issue,
+                force=args.force,
+                detach=args.detach,
+                job_id=args.job_id,
+                research=args.research,
+            )
+            _print_outcome(outcome)
+        elif args.command == "dispatch":
+            outcome = runner.dispatch(
+                args.instructions,
+                route=args.route,
+                title=args.title,
+                research=args.research,
+                detach=args.detach,
+                issue=args.issue,
+                force=args.force,
+            )
+            _print_outcome(outcome)
+        elif args.command == "job":
+            data = runner.job_status(args.job_id)
+            if args.as_json:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+            else:
+                print(f"job: {data.get('job_id', args.job_id)}")
+                print(f"status: {data.get('status', 'unknown')}")
+                if data.get("url"):
+                    print(f"result: {data['url']}")
+                if data.get("message"):
+                    print(f"message: {data['message']}")
+                if data.get("log"):
+                    print(f"log: {data['log']}")
+                if data.get("run_log"):
+                    print(f"run log: {data['run_log']}")
         elif args.command == "queue":
             urls = runner.queue()
             print(f"result: {', '.join(urls) if urls else 'none'}")
@@ -765,6 +1400,18 @@ def main(argv: list[str] | None = None) -> int:
             return runner.doctor()
         return 0
     except RunnerError as exc:
+        if (
+            runner is not None
+            and args.command == "worktree"
+            and getattr(args, "job_id", None)
+        ):
+            with contextlib.suppress(Exception):
+                runner._update_job(
+                    args.job_id,
+                    status="failed",
+                    message=str(exc),
+                    finished_at=utc_now(),
+                )
         print(f"autopilot-local: error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
