@@ -26,10 +26,13 @@ data, domain research, or private project names here.
   `README.md`, `AGENTS.md`, `opencode.jsonc`.
 - **Generated (do not hand-edit):** `.github/workflows/repo-assist.md`,
   `.github/workflows/repo-assist.lock.yml`, `.github/workflows/shared/opencode.md`,
+  `.github/workflows/version-bump.yml` (self-hosted only),
   `.github/aw/actions-lock.json`, `.opencode/agents/*.md`, `scripts/*`,
   `ops/launchd/*.plist.template`, `.github/ISSUE_TEMPLATE/autopilot-upstream.md`.
   They carry `DO NOT EDIT` headers (or are compiled by gh-aw). Edit the
   corresponding source/template and run `scripts/autopilot sync`.
+  `version-bump.yml` comes from `templates/github/workflows/version-bump.yml`
+  and is never emitted for consumer projects.
 - `prompts/` doubles as the local-runner prompt template source and the
   framework's own prompts; `sync` deliberately does not rewrite it in this
   repository (consumers get generated copies with a `DO NOT EDIT` header).
@@ -63,8 +66,27 @@ data, domain research, or private project names here.
   user-facing behaviour or the layout changes.
 - Record changes in `docs/JOURNAL.md` (newest first); framework hypotheses and
   their validation go into `docs/HYPOTHESES.md`.
-- Bump `VERSION` for notable framework changes (consumers pin the commit SHA in
-  `autopilot.lock.json` and display `autopilot/VERSION`).
+- `VERSION`: no manual bump is needed in the normal PR flow. The self-hosted
+  `.github/workflows/version-bump.yml` bumps `VERSION` on the **PR branch before
+  merge** when the PR is moved out of draft (`ready_for_review`), reopened, or
+  gets a `bump:patch` / `bump:minor` / `bump:major` label while not a draft
+  (default `patch`; if several bump labels are present precedence is
+  `major > minor > patch`; a label added while still draft takes effect when
+  the PR becomes ready; auto-bump does not run on `synchronize` and never
+  touches `main`). Merge is gated by the required `version-check` status check:
+  PR head `VERSION` must be valid `MAJOR.MINOR.PATCH` semver and strictly
+  greater than the latest `origin/main` `VERSION`, so stale branches fail until
+  bumped/rebuilt. A manual `VERSION` change in the PR is respected as an
+  override when it is greater than `main` (and must be valid/above main or the
+  workflow fails clearly); prefer labels over hand edits. The owner must enable
+  `version-check` as a required status check on `main` in branch
+  protection/ruleset (preferably with "Require branches to be up to date");
+  GitHub Actions cannot block merges itself. Fork PRs skip auto-bump and need a
+  manual `VERSION` bump. Auto-bump pushes with
+  `secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN ||
+  github.token`; set one of those secrets if the default token cannot push.
+  See `docs/AUTOPILOT.md`. Consumers pull the new `autopilot/VERSION` via
+  `scripts/autopilot update` (their lock pin) and never receive this workflow.
 
 ## Lanes and labels
 

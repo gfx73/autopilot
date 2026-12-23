@@ -38,12 +38,14 @@ templates/
                            setup-telegram-bot, setup-labels
   launchd/                 queue/cycle/telegram-bot plist templates
   github/ISSUE_TEMPLATE/   autopilot-upstream.md issue template
+  github/workflows/        version-bump.yml (self-hosted-only pre-merge bump workflow)
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR)
   notifications.py         Telegram streaming notifications + safe event formatting
   opencode_server.py       local OpenCode v2 server API/SSE client + event translation
   sync.py                  sync / check / update CLI
+  versioning.py            semver bump planning + merge-gate logic (version-bump.yml helper)
 tests/                     unittest suite (stdlib only, no network)
 docs/                      framework docs + the framework's own overlay docs
 VERSION                    framework version (pinned in consumers' lock file)
@@ -51,11 +53,13 @@ autopilot.config.json      this repository's own config (self-hosted)
 ```
 
 The framework repository is **self-hosted**: the root files
-`.github/workflows/{repo-assist.md,repo-assist.lock.yml,shared/opencode.md}`,
+`.github/workflows/{repo-assist.md,repo-assist.lock.yml,shared/opencode.md,version-bump.yml}`,
 `.github/aw/actions-lock.json`, `.opencode/agents/*.md`, `scripts/*`,
 `ops/launchd/*.plist.template`, and `.github/ISSUE_TEMPLATE/autopilot-upstream.md`
 are generated from the templates above by `scripts/autopilot sync`
 (`prompts/` is the template source here, so it is not rewritten in place).
+`.github/workflows/version-bump.yml` is self-hosted-only; consumers never
+receive it.
 
 ## Using the framework in a project
 
@@ -104,6 +108,35 @@ gh aw compile repo-assist
 ## Development (this repository)
 
 Python 3.11+, standard library only; shell scripts are POSIX `sh`.
+
+Framework `VERSION` uses **pre-merge bump + merge gate** (variant B) via the
+self-hosted `.github/workflows/version-bump.yml` workflow (generated from
+`templates/github/workflows/version-bump.yml`; consumer projects do not receive
+it):
+
+- When a same-repository PR to `main` is moved out of draft
+  (`ready_for_review`), reopened, or gets a `bump:patch` / `bump:minor` /
+  `bump:major` label while not a draft, the workflow computes the target from
+  the latest `origin/main` `VERSION` (default `patch`; conflicting labels pick
+  deterministic precedence `major > minor > patch`) and pushes a
+  `github-actions[bot]` commit `chore(version): bump VERSION to X.Y.Z` to the
+  PR branch. It does **not** run on every `synchronize` push, does not touch
+  `main`, and is idempotent. A label added while draft takes effect when the PR
+  becomes ready. Manual `VERSION` edits in a PR are respected when above
+  `main` (and must be valid/above main or the job fails clearly).
+- Merge is gated by the `version-check` job / required status check: PR head
+  `VERSION` must be valid `X.Y.Z` semver and strictly greater than the latest
+  `origin/main` `VERSION` (compared to latest `main`, not a stale PR base).
+  Enable `version-check` as a required status check on `main` in branch
+  protection/ruleset, preferably with "Require branches to be up to date";
+  GitHub Actions cannot block merge by itself.
+- Fork PRs skip auto-bump (no write token/secrets on fork PR events) and must
+  bump `VERSION` manually to pass `version-check`. Auto-bump uses
+  `secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN ||
+  github.token`.
+- Consumers are unaffected: they never get the workflow and keep refreshing
+  their lock and `autopilot/VERSION` via `scripts/autopilot update`. See
+  [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#automatic-version-bumps-self-hosted).
 
 Local worktree/dispatch jobs stream Telegram updates from the OpenCode v2
 server event stream (`--notify full|compact|slim|off`, default config
