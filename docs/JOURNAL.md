@@ -3,6 +3,61 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Issue #30 M4: setup/launchd pin for the Telegram bot fork
+
+- Rewrote `templates/scripts/setup-telegram-bot.sh` per research §4.7:
+  flags `--no-install`, `--bot-ref`, `--bot-repo`, `--skip-build`,
+  `--reinstall`, `--restart`; token/user/opencode/password/projects validation;
+  absolute Node + fork engine rules (`22.14+`/`23.6+`/`24+`), git and npm
+  checks; pinned clone/build install into
+  `${OPENCODE_TELEGRAM_INSTALL_DIR:-~/.local/share/autopilot/opencode-telegram-bot}`
+  (`git clone` at tag/commit + fallback checkout, resolved commit recorded,
+  `npm ci --no-audit --no-fund --cache <tmp>`, `npm run build`,
+  `better-sqlite3` native sanity load, idempotent skip when `.installed-ref`
+  repo/ref matches and `dist/cli.js` exists, atomic swap keeping `.prev`);
+  wrapper `bin/opencode-telegram-autopilot` (mode 755, absolute node +
+  `$BOT_HOME/dist/cli.js "$@"`); app-home `.env` atomic merge (mode 600,
+  `.env.bak`, unknown/upstream keys + comments + `settings.json` preserved)
+  with existing `OPENCODE_*`/`BOT_*`/`PROJECT_FOLDERS_INCLUDE` keys plus
+  `AUTOPILOT_PROJECT_ROOTS`/`NOTIFY_MODE`/`HEARTBEAT_SECONDS`/`POLL_MS`/
+  `JOB_CATCHUP_MINUTES`/`MERGE_TIMEOUT_MINUTES`/`MERGE_POLL_SECONDS`/
+  `MERGE_CONFIRMATION`/`STATE_PRUNE_DAYS`; secrets never echoed; legacy
+  `opencode-telegram`/@grinev PID warning; launchd skipped by `--no-install`;
+  `--restart` kickstarts the agent.
+- Updated `templates/launchd/telegram-bot.plist.template` to run the wrapper
+  (`__HOME__/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot start`,
+  label/log paths preserved) and `templates/scripts/install-launchd.sh` to
+  verify the wrapper exists (clear `run scripts/setup-telegram-bot.sh first`
+  error), honor `OPENCODE_TELEGRAM_HOME`/`OPENCODE_TELEGRAM_INSTALL_DIR`
+  (absolute/tilde paths, plist wrapper path substitution), and keep
+  `plutil -lint`; regenerated root `scripts/*` and
+  `ops/launchd/*.telegram-bot.plist.template` via `scripts/autopilot sync`.
+- Hardened `src/autopilot_lane/config.py` telegram validation: `bot_ref`
+  restricted to safe ref characters (no shell-metacharacter template
+  injection), `projects_root` non-empty/safe, legacy `token_file`/
+  `chat_id_file` still tolerated/ignored; existing `bot_repo`/`bot_ref`/job/
+  merge defaults and template vars verified (`TELEGRAM_BOT_REPO`,
+  `TELEGRAM_BOT_REF`, `TELEGRAM_HEARTBEAT_SECONDS`,
+  `TELEGRAM_JOB_CATCHUP_MINUTES`, `TELEGRAM_MERGE_*`), example pin added to
+  `autopilot.config.json`.
+- Rewrote `tests/test_telegram_setup.py` (fake git/npm/node/opencode/pgrep/
+  launchctl + temp HOME): pinned install/build/wrapper/stamp/idempotent skip/
+  `--reinstall`/`.prev`, `.env` merge/backup/mode 600/state preservation, no
+  secret output, Node rules, clear missing-token/node/password and
+  clone/npm-ci/build/native failures, old-bot warning, flag overrides,
+  invalid flags, shallow-clone fallback, install/home overrides, wrapper check
+  + `plutil -lint` on rendered/installed plists, and template rendering.
+  Extended `tests/test_sync.py` for rendered bot vars/values, legacy config
+  tolerance, invalid telegram config, unknown-placeholder rejection and
+  expected generated files. Docs updated: `docs/AUTOPILOT.md` setup +
+  migration/rollback/consumer runbooks, `docs/FRAMEWORK.md` testing, README,
+  `docs/JOB_JOURNAL.md` M4 status.
+- Verified: `scripts/autopilot sync` (19 up to date), `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (252 tests OK);
+  `plutil -lint` covered in temp tests. Not done (out of M4 scope): M5 docs/
+  prompts/HYPOTHESES/VERSION cleanup, fork repo M0/M1/M3 changes; no real
+  home-dir setup/launchd run.
+
 ## 2026-12-23 — Resolve merge conflict in PR #32 (merge origin/main into branch)
 
 - Merged `origin/main` (version-check draft-PR skip, manual `workflow_dispatch`

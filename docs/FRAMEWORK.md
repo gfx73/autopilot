@@ -539,8 +539,16 @@ In `gfx73/autopilot`:
   journal integration with fake server events (full/compact/slim/off, timeout,
   failure, secret redaction, subagent report section), and `run_server_agent`
   completion/permission (root+child)/timeout/abort behavior.
-- `test_telegram_setup.py` — secret handling and `.env` generation for the
-  legacy setup script (no secrets echoed, mode 600, validation errors).
+- `test_telegram_setup.py` — offline tests for the fork setup/launchd
+  templates with fake `git`/`npm`/`node`/`opencode`/`pgrep`/`launchctl` and
+  temp HOME: pinned clone/build/swap (`.prev`), wrapper and `.installed-ref`,
+  idempotent skip / `--reinstall` / `--bot-ref` / `--skip-build` /
+  `--restart` / `--no-install`, `.env` merge preserving unknown keys/state
+  with `.env.bak` and mode 600, no secret echo, Node version rules, clear
+  failure messages (missing node/token/password, clone/npm/build/native,
+  old-bot PID warning), `install-launchd.sh` wrapper check and `plutil -lint`
+  on rendered plists, and template variable rendering/unknown-placeholder
+  rejection.
 - `test_versioning.py` — offline tests for the self-hosted pre-merge VERSION
   bump planning and merge-gate logic (strict semver parse/bumps, `bump:*`
   label default/precedence/unknown-label errors, bot commit recognition,

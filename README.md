@@ -163,8 +163,12 @@ password come from the registered service file or `AUTOPILOT_OPENCODE_*`/
 `opencode.*` overrides (CLI fallback documented; secrets are redacted and
 never printed). See [`docs/JOB_JOURNAL.md`](docs/JOB_JOURNAL.md) for the
 contract and [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#job-journal-bot-delivery-contract)
-for runner behaviour. The bot fork repository creation and M1 fork modules are
-still pending owner action (see `docs/JOB_JOURNAL.md`).
+for runner behaviour. The bot fork repository creation and M1/M3 fork modules
+are still pending owner action (see `docs/JOB_JOURNAL.md`); the framework
+setup/launchd templates already install the pinned fork wrapper
+(`telegram.bot_repo`/`telegram.bot_ref`, default
+`gfx73/opencode-telegram-bot@v0.31.0-autopilot.1`) — see the setup, migration,
+and rollback runbook in `docs/AUTOPILOT.md`.
 
 ```bash
 scripts/autopilot sync

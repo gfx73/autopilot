@@ -7,7 +7,7 @@
   <string>com.autopilot.framework.telegram-bot</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/opencode-telegram</string>
+    <string>__HOME__/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot</string>
     <string>start</string>
   </array>
   <key>WorkingDirectory</key>

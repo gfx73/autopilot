@@ -30,7 +30,9 @@
     "auto_issue": true
   },
   "telegram": {
-    "notifications": "full"
+    "notifications": "full",
+    "bot_repo": "gfx73/opencode-telegram-bot",
+    "bot_ref": "v0.31.0-autopilot.1"
   },
   "docs": {
     "read": [
