@@ -9,7 +9,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from autopilot_lane.config import ConfigError, load_config, template_variables
+from autopilot_lane.config import (
+    ConfigError,
+    DEFAULT_TELEGRAM_BOT_REF,
+    DEFAULT_TELEGRAM_BOT_REPO,
+    load_config,
+    template_variables,
+)
 from autopilot_lane.job_events import (
     DEFAULT_NOTIFY_MODE,
     EVENT_LINE_MAX_BYTES,
@@ -571,8 +577,8 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertEqual(cfg["telegram"]["heartbeat_seconds"], 45)
             self.assertNotIn("token_file", cfg["telegram"])
             self.assertNotIn("chat_id_file", cfg["telegram"])
-            self.assertEqual(cfg["telegram"]["bot_repo"], "gfx73/opencode-telegram-bot")
-            self.assertEqual(cfg["telegram"]["bot_ref"], "v0.31.0-autopilot.3")
+            self.assertEqual(cfg["telegram"]["bot_repo"], DEFAULT_TELEGRAM_BOT_REPO)
+            self.assertEqual(cfg["telegram"]["bot_ref"], DEFAULT_TELEGRAM_BOT_REF)
             self.assertEqual(cfg["telegram"]["job_catchup_minutes"], 60)
             self.assertTrue(cfg["telegram"]["merge_confirmation"])
             self.assertEqual(cfg["telegram"]["merge_timeout_minutes"], 25)
@@ -648,7 +654,7 @@ class ConfigAndCliTests(unittest.TestCase):
             (root / "VERSION").write_text("0.0.0\n", encoding="utf-8")
             variables = template_variables(cfg, root)
             self.assertEqual(variables["TELEGRAM_NOTIFICATIONS"], "compact")
-            self.assertEqual(variables["TELEGRAM_BOT_REPO"], "gfx73/opencode-telegram-bot")
+            self.assertEqual(variables["TELEGRAM_BOT_REPO"], DEFAULT_TELEGRAM_BOT_REPO)
             self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.1-autopilot.2")
             self.assertEqual(variables["TELEGRAM_HEARTBEAT_SECONDS"], "45.0")
             self.assertEqual(variables["TELEGRAM_JOB_CATCHUP_MINUTES"], "60")
@@ -659,7 +665,7 @@ class ConfigAndCliTests(unittest.TestCase):
             cfg = load_config(root)
             variables = template_variables(cfg, root)
             self.assertEqual(variables["TELEGRAM_NOTIFICATIONS"], "full")
-            self.assertEqual(variables["TELEGRAM_BOT_REF"], "v0.31.0-autopilot.3")
+            self.assertEqual(variables["TELEGRAM_BOT_REF"], DEFAULT_TELEGRAM_BOT_REF)
 
     def test_runner_notify_env_override_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
