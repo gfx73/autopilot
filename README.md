@@ -41,7 +41,7 @@ templates/
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR)
-  notifications.py         Telegram progress messages + safe JSON event parsing
+  notifications.py         Telegram chat notifications + safe JSON event parsing
   sync.py                  sync / check / update CLI
 tests/                     unittest suite (stdlib only, no network)
 docs/                      framework docs + the framework's own overlay docs
@@ -90,10 +90,9 @@ scripts/autopilot-local research "Question?"
 scripts/autopilot-local prompt "Implement ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
-scripts/autopilot-local worktree --notify quiet "..."  # Telegram progress mode
+scripts/autopilot-local worktree --notify compact "..."  # one edited Telegram status card
+scripts/autopilot-local worktree --notify off "..."      # silence Telegram for this job
 scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
-scripts/autopilot-local dispatch --notify verbose "..."  # detailed progress updates
-scripts/autopilot-local dispatch --notify messages "..."  # new Telegram message per update
 scripts/autopilot-local queue
 
 # cloud lane (after workflow template changes upstream)
@@ -104,14 +103,16 @@ gh aw compile repo-assist
 
 Python 3.11+, standard library only; shell scripts are POSIX `sh`.
 
-Local worktree/dispatch jobs report Telegram progress (`--notify
-off|quiet|progress|verbose|messages`, default config `telegram.notifications:
-progress`). `quiet`/`progress`/`verbose` edit one Telegram message per job
-with phase changes, throttled heartbeats, and a final PR link or failure
-summary; `messages` sends every update as a new Telegram message (never edits).
-Credentials come from `AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID`
-or the private files under `~/.config/opencode/` and are never logged. See
-[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-progress-notifications).
+Local worktree/dispatch jobs report Telegram updates (`--notify
+messages|compact|off`, default config `telegram.notifications: messages`).
+`messages` is a chat-style live feed: phase updates, assistant text blocks,
+compact tool-call lines, idle heartbeats and the final PR link/failure summary
+arrive promptly as separate new messages (never edits, no raw file contents,
+tool outputs or reasoning). `compact` edits one status card per job plus a
+separate final message; `off` silences notifications. Credentials come from
+`AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` or the private files
+under `~/.config/opencode/` and are never logged. See
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-notifications-chat-style-live-feed).
 
 ```bash
 scripts/autopilot sync

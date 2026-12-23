@@ -3,6 +3,48 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Chat-style Telegram notifications redesign (`messages` default)
+
+- Replaced the legacy notification modes (`quiet`, `progress`, `verbose`) with
+  a clean-slate set: `NOTIFY_MODES = ("messages", "compact", "off")`,
+  `DEFAULT_NOTIFY_MODE = "messages"`. Legacy modes are rejected by config
+  validation, `normalize_notify_mode`, and `--notify` CLI choices. Removed
+  `telegram.verbose_update_seconds` from config defaults/validation/docs; kept
+  `telegram.heartbeat_seconds` (default 45s) only for idle gaps.
+- `messages` (default) now behaves like the OpenCode Telegram bot chat: concise
+  phase/start status messages, each assistant `text` block, each compact
+  tool-call line, idle heartbeats (`⏳ still working… <elapsed>`, only after
+  `heartbeat_seconds` without messages) and a separate final result message are
+  all sent promptly via `send_message` (never `edit_message`), with duplicate
+  identical consecutive messages and double finals suppressed. `compact` edits
+  one status card per job (latest safe activity/elapsed) and sends a separate
+  final message; `off` stays a silent/kill switch.
+- Extended `AgentOutputParser` for live chat events: assistant `text` events
+  (sanitized/redacted, capped to a Telegram-safe length; reasoning/chain-of-
+  thought still ignored), and compact `tool_use` lines (`📖 read AGENTS.md`,
+  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`, `🔎 grep <pattern> <path>`,
+  `📝 write path (+N lines)`, `🤖 task: <description>`, fallback
+  `🔧 <tool> <target>`) with fields capped ~128 chars, edit/write line counts
+  computed from metadata patches/content only, and no file contents,
+  patches/diffs, tool outputs, raw inputs, provider metadata or prompts.
+  Job JSON keeps a safe compact `last_action` (`tool: edit foo.py` or concise
+  text). Runner pump loop forwards events as they arrive with no verbose timer.
+- Regenerated `.opencode/agents/autopilot.md` via `scripts/autopilot sync`;
+  updated `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `README.md`, and the
+  orchestrator prompt wording mapping (default chat feed; «тихо»/compact →
+  `--notify compact`; silence/«выключи» → `--notify off`). VERSION bumped to
+  0.3.2.
+- Tests: rewrote offline `tests/test_notifications.py` coverage for default
+  `messages` mode, legacy-mode rejection (config/CLI/normalize), text event
+  parsing/redaction/cap, ignored reasoning, compact tool formatting for
+  read/edit/shell/write/grep/subagent/unknown with no contents/outputs/diff,
+  prompt immediate messages delivery without edits, duplicate/final guards,
+  idle heartbeat reset, `compact` one-card editing + separate final, `off`
+  silence, truncation, transport errors, runner default-messages integration,
+  compact integration, sanitized failure summary, idle heartbeat during a slow
+  run, and detached job `notify`/`last_action` persistence. Full suite and
+  `scripts/autopilot check` pass.
+
 ## 2026-12-23 — New-message Telegram notification mode
 
 - Added `messages` to `NOTIFY_MODES` (default stays `progress`). In `messages`

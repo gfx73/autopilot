@@ -46,7 +46,7 @@ from .config import (
 from .notifications import (
     AgentOutputParser,
     DEFAULT_HEARTBEAT_SECONDS,
-    DEFAULT_VERBOSE_UPDATE_SECONDS,
+    DEFAULT_NOTIFY_MODE,
     HttpTelegramTransport,
     JobNotifier,
     NOTIFY_MODES,
@@ -248,7 +248,7 @@ class LocalRunner:
         raw_notify = (
             notify
             or os.environ.get("AUTOPILOT_NOTIFY")
-            or telegram_cfg.get("notifications", "progress")
+            or telegram_cfg.get("notifications", DEFAULT_NOTIFY_MODE)
         )
         try:
             self.notify_mode = normalize_notify_mode(raw_notify)
@@ -260,12 +260,6 @@ class LocalRunner:
             )
         except (TypeError, ValueError):
             self.heartbeat_seconds = DEFAULT_HEARTBEAT_SECONDS
-        try:
-            self.verbose_update_seconds = float(
-                telegram_cfg.get("verbose_update_seconds", DEFAULT_VERBOSE_UPDATE_SECONDS)
-            )
-        except (TypeError, ValueError):
-            self.verbose_update_seconds = DEFAULT_VERBOSE_UPDATE_SECONDS
         self.telegram_transport = telegram_transport
         self._last_agent_error: str | None = None
         self._recent_agent_lines: collections.deque[str] = collections.deque(maxlen=5)
@@ -407,7 +401,6 @@ class LocalRunner:
             job_id=job_id,
             title=short_title(title),
             heartbeat_seconds=self.heartbeat_seconds,
-            verbose_update_seconds=self.verbose_update_seconds,
             secrets=secrets,
             warn=warn,
         )
@@ -788,17 +781,32 @@ class LocalRunner:
         kind = event.get("kind")
         if kind == "tool":
             action = str(event.get("action") or "")
+            line = str(event.get("line") or action)
             step = event.get("step")
             if notifier is not None:
                 try:
-                    notifier.action(action, step=step)
+                    notifier.tool_event(line, action=action, step=step)
                 except Exception:
                     pass
             if job_id:
                 self._record_job_progress(
                     job_id,
-                    last_action=action,
+                    last_action=action or line,
                     step=step if isinstance(step, int) else None,
+                    elapsed_seconds=notifier.state.elapsed_seconds if notifier is not None else None,
+                )
+        elif kind == "text":
+            text_value = str(event.get("text") or "")
+            action = str(event.get("action") or "") or short_title(text_value, max_length=80)
+            if notifier is not None:
+                try:
+                    notifier.text_event(text_value, action=action)
+                except Exception:
+                    pass
+            if job_id and action:
+                self._record_job_progress(
+                    job_id,
+                    last_action=action,
                     elapsed_seconds=notifier.state.elapsed_seconds if notifier is not None else None,
                 )
         elif kind == "step":
@@ -826,7 +834,7 @@ class LocalRunner:
         self.timed_out = False
         self._last_agent_error = None
         self._recent_agent_lines = collections.deque(maxlen=5)
-        parser = AgentOutputParser()
+        parser = AgentOutputParser(secrets=getattr(notifier, "secrets", ()))
         log.write(f"running agent: {argv[0]} run --model {self.model} --agent {self.agent} (prompt {len(prompt)} chars)")
         if self.dry_run:
             log.write("dry-run: not executing OpenCode")
@@ -1484,7 +1492,7 @@ class LocalRunner:
 
     def _detach_worktree(self, instructions: str, *, issue: int | None = None,
                          force: bool = False, research: bool = False,
-                         notify: str = "progress") -> TaskOutcome:
+                         notify: str = DEFAULT_NOTIFY_MODE) -> TaskOutcome:
         slug = (slugify(instructions)[:24].strip("-") or "task")
         job_id = f"{stamp()}-{slug}"
         base = job_id
@@ -1872,7 +1880,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--notify",
         choices=list(NOTIFY_MODES),
         default=None,
-        help="Telegram progress notifications: off, quiet, progress (default), verbose, or messages",
+        help="Telegram chat notifications: messages (default), compact, or off",
     )
     worktree.add_argument("--job-id", default=None, help=argparse.SUPPRESS)
     dispatch = sub.add_parser("dispatch", help="route a formal task (local isolated worktree or GitHub issue)")
@@ -1890,7 +1898,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--notify",
         choices=list(NOTIFY_MODES),
         default=None,
-        help="Telegram progress notifications: off, quiet, progress (default), verbose, or messages",
+        help="Telegram chat notifications: messages (default), compact, or off",
     )
     job = sub.add_parser("job", help="show status of a detached background job")
     job.add_argument("job_id")

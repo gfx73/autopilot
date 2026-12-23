@@ -136,9 +136,8 @@ defaults live in `src/autopilot_lane/config.py`.
   "telegram": {
     "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
     "scheduled_timeout_minutes": 180,
-    "notifications": "progress",       // off | quiet | progress | verbose | messages
-    "heartbeat_seconds": 45,           // progress/verbose heartbeat cadence
-    "verbose_update_seconds": 10,      // verbose tool-update rate limit
+    "notifications": "messages",       // messages | compact | off
+    "heartbeat_seconds": 45,           // idle heartbeat for messages/compact
     "token_file": "~/.config/opencode/telegram-bot-token",     // path override
     "chat_id_file": "~/.config/opencode/telegram-user-id"      // path override
   },
@@ -333,14 +332,20 @@ fresh-process sync automatically.
   interactive sessions cannot block it with uncommitted changes. Detached jobs
   store status/progress/log files under `dispatch.job_root` (`<id>.json`,
   optional `<id>.events.jsonl`) and are queried with `job`.
-- `worktree`/`dispatch` accept `--notify off|quiet|progress|verbose|messages`
-  (default `telegram.notifications`, default `progress`). Local jobs parse safe
-  progress from `opencode run --format json` (tool names plus basename/first
-  simple command token only; reasoning/text are never included), record phases
-  and elapsed time in job state, and finish with the PR URL or a concise error
-  summary + sanitized log lines. `quiet`/`progress`/`verbose` edit one Telegram
-  message per job (throttled phase/heartbeat updates); `messages` sends every
-  update as a new Telegram message instead of editing. Credentials come from
+- `worktree`/`dispatch` accept `--notify messages|compact|off` (default
+  `telegram.notifications`, default `messages`). Local jobs parse safe live
+  events from `opencode run --format json` as they arrive: assistant `text`
+  blocks (sanitized/redacted, capped) and compact `tool_use` lines (e.g.
+  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`) derived from safe input
+  fields and patch/content line counts only; reasoning/chain-of-thought, file
+  contents, patches/diffs, tool outputs, raw inputs and provider metadata are
+  never sent. Jobs record phases, elapsed time, and a compact safe
+  `last_action` in job state, and finish with the PR URL or a concise error
+  summary + sanitized log lines. `messages` sends phases, each assistant text
+  block, each compact tool line, idle heartbeats and the final result promptly
+  as separate new Telegram messages (never edits); `compact` edits one status
+  card per job (latest activity/elapsed) plus a separate final message; `off`
+  sends nothing. Credentials come from
   `AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` (or
   `TELEGRAM_BOT_TOKEN`/`TELEGRAM_ALLOWED_USER_ID`) or the private files under
   `~/.config/opencode/` (paths overridable via `telegram.token_file` /
@@ -383,12 +388,15 @@ In `gfx73/autopilot`:
   isolated worktree success/no-op/blocked/failure/timeout/dirty checkout,
   detach jobs, dispatch routes and auto-created issues).
 - `test_notifications.py` — offline tests for notification mode/config/CLI
-  parsing, sanitization/truncation, safe OpenCode JSON event parsing, fake
-  Telegram send/edit transport with retry/error handling, credential
-  resolution and missing-credential fallback, quiet/progress/verbose modes,
-  `messages` new-message mode (phase/heartbeat/action/final sends, never
-  edits), heartbeat throttling, final PR URL/failure summaries, and detached
-  job phase/events state.
+  parsing (default `messages`, legacy modes rejected), sanitization/truncation,
+  safe OpenCode JSON event parsing (assistant `text` events, ignored reasoning,
+  compact read/edit/shell/write/grep/task/unknown tool formatting with line
+  counts and no contents/outputs), fake Telegram send/edit transport with
+  retry/error handling, credential resolution and missing-credential fallback,
+  `messages` chat-style new-message delivery (phases, text blocks, tool lines,
+  finish, no edits, immediate delivery, idle heartbeat, no duplicates),
+  `compact` one-card editing plus separate final message, `off` silence, final
+  PR URL/failure summaries, and detached job phase/events/last_action state.
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
 - `test_text.py` — `slugify`/`word_count`.
