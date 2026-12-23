@@ -222,6 +222,33 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(decision.reason, "manual-override")
         self.assertEqual(decision.target, "1.0.0")
 
+    def test_manual_minor_override_is_not_rewritten_to_patch(self) -> None:
+        # Historical local task prompts asked agents to hand-bump VERSION to the
+        # next minor (0.3.4 -> 0.4.0, 0.4.0 -> 0.5.0). Those are manual
+        # overrides, so auto-bump preserves them while still computing the
+        # default patch target for reference.
+        decision = decide_pr_bump("0.3.4", "0.4.0", labels=["local"], changed_by="manual")
+        self.assertEqual(decision.action, "noop")
+        self.assertEqual(decision.reason, "manual-override")
+        self.assertEqual(decision.target, "0.3.5")
+        self.assertEqual(decision.bump, "patch")
+
+    def test_default_patch_bump_at_current_history_version(self) -> None:
+        # The bot's actual pre-merge bump on PR #23: 0.5.0 -> 0.5.1.
+        decision = decide_pr_bump("0.5.0", "0.5.0", labels=["local"], changed_by="none")
+        self.assertEqual(decision.action, "update")
+        self.assertEqual(decision.reason, "no-bump-yet")
+        self.assertEqual(decision.target, "0.5.1")
+
+    def test_bot_bump_recomputed_to_patch_when_bump_label_removed(self) -> None:
+        # Removing bump:minor leaves default labels; the unlabeled trigger
+        # recomputes the bot's 0.4.0 back to the patch target 0.3.4.
+        decision = decide_pr_bump("0.3.3", "0.4.0", labels=["local"], changed_by="bot")
+        self.assertEqual(decision.action, "update")
+        self.assertEqual(decision.reason, "recompute-bot-bump")
+        self.assertEqual(decision.target, "0.3.4")
+        self.assertEqual(decision.bump, "patch")
+
     def test_manual_version_equal_to_main_fails_clearly(self) -> None:
         with self.assertRaises(VersionError) as ctx:
             decide_pr_bump("0.3.3", "0.3.3", changed_by="manual")

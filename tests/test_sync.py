@@ -716,9 +716,12 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             # Variant B: pre-merge bump on PR branch + read-only merge gate.
             self.assertIn("pull_request:", content)
             self.assertIn(
-                "types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled, edited]",
+                "types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled]",
                 content,
             )
+            # Title/body edits do not change PR head VERSION/SHA, so `edited`
+            # must not trigger another workflow run.
+            self.assertNotIn("synchronize, unlabeled, edited]", content)
             self.assertIn("branches: [main]", content)
             # Manual dispatch with a required PR number input; no new automatic triggers.
             self.assertIn("workflow_dispatch:", content)
@@ -741,6 +744,7 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", content)
             self.assertIn("github.event.action == 'ready_for_review'", content)
             self.assertIn("github.event.action == 'labeled'", content)
+            self.assertIn("github.event.action == 'unlabeled'", content)
             self.assertIn("startsWith(github.event.label.name, 'bump:')", content)
             self.assertIn("ref: ${{ github.event.pull_request.head.ref }}", content)
             self.assertIn("fetch-depth: 0", content)
@@ -782,7 +786,7 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             self.assertIn("pr_number must be a numeric pull request number", content)
             # PR trigger types are unchanged and declared only once.
             self.assertEqual(content.count("pull_request:"), 1)
-            self.assertEqual(content.count("types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled, edited]"), 1)
+            self.assertEqual(content.count("types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled]"), 1)
 
             # Merge gate job: read-only + checks:write to report on pushed head.
             self.assertIn("version-check:", content)
@@ -838,6 +842,42 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             code, out = run_capture(sync_mod.sync_repo, fw)
             self.assertEqual(code, 0, out)
             self.assertIn("# extra note", workflow_path.read_text(encoding="utf-8"))
+
+    def test_repo_assist_workflow_limits_triggers_and_skips_local_lane_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = Path(tmp) / "framework"
+            copy_framework(fw)
+            source = (fw / "workflows" / "repo-assist.md").read_text(encoding="utf-8")
+            # Slash commands only subscribe to issue bodies and issue/PR comments;
+            # no pull_request (body/opened) or discussion/review-comment noise.
+            self.assertIn("events: [issues, issue_comment, pull_request_comment]", source)
+            self.assertIn("github.event.label.name == 'approved'", source)
+            self.assertIn("contains(github.event.issue.labels.*.name, 'local')", source)
+            self.assertIn("contains(github.event.issue.labels.*.name, 'local-wip')", source)
+            self.assertIn("contains(github.event.issue.labels.*.name, 'research')", source)
+            lock = (fw / ".github" / "workflows" / "repo-assist.lock.yml").read_text(encoding="utf-8")
+            trigger_start = lock.index("\non:\n")
+            trigger_end = lock.index("\n# Jobs receive", trigger_start)
+            triggers = lock[trigger_start:trigger_end]
+            self.assertIn("  issues:", triggers)
+            self.assertIn("  issue_comment:", triggers)
+            for removed in ("  pull_request:", "  discussion:", "  discussion_comment:", "  pull_request_review_comment:"):
+                self.assertNotIn(removed, triggers)
+            # Guard is applied to both pre_activation and activation, and covers
+            # every local-lane label while preserving /repo-assist command paths.
+            pre_start = lock.index("  pre_activation:")
+            pre_if = lock[pre_start : lock.index("    runs-on:", pre_start)]
+            act_start = lock.index("  activation:")
+            act_if = lock[act_start : lock.index("    runs-on:", act_start)]
+            for block in (pre_if, act_if):
+                self.assertIn("github.event.label.name == 'approved'", block)
+                for label in ("local", "local-wip", "research"):
+                    self.assertIn(f"contains(github.event.issue.labels.*.name, '{label}')", block)
+                self.assertIn("!(github.event_name == 'issues'", block)
+                self.assertIn("github.event.issue.body, '/repo-assist '", block)
+                self.assertIn("github.event.comment.body, '/repo-assist '", block)
+            # PR comments still activate /repo-assist through issue_comment.
+            self.assertIn("github.event.issue.pull_request != null", act_if)
 
     def test_update_is_rejected_in_framework_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

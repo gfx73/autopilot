@@ -69,7 +69,8 @@ data, domain research, or private project names here.
 - `VERSION`: no manual bump is needed in the normal PR flow. The self-hosted
   `.github/workflows/version-bump.yml` bumps `VERSION` on the **PR branch before
   merge** when the PR is moved out of draft (`ready_for_review`), reopened, or
-  gets a `bump:patch` / `bump:minor` / `bump:major` label while not a draft
+  gets a `bump:patch` / `bump:minor` / `bump:major` label added or removed
+  while not a draft
   (default `patch`; if several bump labels are present precedence is
   `major > minor > patch`; a label added while still draft takes effect when
   the PR becomes ready; auto-bump does not run on `synchronize` and never
@@ -106,6 +107,9 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
 
 - Never touch issues/PRs/branches labelled `local-wip` or `local` from the
   cloud lane unless the owner explicitly asks in a `/repo-assist` comment.
+  The `approved` label trigger is additionally guarded at workflow activation
+  to skip issues already labelled `local`, `local-wip`, or `research`; the
+  `/repo-assist` slash command is active on issue bodies and issue/PR comments.
 - Both lanes open **draft PRs** only; the owner reviews and merges. Agents
   never merge on their own initiative, never push to `main`, never force-push.
   The only exception is an interactive owner-requested merge in the local lane

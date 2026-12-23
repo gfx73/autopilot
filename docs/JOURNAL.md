@@ -3,6 +3,23 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Resolve merge conflict in PR #27 (merge origin/main into branch)
+
+- Merged `origin/main` (workflow review, branch-deletion research, VERSION
+  0.5.2) into the PR #27 branch as a merge commit; this follow-up updates and
+  supersedes PR #27 by pulling main into its branch.
+- Kept both sides: PR #27's manual `workflow_dispatch` bump job/input/helper
+  and main's `unlabeled` bump-label trigger, removal of `edited` from
+  `pull_request` types, cloud activation guard, and research docs. Resolved
+  conflicts in `README.md`, `docs/AUTOPILOT.md` (manual dispatch note plus the
+  `edited`-omitted rationale), and `docs/JOURNAL.md` (both entries kept
+  newest-first). Updated the PR #27 `tests/test_sync.py` assertion to the
+  merged trigger list without `edited`; auto-merged YAML/Python/tests kept both
+  feature sets.
+- Regenerated/verified generated files with `scripts/autopilot sync` (19/19 up
+  to date, VERSION untouched from main's 0.5.2). Checks: `scripts/autopilot
+  check`, `gh aw validate repo-assist`, and full unittest suite (234 tests OK).
+
 ## 2026-12-23 — Manual workflow_dispatch trigger for the self-hosted Version bump workflow
 
 - Added a manual `workflow_dispatch` trigger with one required string input,
@@ -37,6 +54,89 @@ Both lanes and the human append entries. Newest first.
 - Verified: `scripts/autopilot sync`, `scripts/autopilot check`,
   `PYTHONPATH=src python3 -m unittest discover -s tests -v` (230 tests OK),
   workflow YAML parse check.
+
+## 2026-12-23 — Research: automatic branch deletion after PR merge
+
+- Researched GitHub's **Automatically delete head branches**
+  (`delete_branch_on_merge`, default `false`, admin-only): deletes head branches
+  when PRs are **merged** (not closed-unmerged), is affected by branch
+  protection/rules, and for fork PRs uses the fork's setting plus write access
+  to the fork. Check with `gh api repos/OWNER/REPO --jq
+  .delete_branch_on_merge` / `gh repo view ... --json deleteBranchOnMerge`;
+  enable with `gh repo edit OWNER/REPO --delete-branch-on-merge` or REST
+  `PATCH repos/OWNER/REPO -F delete_branch_on_merge=true`. GitHub docs also
+  state branches associated with open PRs / referenced by other open PRs cannot
+  be deleted.
+- Read-only repo inspection (2026-12-23, 05:02 UTC): `delete_branch_on_merge=false`;
+  `origin` had 11 `local/*` branches — **10 from merged PRs**, 1 closed-unmerged
+  (#14), 0 open; stale local merged branches (`issue-5`, `issue-16`, `issue-17`,
+  `issue-18`) also present; no stale worktrees. PR #23 merged during the
+  research (04:58 UTC) and its branch was also left behind. One merged PR branch
+  (#15) advanced with a post-merge VERSION bump commit (`28ab216`), so ancestry
+  checks alone are insufficient; PR state must be consulted.
+- Current framework: `scripts/autopilot-local merge` already runs
+  `gh pr merge ... --merge|--squash --delete-branch`, but lacks stacked-base
+  checks for open child PRs based on the head branch and post-merge remote
+  branch verification; cloud-lane `repo-assist/*` PRs rely solely on the repo
+  setting; local worktree cleanup and TTL pruning cover local branches only.
+- Recommendation recorded in `docs/research/2026-12-23-automatic-branch-deletion.md`
+  and H-007 in `docs/HYPOTHESES.md`: enable `delete_branch_on_merge` for
+  `gfx73/autopilot` and recommend it in `docs/AUTOPILOT.md` setup; keep
+  `merge --delete-branch` and add open-PR/stacked-base safeguards; add an
+  explicit conservative owner-run cleanup command (not in `sync`/`doctor`) that
+  deletes only merged-PR lane branches with no open PR referencing them and no
+  extra post-merge commits, reports closed-unmerged branches instead of deleting
+  them, protects `main`/`memory/*`/active worktrees; future read-only `doctor`
+  warning. No repo settings changed, no branches deleted, no code changes.
+- Docs updated: `docs/AUTOPILOT.md` (branch deletion/cleanup guidance + setup
+  step), `docs/HYPOTHESES.md` (H-007), this entry, and the research report.
+  Checks: `scripts/autopilot check` and full unittest suite.
+
+## 2026-12-23 — Review GitHub Actions workflows: gh-aw triggers and VERSION bumps
+
+- Audited `.github/workflows/` runs/logs and the sources/templates. Confirmed
+  Repo Assist was starting the cloud agent on issues already owned by the local
+  lane: `approved` label events for issues created with `approved`+`local`
+  (`#16`, `#17`, `#18`, `#21`, `#22`) activated the agent even though the
+  prompt only returned `noop`/`reported_no_action` (for example runs
+  `51247187994` on #22 and `51247188651` on #21, plus duplicate `issues` runs
+  for the other labels and skipped `pull_request`/discussion runs). Fixed in
+  `workflows/repo-assist.md`: `slash_command.events` is restricted to
+  `[issues, issue_comment, pull_request_comment]` (removes `pull_request` body,
+  `pull_request_review_comment`, `discussion`, and `discussion_comment` trigger
+  noise while keeping issue/PR comments), and a top-level activation `if:`
+  skips the `approved` label command when the issue already carries `local`,
+  `local-wip`, or `research` (explicit `/repo-assist` commands still pass).
+  Recompiled with gh-aw v1.5.4 and synced the lock.
+- Found an upstream gh-aw v1.5.4 limitation that could not be fixed from the
+  workflow source without hand-editing generated files: the generated
+  `push_repo_memory` job uses `if: always() && (!cancelled())` and runs even
+  when `pre_activation`/`activation`/`agent` are skipped (seen on every skipped
+  `issues`/`issue_comment`/`pull_request` run). Restricting triggers reduces
+  its frequency; recommend follow-up upstream/gh-aw change (or a dedicated
+  gh-aw report) to gate it on activation/agent. The 7 runs for #21/#22 at
+  04:28 were GitHub's per-label `labeled` events; only the `approved` event
+  activated the agent and the new `if:` now skips those local-lane issues.
+- Root-caused the minor `VERSION` jumps: `0.3.4 → 0.4.0` (`8f531d7`) and
+  `0.4.0 → 0.5.0` (`025f9ed`) are manual `Autopilot Local` commits whose
+  task bodies explicitly asked agents to bump to the next minor (issues #16
+  and #17), not workflow bumps. The first real auto-bump (`run 51251285142`
+  on PR #23, labels `local`) correctly computed `0.5.0 → 0.5.1` (`patch`,
+  `reason: no-bump-yet`, commit `7c4b2bc`), and the gate passed in
+  `51251347457`. `decide_pr_bump` and label parsing already default to
+  `patch` and preserve manual overrides by design; added regression tests
+  documenting the manual-override history and the bot patch bump, and updated
+  docs to tell self-hosted tasks not to hand-bump `VERSION` (use PR ready +
+  workflow default `patch`, or `bump:minor`/`bump:major` labels).
+- Fixed workflow edge cases in `templates/github/workflows/version-bump.yml`:
+  removing a `bump:*` label now triggers auto-bump recomputation
+  (`unlabeled` + `startsWith(label, 'bump:')`) back to the default patch
+  target, and `edited` was removed from `pull_request` types (title/body edits
+  do not change head VERSION/SHA and only caused duplicate runs). Updated
+  AGENTS.md/README/docs/FRAMEWORK/AUTOPILOT and tests.
+- Verified: `scripts/autopilot sync`, `gh aw compile repo-assist`,
+  `scripts/autopilot sync`, `gh aw validate repo-assist`,
+  `scripts/autopilot check`, and full unittest suite (224 tests OK).
 
 ## 2026-12-23 — Research: consolidate Telegram bot into a TypeScript fork
 
