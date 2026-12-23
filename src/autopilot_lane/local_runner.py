@@ -69,6 +69,11 @@ from .opencode_server import (
 DEFAULT_AGENT = "autopilot"
 DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
 DEFAULT_TIMEOUT_MINUTES = 180
+DEFAULT_BASE_BRANCH = "main"
+DEFAULT_MERGE_TIMEOUT_MINUTES = 25.0
+DEFAULT_MERGE_POLL_SECONDS = 15.0
+TASK_MODE_ENV = "AUTOPILOT_TASK_MODE"
+TASK_JOB_ENV = "AUTOPILOT_JOB_ID"
 
 
 class RunnerError(RuntimeError):
@@ -98,6 +103,19 @@ class TaskOutcome:
     log: str | None = None
     session_id: str | None = None
     report: str | None = None
+
+
+@dataclasses.dataclass
+class MergeOutcome:
+    """Result of an owner-confirmed pull request merge."""
+
+    pr_number: int
+    url: str
+    branch: str | None = None
+    merge_commit: str | None = None
+    squash: bool = False
+    was_draft: bool = False
+    message: str = ""
 
 
 @dataclasses.dataclass
@@ -456,6 +474,355 @@ class LocalRunner:
 
     def _gh(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return self._cmd([self.gh_bin, *args], check=check)
+
+    # -- owner-confirmed merge ------------------------------------------
+
+    @staticmethod
+    def _task_mode_marker() -> str | None:
+        raw = os.environ.get(TASK_MODE_ENV, "").strip()
+        if raw and raw.lower() not in ("0", "false", "no", "off"):
+            return f"{TASK_MODE_ENV}={raw}"
+        job_id = os.environ.get(TASK_JOB_ENV, "").strip()
+        if job_id:
+            return f"{TASK_JOB_ENV}={job_id}"
+        return None
+
+    def _agent_env(self, *, job_id: str | None = None) -> dict[str, str]:
+        """Environment for agent child processes, marking task mode.
+
+        The marker is inherited by shell commands the agent runs, so
+        ``scripts/autopilot-local merge`` refuses to act inside dispatched /
+        automated task runs. Interactive owner sessions never set it.
+        """
+
+        env = self._base_env()
+        env[TASK_MODE_ENV] = "1"
+        if job_id:
+            env[TASK_JOB_ENV] = job_id
+        return env
+
+    def _resolve_branch_pr(self, branch: str) -> int:
+        if not is_valid_branch_name(branch):
+            raise RunnerError(f"invalid merge target branch name: {branch!r}")
+        proc = self._gh(
+            "pr", "list", "--head", branch, "--state", "all",
+            "--json", "number,state,url,isDraft,headRefName,baseRefName,isCrossRepository",
+            "--limit", "100",
+        )
+        try:
+            entries = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise RunnerError(f"could not parse PR list JSON for branch {branch!r}") from exc
+        if not isinstance(entries, list):
+            raise RunnerError(f"PR list JSON for branch {branch!r} is not a list")
+        entries = [entry for entry in entries if isinstance(entry, dict) and entry.get("number") is not None]
+        if not entries:
+            raise RunnerError(f"no pull request found for branch {branch!r}")
+        open_entries = [
+            entry for entry in entries
+            if str(entry.get("state") or "").upper() == "OPEN"
+        ]
+        if len(open_entries) > 1:
+            numbers = ", ".join(f"#{entry.get('number')}" for entry in sorted(
+                open_entries, key=lambda item: int(item.get("number", 0))
+            ))
+            raise RunnerError(
+                f"multiple open pull requests match branch {branch!r}: {numbers}; "
+                "specify a PR number or URL"
+            )
+        if len(open_entries) == 1:
+            return int(open_entries[0]["number"])
+        if len(entries) == 1:
+            return int(entries[0]["number"])
+        numbers = ", ".join(f"#{number}" for number in sorted(
+            int(entry["number"]) for entry in entries
+        ))
+        raise RunnerError(
+            f"multiple pull requests match branch {branch!r} and none are open: {numbers}; "
+            "specify a PR number or URL"
+        )
+
+    def _resolve_merge_target(self, target: str) -> int:
+        ref = target.strip()
+        if not ref:
+            raise RunnerError("merge target must not be empty")
+        url_match = _PR_URL_RE.match(ref)
+        if url_match:
+            self._check_pr_url_repo(url_match.group(1), url_match.group(2))
+            return int(url_match.group(3))
+        number_match = _PR_NUMBER_RE.match(ref)
+        if number_match:
+            return int(number_match.group(1))
+        if self._JOB_ID_RE.match(ref) and ".." not in ref and self._job_path(ref).is_file():
+            data = self.read_job(ref)
+            url_value = data.get("url")
+            if isinstance(url_value, str) and url_value.strip():
+                url_match = _PR_URL_RE.match(url_value.strip())
+                if url_match:
+                    self._check_pr_url_repo(url_match.group(1), url_match.group(2))
+                    return int(url_match.group(3))
+            branch = data.get("branch")
+            if isinstance(branch, str) and branch.strip():
+                return self._resolve_branch_pr(branch.strip())
+            raise RunnerError(f"job {ref} has no pull request URL or branch")
+        if not is_valid_branch_name(ref):
+            raise RunnerError(f"invalid merge target: {ref!r}")
+        return self._resolve_branch_pr(ref)
+
+    def _view_merge_pr(self, number: int) -> dict[str, Any]:
+        proc = self._gh(
+            "pr", "view", str(number), "--json",
+            "number,url,state,isDraft,isCrossRepository,headRefName,baseRefName,"
+            "headRepository,headRepositoryOwner,mergedAt,statusCheckRollup,mergeCommit",
+        )
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise RunnerError(f"could not parse PR #{number} JSON") from exc
+        if not isinstance(data, dict):
+            raise RunnerError(f"PR #{number} JSON is not an object")
+        data.setdefault("number", number)
+        return data
+
+    def _check_merge_pr_eligible(self, pr: dict[str, Any], number: int, base_branch: str) -> None:
+        url = str(pr.get("url") or f"#{number}")
+        state = str(pr.get("state") or "").upper()
+        if state == "MERGED" or pr.get("mergedAt"):
+            raise RunnerError(f"PR #{number} is already merged ({url}); nothing to do")
+        if state == "CLOSED":
+            raise RunnerError(f"PR #{number} is closed without being merged ({url}); refusing to merge")
+        if state != "OPEN":
+            raise RunnerError(f"PR #{number} has unsupported state {state or 'unknown'}; refusing to merge")
+        if pr.get("isCrossRepository") is True:
+            raise RunnerError(f"PR #{number} comes from a fork; refusing to merge fork PRs")
+        origin = self._origin_repo_slug()
+        if origin:
+            head_repo = pr.get("headRepository")
+            head_owner = pr.get("headRepositoryOwner")
+            head_name = None
+            owner_login = None
+            if isinstance(head_repo, dict):
+                head_name = head_repo.get("name")
+            elif isinstance(head_repo, str):
+                head_name = head_repo
+            if isinstance(head_owner, dict):
+                owner_login = head_owner.get("login")
+            elif isinstance(head_owner, str):
+                owner_login = head_owner
+            expected_owner, expected_name = origin.split("/", 1)
+            if head_name and owner_login and (
+                str(owner_login).lower() != expected_owner.lower()
+                or str(head_name).lower() != expected_name.lower()
+            ):
+                raise RunnerError(
+                    f"PR #{number} head is {owner_login}/{head_name}, not this repository "
+                    f"({origin}); refusing to merge fork PRs"
+                )
+        actual_base = str(pr.get("baseRefName") or "").strip()
+        if actual_base != base_branch:
+            raise RunnerError(
+                f"PR #{number} targets base {actual_base or 'unknown'!r}, not {base_branch!r}; "
+                f"only the default branch is merged unless --base {actual_base or '<branch>'} is given"
+            )
+
+    @staticmethod
+    def _classify_checks(rollup: Any) -> tuple[list[str], list[str], list[str]]:
+        pending: list[str] = []
+        failing: list[str] = []
+        passing: list[str] = []
+        if not isinstance(rollup, list):
+            return pending, failing, passing
+        for entry in rollup:
+            if not isinstance(entry, dict):
+                continue
+            name = str(
+                entry.get("name")
+                or entry.get("context")
+                or entry.get("__typename")
+                or "check"
+            )
+            if "status" in entry or "conclusion" in entry:
+                status = str(entry.get("status") or "").upper()
+                conclusion = str(entry.get("conclusion") or "").upper()
+                if conclusion in {
+                    "FAILURE", "CANCELLED", "TIMED_OUT",
+                    "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE",
+                }:
+                    failing.append(name)
+                elif status and status != "COMPLETED":
+                    pending.append(name)
+                elif conclusion in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
+                    passing.append(name)
+                elif conclusion in {"", "NONE", "PENDING", "QUEUED", "IN_PROGRESS"}:
+                    pending.append(name)
+                else:
+                    failing.append(name)
+            else:
+                state = str(entry.get("state") or "").upper()
+                if state in {"FAILURE", "ERROR"}:
+                    failing.append(name)
+                elif state == "SUCCESS":
+                    passing.append(name)
+                else:
+                    pending.append(name)
+        return pending, failing, passing
+
+    def _wait_for_merge_checks(
+        self,
+        number: int,
+        *,
+        wait: bool,
+        timeout_minutes: float,
+        poll_seconds: float,
+        sleep: Any,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + max(0.0, float(timeout_minutes)) * 60.0
+        while True:
+            pr = self._view_merge_pr(number)
+            pending, failing, passing = self._classify_checks(pr.get("statusCheckRollup"))
+            if failing:
+                raise RunnerError(
+                    f"required checks failed for PR #{number}: {', '.join(failing)}"
+                )
+            if not pending:
+                if passing:
+                    self._info(f"checks passed for PR #{number}: {', '.join(passing)}")
+                else:
+                    self._info(f"no checks reported for PR #{number}; proceeding")
+                return pr
+            if not wait:
+                raise RunnerError(
+                    f"checks are still pending for PR #{number}: {', '.join(pending)} "
+                    "(re-run without --no-wait to wait for them)"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RunnerError(
+                    f"timed out after {timeout_minutes:g}m waiting for checks on PR #{number}; "
+                    f"pending: {', '.join(pending)}"
+                )
+            self._info(
+                f"waiting for checks on PR #{number} (pending: {', '.join(pending)})"
+            )
+            sleep(min(max(0.0, float(poll_seconds)), remaining) if poll_seconds > 0 else 0)
+
+    def merge(
+        self,
+        target: str,
+        *,
+        base: str | None = None,
+        squash: bool = False,
+        wait: bool = True,
+        timeout_minutes: float = DEFAULT_MERGE_TIMEOUT_MINUTES,
+        poll_seconds: float = DEFAULT_MERGE_POLL_SECONDS,
+        sleep: Any = None,
+    ) -> MergeOutcome:
+        """Merge an explicitly owner-requested PR after verifying safety gates.
+
+        Refuses in task mode, for fork/closed/already-merged PRs, and for PRs
+        not targeting the default branch unless ``base`` explicitly names the
+        base. Never uses ``--admin`` or bypasses checks/rules.
+        """
+
+        marker = self._task_mode_marker()
+        if marker:
+            raise RunnerError(
+                "refusing to merge in task mode "
+                f"({marker} is set); only an interactive owner session may run merge"
+            )
+        if self.dry_run:
+            raise RunnerError("refusing to merge in dry-run mode; no GitHub changes were made")
+        if not isinstance(target, str) or not target.strip():
+            raise RunnerError("merge target must not be empty")
+        if base is not None:
+            base_branch = base.strip()
+            if not base_branch:
+                raise RunnerError("merge base branch must not be empty")
+        else:
+            base_branch = DEFAULT_BASE_BRANCH
+        if not is_valid_branch_name(base_branch):
+            raise RunnerError(f"invalid merge base branch: {base_branch!r}")
+        try:
+            timeout_minutes = float(timeout_minutes)
+            poll_seconds = float(poll_seconds)
+        except (TypeError, ValueError) as exc:
+            raise RunnerError("merge timeout/poll values must be numbers") from exc
+        if timeout_minutes < 0:
+            raise RunnerError("merge timeout minutes must be >= 0")
+        if poll_seconds < 0:
+            raise RunnerError("merge poll seconds must be >= 0")
+        self.ensure_git_repo()
+        # Also refuse while a local task run holds the runner lock: server-
+        # transport task sessions cannot carry the child-process environment
+        # marker, so the lock closes that guard gap.
+        if self.lock_is_active():
+            raise RunnerError(
+                "refusing to merge while a local autopilot task run is active; "
+                "only an interactive owner session may run merge"
+            )
+        number = self._resolve_merge_target(target)
+        pr = self._view_merge_pr(number)
+        self._check_merge_pr_eligible(pr, number, base_branch)
+        url = str(pr.get("url") or "")
+        branch = pr.get("headRefName")
+        branch_name = str(branch).strip() if isinstance(branch, str) and branch.strip() else None
+        was_draft = bool(pr.get("isDraft"))
+        if was_draft:
+            self._info(f"PR #{number} is a draft; marking it ready for review")
+            self._gh("pr", "ready", str(number))
+        self._info(
+            f"merging PR #{number} ({'squash' if squash else 'merge commit'}, "
+            f"delete branch): {url}"
+        )
+        self._wait_for_merge_checks(
+            number,
+            wait=wait,
+            timeout_minutes=timeout_minutes,
+            poll_seconds=poll_seconds,
+            sleep=sleep or time.sleep,
+        )
+        merge_mode_flag = "--squash" if squash else "--merge"
+        proc = self._gh(
+            "pr", "merge", str(number), merge_mode_flag, "--delete-branch"
+        )
+        merge_output = (proc.stdout or "").strip()
+        final_url = url
+        merge_commit: str | None = None
+        final_pr = self._gh(
+            "pr", "view", str(number), "--json", "url,state,mergeCommit", check=False
+        )
+        if final_pr.returncode == 0:
+            try:
+                final_data = json.loads(final_pr.stdout)
+            except ValueError:
+                final_data = {}
+            if isinstance(final_data, dict):
+                if isinstance(final_data.get("url"), str) and final_data["url"].strip():
+                    final_url = final_data["url"].strip()
+                commit_value = final_data.get("mergeCommit")
+                if isinstance(commit_value, dict):
+                    oid = commit_value.get("oid")
+                    if isinstance(oid, str) and oid.strip():
+                        merge_commit = oid.strip()
+                elif isinstance(commit_value, str) and commit_value.strip():
+                    merge_commit = commit_value.strip()
+        if not merge_commit and merge_output:
+            match = re.search(r"(?<![0-9a-fA-F])([0-9a-fA-F]{7,40})(?![0-9a-fA-F])", merge_output)
+            if match:
+                merge_commit = match.group(1)
+        message = merge_output or f"merged PR #{number}"
+        self._info(f"merged PR #{number}: {final_url or url}")
+        if merge_commit:
+            self._info(f"merge commit: {merge_commit}")
+        return MergeOutcome(
+            pr_number=number,
+            url=final_url or url or f"#{number}",
+            branch=branch_name,
+            merge_commit=merge_commit,
+            squash=squash,
+            was_draft=was_draft,
+            message=message,
+        )
 
     # -- log -------------------------------------------------------------
 
@@ -1098,6 +1465,13 @@ class LocalRunner:
 
     def _branch_exists(self, name: str) -> bool:
         proc = self._git_main("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False)
+        if proc.returncode == 0:
+            return True
+        # A pushed branch may remain on origin after the local branch is
+        # cleaned up; avoid reusing a name that would make `git push` fail.
+        proc = self._git_main(
+            "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{name}", check=False
+        )
         return proc.returncode == 0
 
     def _prune_stale_worktrees(self) -> list[str]:
@@ -1154,7 +1528,13 @@ class LocalRunner:
         self._prune_stale_worktrees()
         branch = branch_prefix
         if self._branch_exists(branch):
-            branch = f"{branch}-{stamp()}"
+            base_branch = branch
+            suffix = stamp()
+            branch = f"{base_branch}-{suffix}"
+            counter = 2
+            while self._branch_exists(branch):
+                branch = f"{base_branch}-{suffix}-{counter}"
+                counter += 1
         self.worktree_root.mkdir(parents=True, exist_ok=True)
         slug = branch.replace("/", "-")
         path = self.worktree_root / f"{slug}-{stamp()}"
@@ -1511,7 +1891,7 @@ class LocalRunner:
             f"running agent: {argv[0]} run --model {self.model} --agent {self.agent} "
             f"(prompt {len(prompt)} chars; CLI fallback)"
         )
-        env = self._base_env()
+        env = self._agent_env(job_id=job_id)
         log_fp = log.path.open("a", encoding="utf-8")
         out_queue: queue.Queue[str | None] = queue.Queue()
         proc: subprocess.Popen[str] | None = None
@@ -2341,6 +2721,8 @@ class LocalRunner:
         argv += ["--notify", notify]
         argv.append(instructions)
         env = os.environ.copy()
+        env[TASK_MODE_ENV] = "1"
+        env[TASK_JOB_ENV] = job_id
         src_dir = str(Path(__file__).resolve().parents[1])
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
@@ -2723,6 +3105,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Telegram notifications: full (default), compact, slim, or off",
     )
+    merge = sub.add_parser(
+        "merge",
+        help="merge an explicitly owner-requested PR (interactive sessions only)",
+    )
+    merge.add_argument(
+        "target",
+        help="PR number (16 or #16), PR URL, branch name, or detached job id",
+    )
+    merge.add_argument(
+        "--base", default=None,
+        help="explicit expected base branch (default: main only)",
+    )
+    merge.add_argument(
+        "--squash", action="store_true",
+        help="use a squash merge instead of the repository-convention merge commit",
+    )
+    merge.add_argument(
+        "--no-wait", action="store_true",
+        help="check PR status/checks once instead of polling until they finish",
+    )
+    merge.add_argument(
+        "--merge-timeout-minutes", "--timeout-minutes", dest="merge_timeout_minutes",
+        type=float, default=DEFAULT_MERGE_TIMEOUT_MINUTES,
+        help="maximum minutes to wait for required checks (default: 25)",
+    )
+    merge.add_argument(
+        "--poll-seconds", type=float, default=DEFAULT_MERGE_POLL_SECONDS,
+        help="seconds between check polls (default: 15)",
+    )
     job = sub.add_parser("job", help="show status of a detached background job")
     job.add_argument("job_id")
     job.add_argument("--json", action="store_true", dest="as_json", help="print the raw job JSON")
@@ -2815,6 +3226,20 @@ def main(argv: list[str] | None = None) -> int:
                 base=args.base,
             )
             _print_outcome(outcome)
+        elif args.command == "merge":
+            outcome = runner.merge(
+                args.target,
+                base=args.base,
+                squash=args.squash,
+                wait=not args.no_wait,
+                timeout_minutes=args.merge_timeout_minutes,
+                poll_seconds=args.poll_seconds,
+            )
+            print(f"result: merged PR #{outcome.pr_number} {outcome.url}")
+            if outcome.merge_commit:
+                print(f"commit: {outcome.merge_commit}")
+            if outcome.branch:
+                print(f"branch: {outcome.branch}")
         elif args.command == "job":
             data = runner.job_status(args.job_id)
             if args.as_json:

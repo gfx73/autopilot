@@ -17,7 +17,9 @@ fits the project's roadmap and current hypotheses (see `AGENTS.md` and
 
 Rules:
 - Stay on the current branch. Do NOT run `git push`, create PRs, merge, or
-  switch branches; the runner handles commit/push/draft PR.
+  switch branches; this is task mode, so never run
+  `scripts/autopilot-local merge` (it refuses task mode). The runner handles
+  commit/push/draft PR.
 - Do NOT modify anything under `.github/workflows/`, the human-owned docs
   listed in `AGENTS.md`, the vendored framework under `autopilot/`, or files
   marked `DO NOT EDIT`.

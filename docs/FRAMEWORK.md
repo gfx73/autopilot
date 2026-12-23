@@ -383,6 +383,27 @@ fresh-process sync automatically.
   `TELEGRAM_ALLOWED_USER_ID`) or private files under `~/.config/opencode/`
   (paths overridable via `telegram.token_file`/`telegram.chat_id_file`);
   missing credentials or network errors only warn.
+- `merge TARGET` is the owner-confirmed interactive merge path (never used by
+  automated/dispatched runs). `TARGET` is a PR number (`16`/`#16`), PR URL,
+  branch name, or detached job id (resolved from `.autopilot/jobs/<id>.json`).
+  It verifies the PR is open, same-repository (forks refused), targets `main`
+  unless `--base` explicitly says otherwise, and waits for status checks
+  (`--timeout-minutes`, default 25, `--poll-seconds`; `--no-wait` checks once).
+  Draft PRs are marked ready first (`gh pr ready`) so the version-bump workflow
+  can run, then checks are awaited again. It merges with
+  `gh pr merge --merge --delete-branch` (or `--squash`), reports the merge
+  commit/URL, never passes `--admin` or bypasses branch protection, and fails
+  clearly for fork/closed/already-merged PRs, failing/pending checks, or
+  timeouts. Dispatched task/worktree/queue agent processes carry
+  `AUTOPILOT_TASK_MODE=1` (and `AUTOPILOT_JOB_ID` for detached jobs) so `merge`
+  refuses to run outside an interactive owner session; `merge` also refuses
+  while the runner lock is active (covering server-transport task sessions
+  whose shell env does not inherit the child marker) and in `--dry-run` mode.
+- Consumer projects should add a short note to their own `AGENTS.md`
+  interactive section after updating the framework: the interactive agent may
+  run `scripts/autopilot-local merge ...` only when the owner explicitly asks
+  to merge that specific PR; never in dispatched/automated/task modes, never
+  raw `gh pr merge`.
 - `scripts/autopilot-local` at the project root resolves the vendored
   `autopilot/src` (or `src/` in the framework repo) and forwards all arguments.
 
@@ -511,6 +532,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
   templates/locks.
 - `scripts/autopilot` never prints secret material; it only reads local config,
   templates, and git/gh commit metadata.
-- Agents never merge PRs, never push to `main`, and never edit workflows or
-  human-owned docs; generated agent permissions add edit-deny rules for
-  `autopilot/**` and the configured protected docs.
+- Agents never merge PRs on their own initiative, never push to `main`, and
+  never edit workflows or human-owned docs; generated agent permissions add
+  edit-deny rules for `autopilot/**` and the configured protected docs. The
+  narrow exception is the interactive owner-requested
+  `scripts/autopilot-local merge` command; raw `gh pr merge` remains denied and
+  all dispatched/cloud/automated runs never merge.

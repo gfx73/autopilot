@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ from autopilot_lane.local_runner import (
     LocalRunner,
     RunnerError,
     encode_issue_metadata,
+    main as runner_main,
     parse_issue_base,
     run_lock,
 )
@@ -85,7 +88,12 @@ with open(os.environ["FAKE_OPENCODE_LOG"], "a", encoding="utf-8") as fh:
 env_log = os.environ.get("FAKE_OPENCODE_ENV")
 if env_log:
     with open(env_log, "w", encoding="utf-8") as fh:
-        json.dump({"PWD": os.environ.get("PWD"), "cwd": os.getcwd()}, fh)
+        json.dump({
+            "PWD": os.environ.get("PWD"),
+            "cwd": os.getcwd(),
+            "AUTOPILOT_TASK_MODE": os.environ.get("AUTOPILOT_TASK_MODE"),
+            "AUTOPILOT_JOB_ID": os.environ.get("AUTOPILOT_JOB_ID"),
+        }, fh)
 
 mode = os.environ.get("FAKE_OPENCODE_MODE", "changed")
 repo = Path.cwd()
@@ -125,6 +133,102 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
              "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com"},
         check=True,
     )
+
+
+FAKE_MERGE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log = os.environ.get("FAKE_GH_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\n")
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def load_state():
+    path = os.environ.get("FAKE_MERGE_STATE")
+    if path and Path(path).is_file():
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(os.environ.get("FAKE_MERGE_PR", "{}"))
+
+
+def save_state(data):
+    path = os.environ.get("FAKE_MERGE_STATE")
+    if path:
+        Path(path).write_text(json.dumps(data), encoding="utf-8")
+
+
+def pop_view():
+    path = os.environ.get("FAKE_MERGE_VIEW_QUEUE")
+    if path and Path(path).is_file():
+        queue = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(queue, list) and queue:
+            first = queue.pop(0)
+            Path(path).write_text(json.dumps(queue), encoding="utf-8")
+            return first
+    return load_state()
+
+
+if args[:2] == ["pr", "view"]:
+    number = int(args[2])
+    fields = args[args.index("--json") + 1] if "--json" in args else ""
+    if "statusCheckRollup" in fields:
+        data = dict(pop_view())
+    else:
+        if os.environ.get("FAKE_MERGE_FINAL_FAIL") == "1":
+            fail("simulated final view failure")
+        final = os.environ.get("FAKE_MERGE_FINAL")
+        if final:
+            data = dict(json.loads(final))
+        else:
+            data = {
+                "url": "https://example.test/pull/16",
+                "state": "MERGED",
+                "mergeCommit": {"oid": "abc123def4567890abc123def4567890abc123de"},
+            }
+    data.setdefault("number", number)
+    data.setdefault("url", "https://example.test/pull/" + str(number))
+    if "statusCheckRollup" in fields:
+        data.setdefault("state", "OPEN")
+        data.setdefault("isDraft", False)
+        data.setdefault("isCrossRepository", False)
+        data.setdefault("headRefName", "local/feature")
+        data.setdefault("baseRefName", "main")
+        data.setdefault("mergedAt", None)
+        data.setdefault("statusCheckRollup", [
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SUCCESS"},
+        ])
+    print(json.dumps(data))
+elif args[:2] == ["pr", "create"]:
+    print("https://example.test/pull/99")
+elif args[:2] == ["pr", "list"]:
+    branch = args[args.index("--head") + 1] if "--head" in args else ""
+    payload = json.loads(os.environ.get("FAKE_MERGE_LIST", "[]"))
+    if isinstance(payload, dict) and branch in payload:
+        payload = payload[branch]
+    print(json.dumps(payload))
+elif args[:2] == ["pr", "ready"]:
+    if os.environ.get("FAKE_MERGE_READY_FAIL") == "1":
+        fail("simulated ready failure")
+    state = load_state()
+    if isinstance(state, dict) and "isDraft" in state:
+        state["isDraft"] = False
+        save_state(state)
+    print("")
+elif args[:2] == ["pr", "merge"]:
+    if os.environ.get("FAKE_MERGE_FAIL"):
+        fail(os.environ["FAKE_MERGE_FAIL"])
+    print("✓ Merged pull request #" + args[2] + " (merge commit abc123def4567890abc123def4567890abc123de)")
+else:
+    fail("unexpected gh args: " + " ".join(args))
+'''
 
 
 class LocalRunnerTestBase(unittest.TestCase):
@@ -177,6 +281,8 @@ class LocalRunnerTestBase(unittest.TestCase):
             "AUTOPILOT_TELEGRAM_CHAT_ID": "",
             "TELEGRAM_BOT_TOKEN": "",
             "TELEGRAM_ALLOWED_USER_ID": "",
+            "AUTOPILOT_TASK_MODE": "",
+            "AUTOPILOT_JOB_ID": "",
             **extra,
         }
 
@@ -938,6 +1044,413 @@ class LockTests(unittest.TestCase):
                 payload = json.loads(path.read_text())
                 self.assertEqual(payload["pid"], os.getpid())
             self.assertFalse(path.exists())
+
+
+class MergeCommandTests(LocalRunnerTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake_gh.write_text(FAKE_MERGE_GH, encoding="utf-8")
+        self.fake_gh.chmod(0o755)
+        self.merge_state = self.root / "merge-state.json"
+        self.view_queue = self.root / "merge-view-queue.json"
+
+    def gh_commands(self) -> list[list[str]]:
+        if not self.gh_log.exists():
+            return []
+        return [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+
+    def pr_json(self, **overrides: object) -> dict[str, object]:
+        data: dict[str, object] = {
+            "number": 16,
+            "url": "https://example.test/pull/16",
+            "state": "OPEN",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRefName": "local/issue-16-feature",
+            "baseRefName": "main",
+            "mergedAt": None,
+            "mergeCommit": None,
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "version-check",
+                 "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ],
+        }
+        data.update(overrides)
+        return data
+
+    def merge_env(self, **extra: str) -> dict[str, str]:
+        return self.env(**extra)
+
+    def write_queue(self, items: list[dict[str, object]]) -> None:
+        self.view_queue.write_text(json.dumps(items), encoding="utf-8")
+
+    def test_target_resolution_number_hash_url_branch_and_job_id(self) -> None:
+        runner = self.make_runner()
+        list_payload = json.dumps([
+            {"number": 16, "state": "OPEN", "url": "https://example.test/pull/16"}
+        ])
+        env = self.merge_env(
+            FAKE_MERGE_PR=json.dumps(self.pr_json()),
+            FAKE_MERGE_LIST=list_payload,
+        )
+        with mock.patch.dict(os.environ, env, clear=False):
+            for target in ("16", "#16", "https://example.test/acme/repo/pull/16"):
+                outcome = runner.merge(target, wait=False)
+                self.assertEqual(outcome.pr_number, 16)
+                self.assertEqual(outcome.url, "https://example.test/pull/16")
+
+            outcome = runner.merge("feature/merge-me", wait=False)
+            self.assertEqual(outcome.pr_number, 16)
+
+            runner.job_dir.mkdir(parents=True, exist_ok=True)
+            runner._write_job("job-url", {
+                "job_id": "job-url",
+                "url": "https://example.test/acme/repo/pull/16",
+            })
+            outcome = runner.merge("job-url", wait=False)
+            self.assertEqual(outcome.pr_number, 16)
+
+            runner._write_job("job-branch", {"job_id": "job-branch", "branch": "local/issue-16-feature"})
+            outcome = runner.merge("job-branch", wait=False)
+            self.assertEqual(outcome.pr_number, 16)
+
+        commands = self.gh_commands()
+        lists = [cmd for cmd in commands if cmd[:2] == ["pr", "list"]]
+        self.assertTrue(any("feature/merge-me" in cmd for cmd in lists))
+        self.assertTrue(any("local/issue-16-feature" in cmd for cmd in lists))
+
+    def test_draft_is_marked_ready_then_checks_are_waited_again(self) -> None:
+        self.merge_state.write_text(json.dumps(self.pr_json(isDraft=True)), encoding="utf-8")
+        runner = self.make_runner()
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_STATE=str(self.merge_state)), clear=False
+        ):
+            outcome = runner.merge("16", wait=False, poll_seconds=0, sleep=lambda _s: None)
+        self.assertTrue(outcome.was_draft)
+        commands = self.gh_commands()
+        ready_index = commands.index(["pr", "ready", "16"])
+        merge_index = next(i for i, cmd in enumerate(commands) if cmd[:2] == ["pr", "merge"])
+        self.assertLess(ready_index, merge_index)
+        view_indexes = [
+            i for i, cmd in enumerate(commands)
+            if cmd[:2] == ["pr", "view"] and "statusCheckRollup" in cmd[cmd.index("--json") + 1]
+        ]
+        # One initial view before ready, one check view after ready before merge.
+        self.assertTrue(any(ready_index < i < merge_index for i in view_indexes))
+        self.assertGreaterEqual(len(view_indexes), 2)
+        self.assertFalse(json.loads(self.merge_state.read_text()).get("isDraft"))
+
+    def test_waits_for_pending_checks_until_success(self) -> None:
+        pending = self.pr_json(statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check", "status": "IN_PROGRESS", "conclusion": None}
+        ])
+        passed = self.pr_json()
+        self.write_queue([pending, pending, passed])
+        sleeps: list[float] = []
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_PR=json.dumps(passed),
+                FAKE_MERGE_VIEW_QUEUE=str(self.view_queue),
+            ),
+            clear=False,
+        ):
+            outcome = self.make_runner().merge(
+                "16", timeout_minutes=1, poll_seconds=5, sleep=lambda s: sleeps.append(s)
+            )
+        self.assertEqual(outcome.pr_number, 16)
+        self.assertEqual(sleeps, [5.0])
+        self.assertEqual(len([c for c in self.gh_commands() if c[:2] == ["pr", "merge"]]), 1)
+
+    def test_failing_check_refuses_merge_with_check_name(self) -> None:
+        failing = self.pr_json(statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check", "status": "COMPLETED", "conclusion": "FAILURE"}
+        ])
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(failing)), clear=False
+        ):
+            with self.assertRaisesRegex(RunnerError, r"failed.*version-check"):
+                self.make_runner().merge("16")
+        commands = self.gh_commands()
+        self.assertFalse(any(cmd[:2] == ["pr", "merge"] for cmd in commands))
+        self.assertFalse(any(cmd[:2] == ["pr", "ready"] for cmd in commands))
+
+    def test_pending_checks_no_wait_and_timeout_paths(self) -> None:
+        pending = self.pr_json(statusCheckRollup=[
+            {"__typename": "StatusContext", "context": "ci/build", "state": "PENDING"}
+        ])
+        env = self.merge_env(FAKE_MERGE_PR=json.dumps(pending))
+        with mock.patch.dict(os.environ, env, clear=False):
+            runner = self.make_runner()
+            with self.assertRaisesRegex(RunnerError, r"pending.*ci/build.*--no-wait"):
+                runner.merge("16", wait=False)
+            with self.assertRaisesRegex(RunnerError, r"timed out.*ci/build"):
+                runner.merge("16", timeout_minutes=0.0, poll_seconds=0, sleep=lambda _s: None)
+        self.assertFalse(any(cmd[:2] == ["pr", "merge"] for cmd in self.gh_commands()))
+
+    def test_no_checks_reported_still_merges(self) -> None:
+        no_checks = self.pr_json(statusCheckRollup=[])
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(no_checks)), clear=False
+        ):
+            outcome = self.make_runner().merge("16", wait=False)
+        self.assertEqual(outcome.pr_number, 16)
+        self.assertTrue(any(cmd[:2] == ["pr", "merge"] for cmd in self.gh_commands()))
+
+    def test_merge_command_args_success_output_and_no_admin(self) -> None:
+        output = io.StringIO()
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json())), clear=False
+        ):
+            with contextlib.redirect_stdout(output):
+                outcome = self.make_runner().merge("16", wait=False)
+        self.assertEqual(outcome.merge_commit, "abc123def4567890abc123def4567890abc123de")
+        self.assertEqual(outcome.url, "https://example.test/pull/16")
+        self.assertEqual(outcome.branch, "local/issue-16-feature")
+        self.assertIn("merged PR #16", output.getvalue())
+        self.assertIn("abc123def4567890abc123def4567890abc123de", output.getvalue())
+        commands = self.gh_commands()
+        merges = [cmd for cmd in commands if cmd[:2] == ["pr", "merge"]]
+        self.assertEqual(merges, [["pr", "merge", "16", "--merge", "--delete-branch"]])
+        flat = [arg for cmd in commands for arg in cmd]
+        self.assertNotIn("--admin", flat)
+        self.assertNotIn("--force", flat)
+
+    def test_squash_merge_option(self) -> None:
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json())), clear=False
+        ):
+            outcome = self.make_runner().merge("16", squash=True, wait=False)
+        self.assertTrue(outcome.squash)
+        merges = [c for c in self.gh_commands() if c[:2] == ["pr", "merge"]]
+        self.assertEqual(merges, [["pr", "merge", "16", "--squash", "--delete-branch"]])
+
+    def test_guard_refuses_task_mode_marker(self) -> None:
+        for marker_env in (
+            {"AUTOPILOT_TASK_MODE": "1"},
+            {"AUTOPILOT_JOB_ID": "job-123"},
+        ):
+            with mock.patch.dict(
+                os.environ,
+                self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json()), **marker_env),
+                clear=False,
+            ):
+                with self.assertRaisesRegex(RunnerError, r"task mode"):
+                    self.make_runner().merge("16")
+        self.assertEqual(self.gh_commands(), [])
+
+    def test_runner_sets_task_mode_marker_for_agent_and_detached_jobs(self) -> None:
+        env_log = self.root / "opencode-env.json"
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_OPENCODE_ENV=str(env_log)), clear=False
+        ):
+            outcome = self.make_runner().worktree("Do the thing")
+        self.assertEqual(outcome.status, "changed")
+        data = json.loads(env_log.read_text())
+        self.assertEqual(data["AUTOPILOT_TASK_MODE"], "1")
+
+        runner = self.make_runner()
+        captured: dict[str, object] = {}
+
+        def fake_popen(argv, **kwargs):
+            captured["argv"] = argv
+            captured["env"] = kwargs.get("env") or {}
+            return mock.Mock()
+
+        with mock.patch.dict(os.environ, self.merge_env(), clear=False):
+            with mock.patch("autopilot_lane.local_runner.subprocess.Popen", side_effect=fake_popen):
+                detached = runner.worktree("Long background task", detach=True)
+        self.assertEqual(detached.status, "detached")
+        env_used = captured["env"]
+        assert isinstance(env_used, dict)
+        self.assertEqual(env_used.get("AUTOPILOT_TASK_MODE"), "1")
+        self.assertEqual(env_used.get("AUTOPILOT_JOB_ID"), detached.job_id)
+
+    def test_refuses_fork_closed_merged_and_non_default_base(self) -> None:
+        cases = [
+            (self.pr_json(isCrossRepository=True), "fork"),
+            (self.pr_json(state="MERGED", mergedAt="2026-12-23T00:00:00Z"), "already merged"),
+            (self.pr_json(state="CLOSED"), "closed without being merged"),
+            (self.pr_json(baseRefName="develop"), "not 'main'"),
+        ]
+        for pr_data, pattern in cases:
+            self.gh_log.unlink(missing_ok=True)
+            self.view_queue.unlink(missing_ok=True)
+            with mock.patch.dict(
+                os.environ,
+                self.merge_env(FAKE_MERGE_PR=json.dumps(pr_data)),
+                clear=False,
+            ):
+                with self.assertRaisesRegex(RunnerError, pattern):
+                    self.make_runner().merge("16")
+            self.assertFalse(
+                any(c[:2] == ["pr", "merge"] for c in self.gh_commands()),
+                f"unexpected merge for {pattern}",
+            )
+            self.assertFalse(any(c[:2] == ["pr", "ready"] for c in self.gh_commands()))
+
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json(baseRefName="develop"))),
+            clear=False,
+        ):
+            outcome = self.make_runner().merge("16", base="develop", wait=False)
+        self.assertEqual(outcome.pr_number, 16)
+
+    def test_not_a_git_repository_refused(self) -> None:
+        plain = self.root / "not-a-repo"
+        plain.mkdir()
+        runner = LocalRunner(plain, gh_bin=str(self.fake_gh))
+        with self.assertRaisesRegex(RunnerError, r"not a git repository"):
+            runner.merge("16")
+
+    def test_repeat_on_merged_refuses_already_merged(self) -> None:
+        open_pr = self.pr_json()
+        merged_pr = self.pr_json(state="MERGED", mergedAt="2026-12-23T00:00:00Z")
+        self.write_queue([open_pr, open_pr, merged_pr])
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_PR=json.dumps(open_pr),
+                FAKE_MERGE_VIEW_QUEUE=str(self.view_queue),
+            ),
+            clear=False,
+        ):
+            runner = self.make_runner()
+            first = runner.merge("16", wait=False)
+            self.assertEqual(first.pr_number, 16)
+            with self.assertRaisesRegex(RunnerError, r"already merged"):
+                runner.merge("16", wait=False)
+        merges = [c for c in self.gh_commands() if c[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 1)
+
+    def test_branch_with_multiple_open_prs_fails_clearly(self) -> None:
+        payload = json.dumps([
+            {"number": 16, "state": "OPEN"},
+            {"number": 17, "state": "OPEN"},
+        ])
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(FAKE_MERGE_LIST=payload, FAKE_MERGE_PR=json.dumps(self.pr_json())),
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RunnerError, r"multiple open pull requests.*#16, #17"):
+                self.make_runner().merge("feature/merge-me")
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self.gh_commands()))
+
+    def test_job_without_pr_or_branch_refused(self) -> None:
+        runner = self.make_runner()
+        runner.job_dir.mkdir(parents=True, exist_ok=True)
+        runner._write_job("job-empty", {"job_id": "job-empty"})
+        with mock.patch.dict(os.environ, self.merge_env(), clear=False):
+            with self.assertRaisesRegex(RunnerError, r"no pull request URL or branch"):
+                runner.merge("job-empty")
+
+    def test_gh_merge_failure_is_reported(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_PR=json.dumps(self.pr_json()),
+                FAKE_MERGE_FAIL="pull request is blocked by branch protection",
+            ),
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RunnerError, r"blocked by branch protection"):
+                self.make_runner().merge("16", wait=False)
+
+    def test_cli_returns_nonzero_on_refusal_and_zero_on_success(self) -> None:
+        err = io.StringIO()
+        with mock.patch.dict(
+            os.environ, self.merge_env(AUTOPILOT_TASK_MODE="1"), clear=False
+        ):
+            with contextlib.redirect_stderr(err):
+                code = runner_main([
+                    "--repo", str(self.repo), "--gh-bin", str(self.fake_gh),
+                    "merge", "16",
+                ])
+        self.assertEqual(code, 2)
+        self.assertIn("task mode", err.getvalue())
+
+        out = io.StringIO()
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json())), clear=False
+        ):
+            with contextlib.redirect_stdout(out):
+                code = runner_main([
+                    "--repo", str(self.repo), "--gh-bin", str(self.fake_gh),
+                    "merge", "16", "--no-wait",
+                ])
+        self.assertEqual(code, 0)
+        self.assertIn("merged PR #16", out.getvalue())
+        self.assertIn("abc123def4567890abc123def4567890abc123de", out.getvalue())
+
+    def test_dry_run_lock_active_and_argument_validation_refuse_before_gh(self) -> None:
+        env = self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json()))
+        with mock.patch.dict(os.environ, env, clear=False):
+            dry = self.make_runner(dry_run=True)
+            with self.assertRaisesRegex(RunnerError, r"dry-run"):
+                dry.merge("16")
+            runner = self.make_runner()
+            with self.assertRaisesRegex(RunnerError, r"base branch must not be empty"):
+                runner.merge("16", base="")
+            with self.assertRaisesRegex(RunnerError, r"timeout minutes must be >= 0"):
+                runner.merge("16", timeout_minutes=-1)
+            with self.assertRaisesRegex(RunnerError, r"poll seconds must be >= 0"):
+                runner.merge("16", poll_seconds=-1)
+            with run_lock(runner.lock_path, "task"):
+                with self.assertRaisesRegex(RunnerError, r"task run is active"):
+                    runner.merge("16")
+        self.assertEqual(self.gh_commands(), [])
+
+    def test_ready_failure_is_reported_without_merge(self) -> None:
+        self.merge_state.write_text(json.dumps(self.pr_json(isDraft=True)), encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_STATE=str(self.merge_state),
+                FAKE_MERGE_READY_FAIL="1",
+            ),
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RunnerError, r"simulated ready failure"):
+                self.make_runner().merge("16", wait=False)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self.gh_commands()))
+
+    def test_merge_commit_falls_back_to_gh_merge_output_when_final_view_fails(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(
+                FAKE_MERGE_PR=json.dumps(self.pr_json()),
+                FAKE_MERGE_FINAL_FAIL="1",
+            ),
+            clear=False,
+        ):
+            outcome = self.make_runner().merge("16", wait=False)
+        self.assertEqual(outcome.merge_commit, "abc123def4567890abc123def4567890abc123de")
+        self.assertEqual(outcome.url, "https://example.test/pull/16")
+
+    def test_fork_head_repository_mismatch_and_pr_url_origin_mismatch_refused(self) -> None:
+        original = git(self.repo, "remote", "get-url", "origin").stdout.strip()
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/acme/repo.git")
+        try:
+            fork_head = self.pr_json(
+                isCrossRepository=False,
+                headRepository={"name": "other"},
+                headRepositoryOwner={"login": "acme"},
+            )
+            with mock.patch.dict(
+                os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(fork_head)), clear=False
+            ):
+                with self.assertRaisesRegex(RunnerError, r"fork"):
+                    self.make_runner().merge("16", wait=False)
+            with mock.patch.dict(
+                os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(self.pr_json())), clear=False
+            ):
+                with self.assertRaisesRegex(RunnerError, r"not this repository's origin"):
+                    self.make_runner().merge("https://github.com/other/repo/pull/16", wait=False)
+        finally:
+            git(self.repo, "remote", "set-url", "origin", original)
+        self.assertFalse(any(c[:2] == ["pr", "merge"] for c in self.gh_commands()))
 
 
 if __name__ == "__main__":

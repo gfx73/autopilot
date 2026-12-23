@@ -101,7 +101,10 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
 - Never touch issues/PRs/branches labelled `local-wip` or `local` from the
   cloud lane unless the owner explicitly asks in a `/repo-assist` comment.
 - Both lanes open **draft PRs** only; the owner reviews and merges. Agents
-  never merge, never push to `main`, never force-push.
+  never merge on their own initiative, never push to `main`, never force-push.
+  The only exception is an interactive owner-requested merge in the local lane
+  via `scripts/autopilot-local merge <target>` (never in dispatched task mode,
+  automation, or the cloud lane); raw `gh pr merge` remains forbidden.
 - Labels: `proposal` → `approved` → in progress → done; `local`, `local-wip`
   (local lane), `research`, `needs-human` (blocked on owner),
   `autopilot-upstream` (consumer projects' framework proposals), cloud
@@ -117,7 +120,7 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
 - Agents: `.opencode/agents/{autopilot,autopilot-researcher,autopilot-engineer,autopilot-reviewer}.md`
   (generated from `agents/` + config; model `opencode-go/deepseek-v4.1-flash`,
   configured in `autopilot.config.json` and `opencode.jsonc`).
-- Runner: `scripts/autopilot-local <cycle|task N|research "Q"|prompt "..."|worktree "..."|dispatch "..."|job ID|queue|doctor>`
+- Runner: `scripts/autopilot-local <cycle|task N|research "Q"|prompt "..."|worktree "..."|dispatch "..."|merge TARGET|job ID|queue|doctor>`
   (lock, fresh `local/*` branch or isolated worktree from `origin/main` or an
   explicit `--base REF` stacked parent — PR number/URL, branch, or job id;
   queue issues persist the base in metadata and resolve it at execution time,
@@ -127,6 +130,17 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   can run detached background jobs and auto-create labelled GitHub issues). Permissions deny reading `.env*`, OpenCode secrets and
   Telegram files; deny editing `.github/workflows/`, `.git/`, `autopilot/**`,
   `docs/VISION.md`, `docs/ROADMAP.md`; deny `git push`/`gh pr create`/`merge`.
+- Owner-confirmed interactive merge: only when the owner explicitly asks in
+  chat to merge a specific PR may the interactive `autopilot` agent run
+  `scripts/autopilot-local merge <PR number|URL|branch|job id>` (`--base`,
+  `--squash`, `--no-wait`, `--timeout-minutes`, `--poll-seconds`). The command
+  refuses when `AUTOPILOT_TASK_MODE`/`AUTOPILOT_JOB_ID` is set (dispatched
+  task/worktree/queue runs), refuses fork/closed/already-merged/non-default-base
+  PRs unless `--base` is explicit, marks drafts ready, waits for checks, merges
+  with a merge commit + `--delete-branch`, and never uses `--admin` or bypasses
+  checks/rules. Consumer projects should mention this narrow owner-requested
+  merge exception in their own `AGENTS.md` interactive section after updating
+  the framework (their project files are project-owned).
 - Never commit secrets or tokens; never print secret file contents. Local
   secrets live in private files under `~/.config/opencode/`.
 

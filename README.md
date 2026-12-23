@@ -41,7 +41,7 @@ templates/
   github/workflows/        version-bump.yml (self-hosted-only pre-merge bump workflow)
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
-  local_runner.py          local lane runner (lock, branches, opencode, draft PR)
+  local_runner.py          local lane runner (lock, branches, opencode, draft PR, owner-confirmed merge)
   notifications.py         Telegram streaming notifications + safe event formatting
   opencode_server.py       local OpenCode v2 server API/SSE client + event translation
   sync.py                  sync / check / update CLI
@@ -101,6 +101,7 @@ scripts/autopilot-local worktree --notify slim "..."     # final result only
 scripts/autopilot-local worktree --notify off "..."      # silence Telegram for this job
 scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
 scripts/autopilot-local dispatch --route queue --base 15 "Follow-up task"  # stacked issue
+scripts/autopilot-local merge 16                  # owner-requested interactive merge (never task mode)
 scripts/autopilot-local queue
 
 # cloud lane (after workflow template changes upstream)

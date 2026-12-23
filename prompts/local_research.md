@@ -29,7 +29,9 @@ Do real research and/or a reproducible experiment:
 - Run the project checks if you changed code or docs tests:
 {{TEST_COMMANDS}}
 - Stay on the current branch. Do NOT run `git push`, create PRs, merge, or
-  switch branches; the runner does that.
+  switch branches; this is task mode, so never run
+  `scripts/autopilot-local merge` (it refuses task mode). The runner does
+  that.
 - Do NOT modify anything under `.github/workflows/`, the human-owned docs
   listed in `AGENTS.md`, the vendored framework under `autopilot/`, or files
   marked `DO NOT EDIT`.
