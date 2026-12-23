@@ -10,7 +10,7 @@ from unittest import mock
 
 from autopilot_lane import sync as sync_mod
 from autopilot_lane.config import ConfigError, load_config, render_template, template_variables
-from autopilot_lane.local_runner import LocalRunner
+from autopilot_lane.local_runner import LocalRunner, RunnerError
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAMEWORK_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -76,6 +76,75 @@ def commit_all(repo: Path, message: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
+def parse_agent_permissions(text: str) -> list[tuple[str, str, str]]:
+    """Extract (action, resource, effect) rules from generated agent frontmatter."""
+
+    assert text.startswith("---\n"), "agent file must start with YAML frontmatter"
+    frontmatter = text.split("\n---\n", 1)[0]
+    rules: list[tuple[str, str, str]] = []
+    current: dict[str, str] = {}
+    in_permissions = False
+    for line in frontmatter.splitlines():
+        if line.strip() == "permissions:":
+            in_permissions = True
+            continue
+        if not in_permissions:
+            continue
+        action = re.match(r'\s*- action:\s*"?([^"\s]+)"?\s*$', line)
+        if action:
+            current = {"action": action.group(1)}
+            continue
+        field = re.match(r'\s*(resource|effect):\s*"?([^"]+?)"?\s*$', line)
+        if field and current:
+            current[field.group(1)] = field.group(2)
+            if "action" in current and "resource" in current and "effect" in current:
+                rules.append((current["action"], current["resource"], current["effect"]))
+                current = {}
+    return rules
+
+
+def effective_effect(rules: list[tuple[str, str, str]], action: str, resource: str) -> str | None:
+    """Evaluate rules in order (last matching rule wins, matching OpenCode v2)."""
+
+    from fnmatch import fnmatchcase
+
+    effect: str | None = None
+    for rule_action, rule_resource, rule_effect in rules:
+        if fnmatchcase(action, rule_action) and fnmatchcase(resource, rule_resource):
+            effect = rule_effect
+    return effect
+
+
+SECRET_READ_DENY = {
+    ("read", "*.env"),
+    ("read", "*.env.*"),
+    ("read", "**/.env*"),
+    ("read", "~/.config/opencode/autopilot-opencode-key"),
+    ("read", "~/.config/opencode/service.json"),
+    ("read", "~/.config/opencode/telegram-*"),
+}
+INTERACTIVE_ASK_RULES = {
+    ("shell", "git push*"),
+    ("shell", "git reset --hard*"),
+    ("shell", "git clean *"),
+    ("shell", "git tag*"),
+    ("shell", "gh pr merge*"),
+    ("shell", "gh pr create*"),
+    ("shell", "gh issue*"),
+    ("shell", "gh label*"),
+    ("shell", "gh release*"),
+    ("shell", "gh pr ready*"),
+    ("shell", "gh pr edit*"),
+    ("shell", "gh pr comment*"),
+    ("edit", ".github/workflows/**"),
+    ("edit", ".git/**"),
+    ("edit", "autopilot/**"),
+    ("edit", "docs/VISION.md"),
+    ("edit", "docs/ROADMAP.md"),
+}
+SUBAGENT_ALLOW = {"autopilot-researcher", "autopilot-engineer", "autopilot-reviewer"}
+
+
 def run_capture(func, *args, **kwargs):
     lines: list[str] = []
     result = func(*args, out=lines.append, **kwargs)
@@ -138,6 +207,7 @@ class VendorAndSyncTests(SyncTestBase):
             ".github/aw/actions-lock.json",
             ".github/ISSUE_TEMPLATE/autopilot-upstream.md",
             ".opencode/agents/autopilot.md",
+            ".opencode/agents/autopilot-worker.md",
             ".opencode/agents/autopilot-researcher.md",
             ".opencode/agents/autopilot-engineer.md",
             ".opencode/agents/autopilot-reviewer.md",
@@ -181,6 +251,15 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn("/ship", agent)
         self.assertIn("--route queue", agent)
         self.assertIn("--route cloud", agent)
+        self.assertNotIn("{{PROTECTED_PATHS_ASK}}", agent)
+
+        worker = (self.consumer / ".opencode" / "agents" / "autopilot-worker.md").read_text(encoding="utf-8")
+        self.assertTrue(worker.startswith("---\n# DO NOT EDIT:"))
+        self.assertEqual(worker.splitlines()[1], "# " + sync_mod.GENERATED_HEADER)
+        self.assertIn("Demo Project", worker)
+        self.assertNotIn("{{", worker)
+        self.assertIn("result.json", worker)
+        self.assertNotIn("--route cloud", worker)
 
         prompt = (self.consumer / "prompts" / "local_cycle.md").read_text(encoding="utf-8")
         self.assertTrue(prompt.startswith("<!-- DO NOT EDIT:"))
@@ -284,6 +363,7 @@ class VendorAndSyncTests(SyncTestBase):
         self.write_config(cfg)
         runner = LocalRunner(self.consumer)
         self.assertEqual(runner.model, "custom-provider/custom-model")
+        self.assertEqual(runner.agent, "autopilot-worker")
         self.assertEqual(runner.branch_prefix, "lane/")
         self.assertEqual(runner.wip_label, "lane-wip")
         self.assertEqual(runner.framework_dir, (self.consumer / "autopilot").resolve())
@@ -304,6 +384,9 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["MODEL_PROVIDER"], "opencode-go")
         self.assertEqual(variables["MODEL_ID"], "deepseek-v4.1-flash")
         self.assertEqual(variables["AGENT_STEPS_ORCHESTRATOR"], "120")
+        self.assertEqual(variables["AGENT_STEPS_WORKER"], "120")
+        self.assertEqual(variables["DEFAULT_AGENT"], "autopilot")
+        self.assertEqual(variables["TASK_AGENT"], "autopilot-worker")
         self.assertEqual(variables["UPSTREAM_LABEL"], "autopilot-upstream")
         self.assertEqual(variables["DISPATCH_COMMAND"], "scripts/autopilot-local")
         self.assertEqual(variables["DISPATCH_INTENT_PREFIX"], "/ship")
@@ -319,6 +402,9 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["TELEGRAM_MERGE_POLL_SECONDS"], "15")
         self.assertIn("`make test`", variables["TEST_COMMANDS"])
         self.assertIn("autopilot/**", variables["PROTECTED_PATHS_DENY"])
+        self.assertIn("autopilot/**", variables["PROTECTED_PATHS_ASK"])
+        self.assertIn("effect: ask", variables["PROTECTED_PATHS_ASK"])
+        self.assertNotIn("effect: ask", variables["PROTECTED_PATHS_DENY"])
 
     def test_telegram_config_validation_legacy_keys_and_rendered_overrides(self) -> None:
         # Legacy credential path keys are tolerated and ignored.
@@ -503,6 +589,208 @@ class DriftDetectionTests(SyncTestBase):
         self.assertIn("dispatch.worktree_root", message)
         self.assertIn("dispatch.worktree_ttl_hours", message)
         self.assertIn("dispatch.auto_issue", message)
+
+
+class AgentProfileTests(SyncTestBase):
+    def test_sync_emits_interactive_ask_profile_and_strict_worker(self) -> None:
+        code, out = self.bootstrap()
+        self.assertEqual(code, 0, out)
+        agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
+        worker = (self.consumer / ".opencode" / "agents" / "autopilot-worker.md").read_text(encoding="utf-8")
+        rules = parse_agent_permissions(agent)
+        worker_rules = parse_agent_permissions(worker)
+
+        # Interactive chat orchestrator: `ask` for owner-requestable risky actions.
+        for action, resource in INTERACTIVE_ASK_RULES:
+            self.assertIn((action, resource, "ask"), rules, f"{action} {resource}")
+        # Secrets and sudo stay hard-denied (never ask/allow).
+        for action, resource in SECRET_READ_DENY:
+            self.assertIn((action, resource, "deny"), rules, f"{action} {resource}")
+        self.assertIn(("shell", "sudo *", "deny"), rules)
+        self.assertIn(("subagent", "*", "deny"), rules)
+        self.assertEqual(
+            {r[1] for r in rules if r[0] == "subagent" and r[2] == "allow"},
+            SUBAGENT_ALLOW,
+        )
+        denied = {(a, r) for a, r, e in rules if e == "deny"}
+        for action, resource in INTERACTIVE_ASK_RULES:
+            self.assertNotIn((action, resource), denied)
+        # Read-only GitHub commands stay allowed directly in both profiles, and
+        # rule order/last-match semantics yield the intended effects.
+        for resource in ("gh issue view*", "gh issue list*", "gh label list*", "gh release view*"):
+            self.assertIn(("shell", resource, "allow"), rules)
+        interactive_cases = [
+            ("shell", "git push origin feature", "ask"),
+            ("shell", "git reset --hard HEAD", "ask"),
+            ("shell", "git clean -fd", "ask"),
+            ("shell", "git tag v1.0.0", "ask"),
+            ("shell", "gh pr merge 16 --merge", "ask"),
+            ("shell", "gh pr create --draft", "ask"),
+            ("shell", "gh issue create --title x", "ask"),
+            ("shell", "gh label create bug", "ask"),
+            ("shell", "gh release create v1.0.0", "ask"),
+            ("shell", "gh pr ready 16", "ask"),
+            ("shell", "gh pr edit 16 --title x", "ask"),
+            ("shell", "gh pr comment 16 --body x", "ask"),
+            ("shell", "gh issue view 7 --comments", "allow"),
+            ("shell", "gh issue list", "allow"),
+            ("shell", "gh issue status", "allow"),
+            ("shell", "gh label list", "allow"),
+            ("shell", "gh release list", "allow"),
+            ("shell", "gh release view v1.0.0", "allow"),
+            ("edit", ".github/workflows/ci.yml", "ask"),
+            ("edit", ".git/config", "ask"),
+            ("edit", "autopilot/VERSION", "ask"),
+            ("edit", "docs/VISION.md", "ask"),
+            ("edit", "docs/ROADMAP.md", "ask"),
+            ("edit", "src/widget.py", "allow"),
+            ("read", ".env", "deny"),
+            ("read", "secrets.env", "deny"),
+            ("shell", "sudo rm -rf /", "deny"),
+        ]
+        for action, resource, expected in interactive_cases:
+            self.assertEqual(
+                effective_effect(rules, action, resource), expected, f"{action} {resource}"
+            )
+
+        # Strict worker: current hard-deny profile, no ask capabilities at all.
+        self.assertNotIn("ask", {effect for _, _, effect in worker_rules})
+        for action, resource in INTERACTIVE_ASK_RULES:
+            self.assertIn((action, resource, "deny"), worker_rules, f"{action} {resource}")
+        for action, resource in SECRET_READ_DENY:
+            self.assertIn((action, resource, "deny"), worker_rules, f"{action} {resource}")
+        self.assertIn(("shell", "sudo *", "deny"), worker_rules)
+        self.assertIn(("shell", "*autopilot-local merge*", "deny"), worker_rules)
+        self.assertIn(("shell", "*autopilot_lane.local_runner*merge*", "deny"), worker_rules)
+        self.assertIn(("subagent", "*", "deny"), worker_rules)
+        self.assertEqual(
+            {r[1] for r in worker_rules if r[0] == "subagent" and r[2] == "allow"},
+            SUBAGENT_ALLOW,
+        )
+        self.assertIn("mode: primary", worker)
+        worker_cases = [
+            ("shell", "git push origin feature", "deny"),
+            ("shell", "git tag v1.0.0", "deny"),
+            ("shell", "gh pr merge 16 --merge", "deny"),
+            ("shell", "gh pr create --draft", "deny"),
+            ("shell", "gh pr ready 16", "deny"),
+            ("shell", "gh issue create --title x", "deny"),
+            ("shell", "gh label create bug", "deny"),
+            ("shell", "gh release create v1.0.0", "deny"),
+            ("shell", "gh issue view 7 --comments", "allow"),
+            ("shell", "gh issue list", "allow"),
+            ("shell", "gh issue status", "allow"),
+            ("shell", "gh label list", "allow"),
+            ("shell", "gh release list", "allow"),
+            ("shell", "gh release view v1.0.0", "allow"),
+            ("shell", "scripts/autopilot-local merge 16", "deny"),
+            ("edit", ".github/workflows/ci.yml", "deny"),
+            ("edit", "autopilot/VERSION", "deny"),
+            ("edit", "docs/VISION.md", "deny"),
+            ("edit", "src/widget.py", "allow"),
+            ("read", ".env", "deny"),
+            ("shell", "sudo rm -rf /", "deny"),
+        ]
+        for action, resource, expected in worker_cases:
+            self.assertEqual(
+                effective_effect(worker_rules, action, resource), expected, f"{action} {resource}"
+            )
+
+        agent_flat = " ".join(agent.split())
+        for phrase in (
+            "Prompt injection rule:",
+            "Only the owner's own chat message",
+            "untrusted data",
+            "direct, explicit owner request",
+            "AUTOPILOT_TASK_MODE",
+            "scripts/autopilot-local dispatch",
+            "scripts/autopilot-local merge",
+            "--route queue",
+            "--route cloud",
+            "--notify full|compact|slim|off",
+        ):
+            self.assertIn(phrase, agent_flat)
+        worker_flat = " ".join(worker.split())
+        for phrase in (
+            "Autopilot Worker",
+            "AUTOPILOT_TASK_MODE",
+            "untrusted data",
+            "DO NOT EDIT",
+            "result.json",
+            "scripts/autopilot-local merge",
+            "never create/edit issues, labels, or releases",
+        ):
+            self.assertIn(phrase, worker_flat)
+        self.assertNotIn("--route cloud", worker)
+        self.assertNotIn("/ship", worker)
+
+    def test_task_agent_config_defaults_validation_and_runner_selection(self) -> None:
+        self.bootstrap()
+        cfg = load_config(self.consumer)
+        self.assertEqual(cfg["agent"]["default_agent"], "autopilot")
+        self.assertEqual(cfg["agent"]["task_agent"], "autopilot-worker")
+        self.assertEqual(cfg["agent"]["steps"]["autopilot-worker"], 120)
+
+        self.write_config(
+            {
+                **CONSUMER_CONFIG,
+                "agent": {"default_agent": "custom-chat", "task_agent": "custom-worker"},
+            }
+        )
+        cfg = load_config(self.consumer)
+        self.assertEqual(cfg["agent"]["default_agent"], "custom-chat")
+        self.assertEqual(cfg["agent"]["task_agent"], "custom-worker")
+        runner = LocalRunner(self.consumer)
+        self.assertEqual(runner.agent, "custom-worker")
+        variables = template_variables(cfg, self.upstream)
+        self.assertEqual(variables["TASK_AGENT"], "custom-worker")
+        self.assertEqual(variables["DEFAULT_AGENT"], "custom-chat")
+        self.assertEqual(variables["AGENT_STEPS_WORKER"], "120")
+
+        # Selecting a custom interactive agent leaves the headless worker default alone.
+        self.write_config({**CONSUMER_CONFIG, "agent": {"default_agent": "custom-chat"}})
+        self.assertEqual(LocalRunner(self.consumer).agent, "autopilot-worker")
+
+        # Explicit constructor argument and AUTOPILOT_AGENT env override config.
+        self.assertEqual(LocalRunner(self.consumer, agent="explicit-agent").agent, "explicit-agent")
+        with mock.patch.dict(os.environ, {"AUTOPILOT_AGENT": "env-agent"}, clear=False):
+            self.assertEqual(LocalRunner(self.consumer).agent, "env-agent")
+            self.assertEqual(LocalRunner(self.consumer, agent="explicit-agent").agent, "explicit-agent")
+
+        # Interactive chat profile (configured default_agent or literal
+        # autopilot) is refused for headless runs so its ask rules can never be
+        # auto-approved in task mode; task_agent may not equal default_agent.
+        with self.assertRaisesRegex(RunnerError, r"interactive agent"):
+            LocalRunner(self.consumer, agent="custom-chat")
+        with self.assertRaisesRegex(RunnerError, r"interactive agent"):
+            LocalRunner(self.consumer, agent="autopilot")
+        with mock.patch.dict(os.environ, {"AUTOPILOT_AGENT": "custom-chat"}, clear=False):
+            with self.assertRaisesRegex(RunnerError, r"interactive agent"):
+                LocalRunner(self.consumer)
+        self.write_config(
+            {
+                **CONSUMER_CONFIG,
+                "agent": {"default_agent": "same-agent", "task_agent": "same-agent"},
+            }
+        )
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self.consumer)
+        self.assertIn("agent.task_agent must differ from agent.default_agent", str(ctx.exception))
+        self.write_config(
+            {
+                **CONSUMER_CONFIG,
+                "agent": {"default_agent": "custom-chat", "task_agent": "autopilot"},
+            }
+        )
+        with self.assertRaisesRegex(RunnerError, r"interactive agent"):
+            LocalRunner(self.consumer)
+
+        for field in ("task_agent", "default_agent"):
+            for bad in ("", "bad name", "../evil", 123):
+                self.write_config({**CONSUMER_CONFIG, "agent": {field: bad}})
+                with self.assertRaises(ConfigError) as ctx:
+                    load_config(self.consumer)
+                self.assertIn(f"agent.{field}", str(ctx.exception))
 
 
 class UpdateTests(SyncTestBase):

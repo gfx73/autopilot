@@ -321,6 +321,7 @@ class TaskModeTests(LocalRunnerTestBase):
         call = opencode_calls[0]
         self.assertEqual(call[0], "run")
         self.assertIn("--agent", call)
+        self.assertEqual(call[call.index("--agent") + 1], "autopilot-worker")
         self.assertIn("--model", call)
         self.assertTrue(any("Add tests for the widget." in part for part in call))
         self.assertEqual(runner.current_branch(), "main")
@@ -355,6 +356,78 @@ class TaskModeTests(LocalRunnerTestBase):
         comments = [cmd for cmd in commands if cmd[:2] == ["issue", "comment"]]
         self.assertTrue(any("failed with exit code 3" in cmd[-1] for cmd in comments))
         self.assertIn(["issue", "edit", "7", "--remove-label", "local-wip"], commands)
+
+
+class AgentSelectionTests(LocalRunnerTestBase):
+    def opencode_calls(self) -> list[list[str]]:
+        return [json.loads(line) for line in self.opencode_log.read_text().splitlines()]
+
+    def test_headless_worktree_uses_strict_task_agent_by_default(self) -> None:
+        runner = self.make_runner()
+        self.assertEqual(runner.agent, "autopilot-worker")
+        with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="noop"), clear=False):
+            outcome = runner.worktree("Noop task")
+        self.assertEqual(outcome.status, "noop")
+        calls = self.opencode_calls()
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call[call.index("--agent") + 1], "autopilot-worker")
+
+    def test_interactive_agent_is_refused_for_headless_runs(self) -> None:
+        for kwargs, env_extra in (
+            ({"agent": "autopilot"}, {}),
+            ({}, {"AUTOPILOT_AGENT": "autopilot"}),
+        ):
+            with mock.patch.dict(os.environ, self.env(**env_extra), clear=False):
+                with self.assertRaisesRegex(RunnerError, r"interactive agent"):
+                    self.make_runner(**kwargs)
+        self.assertFalse(self.opencode_log.exists())
+
+    def test_config_task_agent_override_and_interactive_default_isolation(self) -> None:
+        cfg_path = self.repo / "autopilot.config.json"
+        base = {
+            "version": 1,
+            "project": {"name": "Test", "slug": "test"},
+            "upstream": {"repo": "example/autopilot"},
+            "launchd": {"label_prefix": "com.test"},
+            "agent": {
+                "model": "provider/model",
+                "default_agent": "custom-chat",
+                "task_agent": "custom-worker",
+            },
+        }
+        cfg_path.write_text(json.dumps(base), encoding="utf-8")
+        self.assertEqual(self.make_runner().agent, "custom-worker")
+
+        # default_agent selects the chat/interactive profile only; headless
+        # task runs fall back to the built-in worker default.
+        cfg_path.write_text(
+            json.dumps({**base, "agent": {"model": "provider/model", "default_agent": "custom-chat"}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.make_runner().agent, "autopilot-worker")
+
+    def test_env_and_cli_agent_override_task_agent(self) -> None:
+        with mock.patch.dict(os.environ, self.env(AUTOPILOT_AGENT="env-worker"), clear=False):
+            self.assertEqual(self.make_runner().agent, "env-worker")
+            self.assertEqual(self.make_runner(agent="explicit-agent").agent, "explicit-agent")
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="noop"), clear=False):
+            with contextlib.redirect_stdout(out):
+                code = runner_main([
+                    "--repo", str(self.repo),
+                    "--opencode-bin", str(self.fake_opencode),
+                    "--gh-bin", str(self.fake_gh),
+                    "--timeout-minutes", "1",
+                    "--agent", "cli-worker",
+                    "worktree", "--notify", "off", "Noop task",
+                ])
+        self.assertEqual(code, 0, out.getvalue())
+        calls = self.opencode_calls()
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        self.assertEqual(call[call.index("--agent") + 1], "cli-worker")
 
 
 class IsolatedWorktreeTests(LocalRunnerTestBase):

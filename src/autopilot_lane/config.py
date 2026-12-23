@@ -57,9 +57,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "agent": {
         "default_agent": "autopilot",
+        "task_agent": "autopilot-worker",
         "model": "opencode-go/deepseek-v4.1-flash",
         "steps": {
             "autopilot": 120,
+            "autopilot-worker": 120,
             "autopilot-researcher": 70,
             "autopilot-engineer": 90,
             "autopilot-reviewer": 45,
@@ -159,6 +161,20 @@ def validate_config(cfg: dict[str, Any]) -> None:
     model = (cfg.get("agent") or {}).get("model")
     if not isinstance(model, str) or "/" not in model:
         problems.append("agent.model must use provider/model format")
+    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    for key, default in (("default_agent", "autopilot"), ("task_agent", "autopilot-worker")):
+        value = agent_cfg.get(key, default)
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value or ""):
+            problems.append(f"agent.{key} must be a non-empty agent name (letters, digits, . _ -)")
+    if (
+        isinstance(agent_cfg.get("default_agent", "autopilot"), str)
+        and isinstance(agent_cfg.get("task_agent", "autopilot-worker"), str)
+        and agent_cfg.get("default_agent", "autopilot") == agent_cfg.get("task_agent", "autopilot-worker")
+    ):
+        problems.append(
+            "agent.task_agent must differ from agent.default_agent "
+            "(the interactive chat agent cannot be used for headless task runs)"
+        )
     layout = cfg.get("layout") if isinstance(cfg.get("layout"), dict) else {}
     for key in DEFAULT_LAYOUT:
         value = layout.get(key)
@@ -347,7 +363,7 @@ def _command_bullets(cfg: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _protected_paths_deny(cfg: dict[str, Any]) -> str:
+def _protected_paths_rules(cfg: dict[str, Any], effect: str) -> str:
     paths: list[str] = []
     for path in list(cfg.get("protected_docs") or []) + list(cfg.get("protected_paths") or []):
         if path not in paths:
@@ -359,8 +375,16 @@ def _protected_paths_deny(cfg: dict[str, Any]) -> str:
     for path in paths:
         lines.append("  - action: edit")
         lines.append(f'    resource: "{path}"')
-        lines.append("    effect: deny")
+        lines.append(f"    effect: {effect}")
     return "\n".join(lines)
+
+
+def _protected_paths_deny(cfg: dict[str, Any]) -> str:
+    return _protected_paths_rules(cfg, "deny")
+
+
+def _protected_paths_ask(cfg: dict[str, Any]) -> str:
+    return _protected_paths_rules(cfg, "ask")
 
 
 def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
@@ -376,9 +400,12 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
     branches = cfg.get("branches") or {}
     dispatch = cfg.get("dispatch") or {}
     docs = (cfg.get("docs") or {}).get("read") or []
-    steps = (cfg.get("agent") or {}).get("steps") or {}
+    agent_cfg = cfg.get("agent") or {}
+    steps = agent_cfg.get("steps") or {}
 
     variables: dict[str, str] = {
+        "DEFAULT_AGENT": str(agent_cfg.get("default_agent", "autopilot")),
+        "TASK_AGENT": str(agent_cfg.get("task_agent", "autopilot-worker")),
         "PROJECT_NAME": str((cfg.get("project") or {}).get("name", "")),
         "PROJECT_SLUG": str((cfg.get("project") or {}).get("slug", "")),
         "UPSTREAM_REPO": str((cfg.get("upstream") or {}).get("repo", "")),
@@ -397,6 +424,7 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "DOCS_READ_LIST": ", ".join(f"`{item}`" for item in docs),
         "TEST_COMMANDS": _command_bullets(cfg),
         "PROTECTED_PATHS_DENY": _protected_paths_deny(cfg),
+        "PROTECTED_PATHS_ASK": _protected_paths_ask(cfg),
         "TELEGRAM_PROJECTS_ROOT": str(telegram.get("projects_root", "~/opencode")),
         "TELEGRAM_LOCALE": str(telegram.get("locale", "ru")),
         "TELEGRAM_TASK_LIMIT": str(telegram.get("task_limit", 10)),

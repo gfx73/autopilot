@@ -66,6 +66,7 @@ from .opencode_server import (
 )
 
 DEFAULT_AGENT = "autopilot"
+DEFAULT_TASK_AGENT = "autopilot-worker"
 DEFAULT_MODEL = "opencode-go/deepseek-v4.1-flash"
 DEFAULT_TIMEOUT_MINUTES = 180
 DEFAULT_BASE_BRANCH = "main"
@@ -331,7 +332,26 @@ class LocalRunner:
         self.opencode_bin = opencode_bin
         self.gh_bin = gh_bin
         self.git_bin = git_bin
-        self.agent = agent or os.environ.get("AUTOPILOT_AGENT") or str(agent_cfg.get("default_agent") or DEFAULT_AGENT)
+        # Headless task/worktree/queue/cycle/research runs use the strict worker
+        # agent by default; the interactive chat agent is agent.default_agent
+        # (opencode.jsonc). Explicit --agent / AUTOPILOT_AGENT still win for
+        # non-interactive agents; selecting the interactive profile headless
+        # would auto-approve its `ask` rules under --auto, so refuse it.
+        self.agent = (
+            agent
+            or os.environ.get("AUTOPILOT_AGENT")
+            or str(agent_cfg.get("task_agent") or DEFAULT_TASK_AGENT)
+        )
+        interactive_agents = {DEFAULT_AGENT}
+        configured_default = agent_cfg.get("default_agent")
+        if isinstance(configured_default, str) and configured_default:
+            interactive_agents.add(configured_default)
+        if self.agent in interactive_agents:
+            raise RunnerError(
+                f"refusing to run the interactive agent {self.agent!r} for headless task runs: "
+                f"its permission-ask rules would be auto-approved here; use a strict worker "
+                f"(agent.task_agent, default {DEFAULT_TASK_AGENT!r})"
+            )
         self.model = model or os.environ.get("AUTOPILOT_MODEL") or str(agent_cfg.get("model") or DEFAULT_MODEL)
         if timeout_minutes is None:
             env_timeout = os.environ.get("AUTOPILOT_TIMEOUT_MINUTES")
@@ -3329,7 +3349,7 @@ class LocalRunner:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autopilot-local", description="Local OpenCode autopilot runner")
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="project repository root (default: current directory)")
-    parser.add_argument("--agent", default=None, help="OpenCode agent (default: AUTOPILOT_AGENT or config agent.default_agent)")
+    parser.add_argument("--agent", default=None, help="OpenCode agent (default: AUTOPILOT_AGENT or config agent.task_agent, default autopilot-worker; interactive agent refused)")
     parser.add_argument("--model", default=None, help="model (default: AUTOPILOT_MODEL or config agent.model)")
     parser.add_argument("--timeout-minutes", type=int, default=None, help="run timeout in minutes (default: AUTOPILOT_TIMEOUT_MINUTES or config)")
     parser.add_argument("--opencode-bin", default=os.environ.get("AUTOPILOT_OPENCODE_BIN", "opencode"))
