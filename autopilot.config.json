@@ -29,6 +29,9 @@
     "worktree_ttl_hours": 72,
     "auto_issue": true
   },
+  "telegram": {
+    "notifications": "messages"
+  },
   "docs": {
     "read": [
       "AGENTS.md",

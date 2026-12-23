@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from autopilot_lane import notifications as notif
-from autopilot_lane.config import ConfigError, load_config
+from autopilot_lane.config import ConfigError, load_config, template_variables
 from autopilot_lane.local_runner import LocalRunner, build_parser, main
 from autopilot_lane.notifications import (
     AgentOutputParser,
@@ -545,6 +545,113 @@ class JobNotifierTests(unittest.TestCase):
         self.assertFalse(notifier.tick(now=25))
         self.assertEqual(len(transport.edits), edits_after_tools)
 
+    def test_messages_mode_sends_new_message_for_phases_ticks_and_finish(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(
+            mode="messages",
+            transport=transport,
+            job_id="job-msg",
+            title="Messages task",
+            clock=lambda: 0.0,
+            heartbeat_seconds=45,
+            verbose_update_seconds=10,
+        )
+        self.assertTrue(notifier.phase("queued", now=0))
+        self.assertTrue(notifier.phase("worktree_created", now=5))
+        self.assertTrue(notifier.phase("agent_running", now=10))
+        self.assertEqual(len(transport.sent), 3)
+        self.assertEqual(transport.edits, [])
+        # message_id tracks the most recently sent message (never reused for edits).
+        self.assertEqual(notifier.message_id, 103)
+
+        # Heartbeats use heartbeat_seconds and arrive as new messages.
+        self.assertFalse(notifier.tick(now=30))
+        self.assertTrue(notifier.tick(now=55))
+        self.assertIn("55s", transport.sent[-1])
+        self.assertFalse(notifier.tick(now=60))
+
+        # finish() is a new message too, even when the rendered text repeats.
+        self.assertTrue(
+            notifier.finish(
+                "pr_opened",
+                summary="Opened draft PR",
+                url="https://example.test/pull/99",
+                now=80,
+            )
+        )
+        self.assertTrue(
+            notifier.finish(
+                "pr_opened",
+                summary="Opened draft PR",
+                url="https://example.test/pull/99",
+                now=80,
+            )
+        )
+        self.assertEqual(len(transport.sent), 6)
+        self.assertEqual(transport.edits, [])
+        self.assertEqual(notifier.message_id, 106)
+        final_text = transport.sent[-1]
+        self.assertIn("Draft PR opened", final_text)
+        self.assertIn("https://example.test/pull/99", final_text)
+        self.assertIn("Opened draft PR", final_text)
+
+    def test_messages_mode_rate_limits_action_updates_as_new_messages(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(
+            mode="messages",
+            transport=transport,
+            title="Messages action task",
+            clock=lambda: 0.0,
+            heartbeat_seconds=45,
+            verbose_update_seconds=10,
+        )
+        self.assertTrue(notifier.phase("agent_running", now=0))
+        notifier.action("tool: read a.py", step=1, now=1)
+        self.assertFalse(notifier.tick(now=5))
+        self.assertTrue(notifier.tick(now=11))
+        self.assertIn("tool: read a.py", transport.sent[-1])
+        notifier.action("tool: edit b.py", step=2, now=12)
+        self.assertFalse(notifier.tick(now=15))
+        self.assertTrue(notifier.tick(now=21))
+        self.assertIn("tool: edit b.py", transport.sent[-1])
+        self.assertEqual(len(transport.sent), 3)
+        self.assertEqual(transport.edits, [])
+
+    def test_messages_mode_transport_errors_warn_without_secrets_or_edits(self) -> None:
+        warnings: list[str] = []
+
+        class BrokenTransport:
+            def __init__(self) -> None:
+                self.sends = 0
+                self.edits = 0
+
+            def send_message(self, text: str) -> int | None:
+                self.sends += 1
+                if self.sends == 1:
+                    return None
+                raise RuntimeError("network failed token=SECRET_TOKEN_VALUE")
+
+            def edit_message(self, message_id: int, text: str) -> bool:
+                self.edits += 1
+                raise AssertionError("edit_message must not be called in messages mode")
+
+        transport = BrokenTransport()
+        notifier = JobNotifier(
+            mode="messages",
+            transport=transport,
+            title="Broken messages",
+            clock=lambda: 0.0,
+            secrets=("SECRET_TOKEN_VALUE",),
+            warn=warnings.append,
+        )
+        self.assertFalse(notifier.phase("queued", now=0))
+        self.assertFalse(notifier.finish("failed", error="boom", now=5))
+        self.assertEqual(transport.sends, 2)
+        self.assertEqual(transport.edits, 0)
+        self.assertIn("telegram send failed", "\n".join(warnings))
+        for warning in warnings:
+            self.assertNotIn("SECRET_TOKEN_VALUE", warning)
+
     def test_final_failure_includes_error_and_sanitized_log_tail(self) -> None:
         transport = RecordingTransport()
         notifier = JobNotifier(
@@ -660,6 +767,16 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertIn("telegram.token_file", message)
             self.assertIn("telegram.chat_id_file", message)
 
+    def test_config_accepts_messages_notifications_and_env_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_config(root, {"notifications": "messages"})
+            cfg = load_config(root)
+            self.assertEqual(cfg["telegram"]["notifications"], "messages")
+            (root / "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            variables = template_variables(cfg, root)
+            self.assertEqual(variables["TELEGRAM_NOTIFICATIONS"], "messages")
+
     def test_cli_notify_parsing(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["--repo", ".", "worktree", "--notify", "quiet", "Do the task"])
@@ -669,12 +786,19 @@ class ConfigAndCliTests(unittest.TestCase):
         dispatch_args = parser.parse_args(["--repo", ".", "dispatch", "--notify", "verbose", "Do the task"])
         self.assertEqual(dispatch_args.command, "dispatch")
         self.assertEqual(dispatch_args.notify, "verbose")
+        messages_args = parser.parse_args(["--repo", ".", "worktree", "--notify", "messages", "Do the task"])
+        self.assertEqual(messages_args.notify, "messages")
+        dispatch_messages = parser.parse_args(["--repo", ".", "dispatch", "--notify", "messages", "Do the task"])
+        self.assertEqual(dispatch_messages.notify, "messages")
         default_args = parser.parse_args(["--repo", ".", "worktree", "Do the task"])
         self.assertIsNone(default_args.notify)
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 parser.parse_args(["--repo", ".", "worktree", "--notify", "loud", "Do the task"])
         self.assertEqual(normalize_notify_mode("QUIET"), "quiet")
+        self.assertEqual(normalize_notify_mode("MESSAGES"), "messages")
+        self.assertIn("messages", notif.NOTIFY_MODES)
+        self.assertEqual(notif.DEFAULT_NOTIFY_MODE, "progress")
         with self.assertRaises(ValueError):
             normalize_notify_mode("loud")
 
@@ -777,6 +901,45 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
         self.assertIn("Step 1", all_text)
         self.assertIn("tool: bash pytest", all_text)
         self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", all_text)
+
+    def test_messages_mode_sends_new_messages_only(self) -> None:
+        transport = RecordingTransport()
+        runner = self.make_runner(telegram_transport=transport)
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            outcome = runner.worktree("Implement widget tests", notify="messages")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(transport.edits, [])
+        self.assertGreaterEqual(len(transport.sent), 4)
+        all_text = "\n".join(transport.sent)
+        self.assertIn("Implement widget tests", all_text)
+        self.assertIn("Queued", transport.sent[0])
+        self.assertIn("Draft PR opened", transport.sent[-1])
+        self.assertIn("https://example.test/pull/99", transport.sent[-1])
+        self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", all_text)
+        self.assertNotIn("SECRET_ASSISTANT_TEXT", all_text)
+        self.assertNotIn("SECRET_CMD_TOKEN", all_text)
+
+    def test_dispatch_messages_reaches_notifier_and_detached_persists_notify(self) -> None:
+        transport = RecordingTransport()
+        runner = self.make_runner(telegram_transport=transport)
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            outcome = runner.dispatch("Implement widget tests", notify="messages")
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(transport.edits, [])
+        self.assertGreaterEqual(len(transport.sent), 4)
+        self.assertIn("Draft PR opened", transport.sent[-1])
+
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            detached = runner.dispatch("Implement detached widget tests", detach=True, notify="messages")
+            self.assertEqual(detached.status, "detached")
+            job_id = detached.job_id
+            deadline = time.time() + 30
+            data = runner.job_status(job_id)
+            while data.get("status") in ("queued", "running") and time.time() < deadline:
+                time.sleep(0.1)
+                data = runner.job_status(job_id)
+        self.assertEqual(data.get("status"), "changed")
+        self.assertEqual(data.get("notify"), "messages")
 
     def test_off_mode_sends_nothing(self) -> None:
         transport = RecordingTransport()

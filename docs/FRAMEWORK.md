@@ -136,7 +136,7 @@ defaults live in `src/autopilot_lane/config.py`.
   "telegram": {
     "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
     "scheduled_timeout_minutes": 180,
-    "notifications": "progress",       // off | quiet | progress | verbose
+    "notifications": "progress",       // off | quiet | progress | verbose | messages
     "heartbeat_seconds": 45,           // progress/verbose heartbeat cadence
     "verbose_update_seconds": 10,      // verbose tool-update rate limit
     "token_file": "~/.config/opencode/telegram-bot-token",     // path override
@@ -333,14 +333,15 @@ fresh-process sync automatically.
   interactive sessions cannot block it with uncommitted changes. Detached jobs
   store status/progress/log files under `dispatch.job_root` (`<id>.json`,
   optional `<id>.events.jsonl`) and are queried with `job`.
-- `worktree`/`dispatch` accept `--notify off|quiet|progress|verbose` (default
-  `telegram.notifications`, default `progress`). Local jobs get one editable
-  Telegram message: `src/autopilot_lane/notifications.py` parses safe progress
-  from `opencode run --format json` (tool names plus basename/first simple
-  command token only; reasoning/text are never included), records phases and
-  elapsed time in job state, sends throttled phase/heartbeat edits, and finishes
-  with the PR URL or a concise error summary + sanitized log lines. Credentials
-  come from `AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` (or
+- `worktree`/`dispatch` accept `--notify off|quiet|progress|verbose|messages`
+  (default `telegram.notifications`, default `progress`). Local jobs parse safe
+  progress from `opencode run --format json` (tool names plus basename/first
+  simple command token only; reasoning/text are never included), record phases
+  and elapsed time in job state, and finish with the PR URL or a concise error
+  summary + sanitized log lines. `quiet`/`progress`/`verbose` edit one Telegram
+  message per job (throttled phase/heartbeat updates); `messages` sends every
+  update as a new Telegram message instead of editing. Credentials come from
+  `AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` (or
   `TELEGRAM_BOT_TOKEN`/`TELEGRAM_ALLOWED_USER_ID`) or the private files under
   `~/.config/opencode/` (paths overridable via `telegram.token_file` /
   `telegram.chat_id_file`); missing credentials or network errors only warn.
@@ -385,8 +386,9 @@ In `gfx73/autopilot`:
   parsing, sanitization/truncation, safe OpenCode JSON event parsing, fake
   Telegram send/edit transport with retry/error handling, credential
   resolution and missing-credential fallback, quiet/progress/verbose modes,
-  heartbeat throttling, final PR URL/failure summaries, and detached job
-  phase/events state.
+  `messages` new-message mode (phase/heartbeat/action/final sends, never
+  edits), heartbeat throttling, final PR URL/failure summaries, and detached
+  job phase/events state.
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
 - `test_text.py` — `slugify`/`word_count`.

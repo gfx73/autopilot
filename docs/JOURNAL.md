@@ -3,6 +3,31 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — New-message Telegram notification mode
+
+- Added `messages` to `NOTIFY_MODES` (default stays `progress`). In `messages`
+  mode `JobNotifier` sends every update via `send_message` and never calls
+  `edit_message`: each phase transition, throttled heartbeat tick
+  (`heartbeat_seconds`), rate-limited safe action update
+  (`verbose_update_seconds`) and `finish` is a new Telegram message. Text
+  sanitization/truncation, retry/error handling and `warn`/`_warn_safe` behavior
+  are unchanged; `message_id` tracks the most recently sent message id for
+  diagnostics only. Existing `off`/`quiet`/`progress`/`verbose` behavior is
+  unchanged.
+- Wired `messages` through `--notify messages` on `worktree`/`dispatch`
+  (persisted as `notify` in job JSON), config validation (`telegram.notifications`)
+  and the `TELEGRAM_NOTIFICATIONS` template variable. This repository's
+  `autopilot.config.json` now sets `telegram.notifications: "messages"` for
+  now; regenerated `.opencode/agents/autopilot.md` via `scripts/autopilot sync`
+  and updated the orchestrator prompt source to document the mode.
+- Tests: added offline `tests/test_notifications.py` coverage for `messages`
+  phase/tick/action/finish new-message delivery (no edits), heartbeat/action
+  throttling, sanitized warning/error handling, config validation and
+  `TELEGRAM_NOTIFICATIONS=messages` export, CLI parsing (`messages` accepted,
+  invalid rejected), worktree/dispatch integration and detached job `notify`
+  persistence. Docs (`AUTOPILOT.md`, `FRAMEWORK.md`, `README.md`) updated;
+  VERSION bumped to 0.3.1.
+
 ## 2026-12-23 — Static generated headers and reviewable update summaries
 
 - Generated non-workflow files now use a static `DO NOT EDIT` marker

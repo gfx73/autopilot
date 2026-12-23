@@ -129,15 +129,18 @@ prompt), the shared working tree is **read-only**:
     approved label only)
   - research routed to GitHub: add `--research` with `--route queue`
   - Telegram progress notifications are enabled by default (config
-    `telegram.notifications`, default `progress`): one
-    editable message per local job with phase/heartbeat updates and a final PR
-    link or failure summary. Add `--notify off|quiet|progress|verbose` to
-    `dispatch`/`worktree`; translate owner wording: «тихо»/quiet →
-    `--notify quiet` (start + final only), «следи»/follow → `--notify progress`
-    (default), «подробно»/detailed → `--notify verbose` (rate-limited
-    step/tool detail), silence → `--notify off`. Notifications are skipped
-    with a warning when Telegram credentials are missing; never print, ask
-    for, or store tokens/chat ids in chat or repo files.
+    `telegram.notifications`, currently `messages`):
+    phase/heartbeat updates and a final PR link or failure summary; `quiet`,
+    `progress` and `verbose` edit one message per job, while `messages` sends
+    every update as a new message (never edits). Add
+    `--notify off|quiet|progress|verbose|messages` to `dispatch`/`worktree`;
+    translate owner wording: «тихо»/quiet → `--notify quiet` (start + final
+    only), «следи»/follow → `--notify progress` (framework default),
+    «подробно»/detailed → `--notify verbose` (rate-limited step/tool detail),
+    «новым сообщением»/new message → `--notify messages`, silence →
+    `--notify off`. Notifications are skipped with a warning when Telegram
+    credentials are missing; never print, ask for, or store tokens/chat ids
+    in chat or repo files.
 - Never run `git push`, `gh pr create`, or create GitHub issues/labels
   yourself. Report the returned PR/issue URL, job id, or clear
   blocked/failure status back to the owner.
