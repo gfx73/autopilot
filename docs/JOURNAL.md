@@ -3,6 +3,24 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Backlog idea (blocked): reduce framework update PR noise
+
+- Task asked to add a backlog idea to `docs/ROADMAP.md` (under "Backlog /
+  ideas (not committed)") for reducing framework update PR noise (relates to
+  issue #2): static generated-file headers with no per-commit/version marker
+  churn, a concise update summary with a compare link, and dropping or
+  relocating non-mandatory generated copies (rendered root prompts, launchd
+  templates rendered at install time).
+- Blocked: `docs/ROADMAP.md` is human-owned (`AGENTS.md`) and edit-denied in
+  the generated agent permissions (`protected_docs`), so the agent did not
+  modify it. Proposed bullet for the owner to apply:
+  `Reduce framework update PR noise (relates to issue #2): static
+  generated-file headers (no per-commit/version marker churn), a concise
+  update summary with a compare link, and dropping or relocating non-mandatory
+  generated copies (e.g. rendered root prompts and launchd templates rendered
+  at install time).`
+- Documentation-only run; no code changed.
+
 ## 2026-12-23 — Fix update running sync with stale framework code
 
 - `scripts/autopilot update` now runs `sync` in a fresh Python subprocess with
