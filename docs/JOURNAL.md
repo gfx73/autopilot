@@ -3,6 +3,61 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Rework VERSION bump to pre-merge bump + merge gate (variant B)
+
+- Replaced the rejected after-merge bump-on-`main` design (PR #14) with the
+  owner-approved variant B. `templates/github/workflows/version-bump.yml`
+  (self-hosted only, generated into `.github/workflows/version-bump.yml` via
+  `scripts/autopilot sync`; consumers never receive it) no longer triggers on
+  `pull_request: closed` and never commits to `main`.
+- **Auto-bump job** (`version-bump`) runs on `opened`/`reopened`/
+  `ready_for_review` and `labeled` (only `bump:*` labels) for non-draft
+  same-repository PRs to `main`; it does **not** run on `synchronize` and skips
+  fork PRs. It fetches latest `origin/main`, calls the new stdlib helper
+  `python3 -m autopilot_lane.versioning plan` (no semver logic in bash), writes
+  the target `VERSION`, runs `scripts/autopilot check`, commits as
+  `github-actions[bot]` with `chore(version): bump VERSION to X.Y.Z`, and
+  pushes to the PR head branch with fetch/rebase retries (per-PR concurrency
+  group; `contents: write`; token
+  `VERSION_BUMP_TOKEN || AUTOPILOT_VERSION_TOKEN || GITHUB_TOKEN`).
+- **Merge gate job** `version-check` (stable required status check, read-only)
+  runs on `opened`/`reopened`/`ready_for_review`/`labeled`/`unlabeled`/
+  `synchronize`/`edited`; checks out `refs/pull/<N>/head`, fetches latest
+  `origin/main`, and requires PR head `VERSION` to be valid strict semver and
+  strictly greater than latest main (fails with `VERSION X must be greater
+  than main Y; add a bump before merge`). It runs after auto-bump
+  (`needs` + `always()`) and, when auto-bump pushed a commit, reports a
+  completed `version-check` check run on the new PR head SHA via the Checks
+  API (`checks: write`), so branch protection sees the required check even
+  when the default `GITHUB_TOKEN` suppresses follow-up `synchronize` runs.
+  Documented that the owner must add `version-check` as a required status check
+  in branch protection/ruleset (preferably with "Require branches to be up to
+  date"), since Actions cannot block merges itself.
+- New `src/autopilot_lane/versioning.py` (stdlib only): strict `X.Y.Z`
+  parse/bump, labels `bump:patch`/`bump:minor`/`bump:major` with default patch,
+  deterministic precedence `major > minor > patch`, unknown `bump:*` fails
+  clearly, bot commit recognition (subject prefix or `github-actions[bot]`
+  author), pre-merge decision (`no-bump-yet`, idempotent bot
+  `already-at-target`/recompute on label change, manual override respected
+  when > main, manual invalid/<= main fails clearly, unmodified stale branch
+  updated to target), strict-greater merge gate, git history probing, and
+  `plan`/`gate`/`commit-subject` CLI with `$GITHUB_OUTPUT`.
+- Sync: added `workflow_yaml` generated kind; self-hosted includes rendered
+  `.github/workflows/version-bump.yml` from the new template while
+  `expected_files(..., self_hosted=False)` omits it and consumer lock entries
+  never include it. `repo-assist` sources/compiled artifacts untouched.
+- Tests: added `tests/test_versioning.py` (parse/bump, labels/precedence/
+  unknown, bot commit detection, all decision branches incl. manual conflicts
+  and stale branches, gate pass/fail messages, temp-git history probing, CLI
+  and module invocation) and self-hosted-only generation/omission/workflow
+  content assertions in `tests/test_sync.py`. Updated `AGENTS.md`,
+  `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `README.md`. `VERSION` bumped
+  0.3.3 → 0.3.4 (manual override; future PRs use the new pre-merge flow).
+  Note: this supersedes PR #14 (close it after merge).
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`, full unittest
+  suite (178 tests), rendered workflow YAML syntax + shell-step checks,
+  `gh aw validate repo-assist`.
+
 ## 2026-12-23 — Live-streaming Telegram notifications via OpenCode v2 server events
 
 - Replaced the `messages`/`compact`/`off` notification set with feature-preset

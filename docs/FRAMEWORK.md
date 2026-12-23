@@ -383,10 +383,60 @@ fresh-process sync automatically.
 
 In `gfx73/autopilot`:
 
-- `scripts/autopilot sync` renders `.github/workflows/*.md`, `.opencode/agents/*`,
-  `scripts/*`, `ops/launchd/*`, `.github/ISSUE_TEMPLATE/*` from `workflows/`,
-  `agents/`, `templates/`, plus the repo's own `autopilot.config.json`; it skips
-  `prompts/` (template source) and writes no lock.
+- `scripts/autopilot sync` renders `.github/workflows/*.md`,
+  `.github/workflows/version-bump.yml`, `.opencode/agents/*`, `scripts/*`,
+  `ops/launchd/*`, `.github/ISSUE_TEMPLATE/*` from `workflows/`, `agents/`,
+  `templates/`, plus the repo's own `autopilot.config.json`; it skips
+  `prompts/` (template source) and writes no lock. `.github/workflows/version-bump.yml`
+  is self-hosted-only (source `templates/github/workflows/version-bump.yml`;
+  `expected_files(..., self_hosted=False)` omits it so consumer projects never
+  receive it).
+- Self-hosted VERSION flow (variant B: pre-merge bump + merge gate):
+  `src/autopilot_lane/versioning.py` (`python3 -m autopilot_lane.versioning
+  plan|gate|commit-subject`) keeps semver logic in tested Python, not shell.
+  When a same-repository PR to `main` is moved out of draft
+  (`ready_for_review`), reopened, or labeled with `bump:patch`/`bump:minor`/
+  `bump:major` while not a draft (`labeled` trigger is limited to `bump:*`
+  labels; auto-bump never runs on `synchronize` and never mutates `main`), the
+  workflow computes the target from latest `origin/main` `VERSION` (default
+  `patch`; conflicting labels use deterministic precedence `major > minor >
+  patch`; unknown `bump:*` fails clearly) and pushes a bot commit
+  `chore(version): bump VERSION to X.Y.Z` to the PR head branch after
+  `scripts/autopilot check` passes. Decision rules: PR `VERSION` equal to main
+  → write target; last PR `VERSION` change was a bot bump commit → recompute to
+  the current label's target (equal = no-op, idempotent; label changes update
+  the bump); manual human/agent `VERSION` change above main → respected (no-op;
+  gate validates it); manual change invalid or ≤ main → fails clearly;
+  unmodified stale branch behind latest main → updates to target from latest
+  main. A `bump:*` label added while the PR is still draft takes effect when
+  the PR becomes ready. Commit uses `github-actions[bot]` identity and
+  `secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN ||
+  github.token`; push retries with fetch/rebase (up to 3 attempts) and fails
+  clearly otherwise; job-level concurrency group is per PR.
+- Merge gate job `version-check` (stable required status check, read-only
+  permissions) runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/
+  `unlabeled`/`synchronize`/`edited` events: it checks out the PR head
+  (`refs/pull/<N>/head`), fetches latest `origin/main`, and fails with
+  `VERSION X must be greater than main Y; add a bump before merge` when the PR
+  `VERSION` is invalid, equal, or lower. It compares against latest
+  `origin/main` (not the stale PR base), so colliding stale branches fail.
+  The job `needs: version-bump` and runs with `always()`. When auto-bump
+  pushed a commit with the default `GITHUB_TOKEN` (which suppresses follow-up
+  `synchronize` runs), the gate job reports a completed `version-check` check
+  run on the new PR head SHA via the Checks API (`checks: write`) so branch
+  protection sees the required check on the pushed commit; with a PAT secret
+  the normal `synchronize` run also fires (auto-bump skips it; gate
+  re-validates). It fails with
+  `VERSION X must be greater than main Y; add a bump before merge` when the PR
+  `VERSION` is equal or lower; invalid semver fails with a strict-semver parse
+  error. It compares against latest `origin/main` (not the stale PR base), so
+  colliding stale branches fail. The owner must
+  enable `version-check` as a required status check on `main` in branch
+  protection/ruleset (preferably with "Require branches to be up to date");
+  GitHub Actions cannot block merges by itself. Fork-origin PRs skip auto-bump
+  (no write token/secrets on fork pull_request events) and must bump `VERSION`
+  manually to pass the gate; token/fork/branch-protection details are in
+  `docs/AUTOPILOT.md`.
 - `scripts/autopilot check` verifies the same generated files until
   `gh aw compile repo-assist` updates the compiled artifacts.
 - Workflow changes: edit `workflows/` → `scripts/autopilot sync` →
@@ -431,6 +481,13 @@ In `gfx73/autopilot`:
   and `run_server_agent` completion/permission/timeout/abort behavior.
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
+- `test_versioning.py` — offline tests for the self-hosted pre-merge VERSION
+  bump planning and merge-gate logic (strict semver parse/bumps, `bump:*`
+  label default/precedence/unknown-label errors, bot commit recognition,
+  update/no-op decisions for no-bump/bot-recompute/manual-override/stale
+  branches, manual conflict failure, gate strict-greater checks and messages,
+  temp-git-repo history probing, CLI `$GITHUB_OUTPUT`/gate/commit-subject and
+  module invocation).
 - `test_text.py` — `slugify`/`word_count`.
 
 ```bash
