@@ -154,16 +154,16 @@ scripts/autopilot-local prompt "Implement the feature described in ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
 scripts/autopilot-local worktree --detach "..."    # background job, prints job id
-scripts/autopilot-local worktree --notify quiet "..."  # Telegram progress mode
-scripts/autopilot-local worktree --notify messages "..."  # new Telegram message per update
+scripts/autopilot-local worktree --notify compact "..."   # one edited Telegram status card
+scripts/autopilot-local worktree --notify off "..."       # silence Telegram for this job
 scripts/autopilot-local job <job-id>               # show job status/phase/progress/result
 scripts/autopilot-local dispatch "..."             # default local worktree route
-scripts/autopilot-local dispatch --notify verbose "..."  # detailed step/tool updates
+scripts/autopilot-local dispatch --notify compact "..."   # one edited Telegram status card
 scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
-#          --notify {off,quiet,progress,verbose,messages} (worktree/dispatch)
+#          --notify {messages,compact,off} (worktree/dispatch; default messages)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
@@ -220,10 +220,10 @@ Isolated worktree and dispatch behaviour:
   `scripts/autopilot-local job <id>` (or `--json`) to get `status`, `phase`,
   `elapsed_seconds`, `last_action`, `notify`, `url`, `message`, `log`,
   `run_log`, `events_file`; no Telegram token is exposed to repo scripts.
-- `--notify {off,quiet,progress,verbose,messages}` on `worktree`/`dispatch` selects
-  Telegram progress notifications for that job (persisted as `notify` in job
-  state; default `telegram.notifications`, default `progress`). See
-  [Telegram progress notifications](#telegram-progress-notifications).
+- `--notify {messages,compact,off}` on `worktree`/`dispatch` selects
+  Telegram notifications for that job (persisted as `notify` in job state;
+  default `telegram.notifications`, default `messages`). See
+  [Telegram notifications](#telegram-notifications-chat-style-live-feed).
 - `dispatch` is the dispatcher entry point for interactive sessions; the
   generated orchestrator agent is instructed to keep the shared checkout
   read-only and call this command for formal tasks. Automatic issue creation
@@ -345,30 +345,34 @@ Telegram-first dispatch (no manual GitHub issues/labels):
   generated agents still cannot run `git push`/`gh pr create`, and the shared
   checkout stays clean because worktree tasks never touch it.
 
-### Telegram progress notifications
+### Telegram notifications (chat-style live feed)
 
 Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) can
-report progress to Telegram. Modes `quiet`/`progress`/`verbose` keep one
-editable message per job: start, phase changes, throttled heartbeats while the
-agent works, then the final result with the draft PR link or a concise failure
-summary + a few sanitized log lines. `messages` sends each update as a new
-Telegram message instead of editing in place. Select the behaviour with
-`--notify` (or config `telegram.notifications`, default `progress`):
+report to Telegram. The default `messages` mode feels like the interactive
+OpenCode Telegram bot chat: each update arrives promptly as its own new
+Telegram message (never edits in place). Select the behaviour with `--notify`
+(or config `telegram.notifications`, default `messages`):
 
 | Mode | Behaviour |
 |---|---|
-| `off` | no Telegram messages (job state/logs still record phases) |
-| `quiet` | one initial message, then final edit only |
-| `progress` | default: initial message, edits on phase changes (`queued`, `worktree_created`, `agent_running`, `agent_finished`, `pr_opened`/`noop`/`blocked`/`failed`/`timeout`), and periodic heartbeats (`telegram.heartbeat_seconds`, default 45s) with elapsed time and the last safe tool/action summary; always edits the same message |
-| `verbose` | like `progress` plus rate-limited (`telegram.verbose_update_seconds`, default 10s) step/tool detail; still sanitized and truncated |
-| `messages` | new Telegram message per update (never edits): initial status, phase changes, throttled heartbeats (`telegram.heartbeat_seconds`), rate-limited safe action updates (`telegram.verbose_update_seconds`), and the final result; sanitized/truncated like the other modes |
+| `messages` | default: chat-style live feed — concise start/phase status messages, each assistant `text` block, each compact tool-call line, an idle heartbeat only after `telegram.heartbeat_seconds` (default 45s) without messages (`⏳ still working… <elapsed>`), and a separate final result message with the draft PR link or a concise failure summary + sanitized log lines; never edits, no duplicate identical consecutive messages, no double final |
+| `compact` | one edited status/progress message per job (title, phase, elapsed, latest safe activity) plus a separate final result message (the final is never edited into the status card) |
+| `off` | no Telegram messages (silent/kill switch; job state/logs still record phases) |
 
-Progress is derived from `opencode run --format json`; only the step count and
-safe tool summaries (tool name plus file basename or first simple command
-token) are shown. Reasoning, assistant text, prompts, tool arguments, and raw
-log output are never sent. Messages are sanitized (control characters removed,
-tokens/secrets redacted, truncated to Telegram's limit); API/rate-limit errors
-are handled gracefully and never fail the job.
+Live events are parsed from `opencode run --format json` as they arrive (the
+runner drains the event stream every ~0.2s; no batching timers
+delay events). Assistant `text` blocks are sanitized/redacted and capped to a
+Telegram-safe length; `tool_use` events become compact human-readable lines
+such as `📖 read AGENTS.md`, `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`,
+`🔎 grep <pattern> <path>`, `📝 write path (+N lines)`, `🤖 task: <description>`
+or a safe fallback `🔧 <tool> <target>` (fields truncated to ~128 chars; edit /
+write line counts are computed from metadata patches/content only). Reasoning /
+chain-of-thought events, file contents, patches/diffs, tool outputs, raw JSON
+inputs, provider metadata and prompts are never sent. Job JSON keeps a safe
+compact `last_action` (e.g. `tool: edit foo.py` or concise text). Messages are
+sanitized (control characters removed, tokens/secrets redacted, truncated to
+Telegram's limit); API/rate-limit errors are handled gracefully and never fail
+the job.
 
 Credentials resolve from the environment first
 (`AUTOPILOT_TELEGRAM_BOT_TOKEN`, `AUTOPILOT_TELEGRAM_CHAT_ID`; also accepts
@@ -379,9 +383,8 @@ by setup (`~/.config/opencode/telegram-bot-token`,
 printed, stored in job JSON, or logged. If credentials are missing or the
 network fails, notifications are skipped with a one-line warning and the job
 continues normally. In chat, the generated orchestrator translates owner
-wording: «тихо» → `--notify quiet`, «следи» → `--notify progress` (default),
-«подробно» → `--notify verbose`, «новым сообщением» → `--notify messages`, and
-`--notify off` silences updates.
+wording: default is the chat-style `messages` feed, «тихо»/compact →
+`--notify compact`, and silence/«выключи» → `--notify off`.
 
 ## Setting up a new project
 

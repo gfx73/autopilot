@@ -1,18 +1,26 @@
-"""Telegram progress notifications and safe progress formatting (stdlib only).
+"""Telegram chat-style notifications and safe live event formatting (stdlib only).
 
-The local runner calls :class:`JobNotifier` to keep Telegram progress in sync
-with a dispatched job: ``quiet``/``progress``/``verbose`` edit one message per
-job (initial status, throttled phase/heartbeat updates while the agent works,
-and a final result with the PR URL or a concise failure summary), while
-``messages`` sends every update as a new Telegram message (never edits).
+The local runner calls :class:`JobNotifier` to keep Telegram in sync with a
+dispatched job. Three modes exist:
+
+* ``messages`` (default) — a chat-style live feed: phase/status updates,
+  assistant ``text`` blocks, compact tool-call lines, idle heartbeats and the
+  final result each arrive promptly as a new Telegram message (never edits).
+* ``compact`` — one edited status card per job (latest safe activity and
+  elapsed time) plus a separate final result message.
+* ``off`` — no Telegram messages at all (silent/kill switch).
+
 Messages are sanitized and truncated before they are sent; tokens and chat IDs
 are resolved from the environment or private local files and are never printed
 or stored in job state.
 
 OpenCode's ``run --format json`` stream is parsed by
-:class:`AgentOutputParser` into safe high-level actions (tool names and, where
-safe, a basename/first command token).  Reasoning and assistant text are never
-included in progress messages.
+:class:`AgentOutputParser` into safe live events. Assistant ``text`` blocks are
+forwarded (sanitized, capped) as chat commentary; ``reasoning`` /
+chain-of-thought events are always ignored. ``tool_use`` events become compact
+human-readable lines (e.g. ``✏️ edit src/foo.py (+12 -3)``) derived from safe
+input fields and patch/content line counts only. File contents, patches/diffs,
+tool outputs, raw JSON inputs, provider metadata and prompts are never sent.
 """
 
 from __future__ import annotations
@@ -27,13 +35,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-NOTIFY_MODES = ("off", "quiet", "progress", "verbose", "messages")
-DEFAULT_NOTIFY_MODE = "progress"
+NOTIFY_MODES = ("messages", "compact", "off")
+DEFAULT_NOTIFY_MODE = "messages"
 DEFAULT_HEARTBEAT_SECONDS = 45.0
-DEFAULT_VERBOSE_UPDATE_SECONDS = 10.0
 DEFAULT_TOKEN_FILE = "~/.config/opencode/telegram-bot-token"
 DEFAULT_CHAT_ID_FILE = "~/.config/opencode/telegram-user-id"
 TELEGRAM_MAX_TEXT = 4096
+TEXT_EVENT_MAX_LENGTH = TELEGRAM_MAX_TEXT - 200
+TOOL_FIELD_MAX = 128
+TOOL_LINE_MAX = 160
 MAX_LOG_LINES = 3
 
 PHASE_LABELS: dict[str, str] = {
@@ -70,7 +80,7 @@ class NotifyConfigError(ValueError):
 
 
 def normalize_notify_mode(value: Any, default: str = DEFAULT_NOTIFY_MODE) -> str:
-    """Return a validated notification mode (off/quiet/progress/verbose/messages)."""
+    """Return a validated notification mode (messages/compact/off)."""
 
     if value is None or (isinstance(value, str) and not value.strip()):
         return default
@@ -183,7 +193,7 @@ def phase_emoji(phase: Any) -> str:
 
 @dataclass
 class ProgressState:
-    """Structured state rendered into one editable status message."""
+    """Structured state rendered into status cards/chat messages."""
 
     title: str
     phase: str = "queued"
@@ -191,6 +201,7 @@ class ProgressState:
     job_id: str | None = None
     elapsed_seconds: float = 0.0
     last_action: str | None = None
+    activity: str | None = None
     step: int | None = None
     summary: str | None = None
     url: str | None = None
@@ -205,9 +216,8 @@ def format_progress_message(
     max_length: int = TELEGRAM_MAX_TEXT,
     secrets: tuple[str, ...] | list[str] = (),
 ) -> str:
-    """Format a compact, sanitized Telegram status message for *state*."""
+    """Format the compact editable status card for ``compact`` mode."""
 
-    mode = state.mode if state.mode in NOTIFY_MODES else DEFAULT_NOTIFY_MODE
     title = sanitize_text(state.title, max_length=80, secrets=secrets) or "Autopilot task"
     lines = [
         f"🛠 {title}",
@@ -216,29 +226,69 @@ def format_progress_message(
     ]
     if state.job_id:
         lines.append(f"🆔 {sanitize_text(state.job_id, max_length=80, secrets=secrets)}")
-    if mode == "verbose" and state.step:
-        lines.append(f"🔢 Step {state.step}")
-    if state.last_action:
+    if state.activity:
+        activity = sanitize_text(state.activity, max_length=160, secrets=secrets)
+        if activity:
+            lines.append(activity)
+    elif state.last_action:
         action = sanitize_text(state.last_action, max_length=100, secrets=secrets)
         if action:
             lines.append(f"🔧 {action}")
-    if state.finished:
-        summary = sanitize_text(state.summary, max_length=400, secrets=secrets) if state.summary else ""
-        error = sanitize_text(state.error, max_length=300, secrets=secrets) if state.error else ""
-        if summary and summary != error:
-            lines.append(f"📝 {summary}")
-        if state.url:
-            lines.append(f"🔗 {sanitize_text(state.url, max_length=500, secrets=secrets)}")
-        if error:
-            lines.append(f"⚠️ {error}")
-        tail: list[str] = []
-        for raw_line in state.log_lines[:MAX_LOG_LINES]:
-            cleaned = sanitize_text(raw_line, max_length=160, secrets=secrets)
-            if cleaned and cleaned not in tail:
-                tail.append(cleaned)
-        if tail:
-            lines.append("Log tail:")
-            lines.extend(f"  {line}" for line in tail)
+    return sanitize_text("\n".join(lines), max_length=max_length, secrets=secrets)
+
+
+def format_phase_message(
+    state: ProgressState,
+    *,
+    detail: str | None = None,
+    max_length: int = TELEGRAM_MAX_TEXT,
+    secrets: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Format a concise status message for ``messages`` mode."""
+
+    emoji = phase_emoji(state.phase)
+    label = phase_label(state.phase)
+    lines: list[str] = []
+    if state.phase == "queued":
+        title = sanitize_text(state.title, max_length=80, secrets=secrets) or "Autopilot task"
+        lines.append(f"🛠 {title}")
+    status_line = f"{emoji} {label}"
+    if detail:
+        cleaned_detail = sanitize_text(detail, max_length=120, secrets=secrets)
+        if cleaned_detail:
+            status_line = f"{status_line} — {cleaned_detail}"
+    lines.append(status_line)
+    return sanitize_text("\n".join(lines), max_length=max_length, secrets=secrets)
+
+
+def format_final_message(
+    state: ProgressState,
+    *,
+    max_length: int = TELEGRAM_MAX_TEXT,
+    secrets: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Format the separate final result message (outcome/PR/error/summary)."""
+
+    lines = [
+        f"{phase_emoji(state.phase)} {phase_label(state.phase)}",
+        f"⏱ {format_elapsed(state.elapsed_seconds)}",
+    ]
+    summary = sanitize_text(state.summary, max_length=400, secrets=secrets) if state.summary else ""
+    error = sanitize_text(state.error, max_length=300, secrets=secrets) if state.error else ""
+    if summary and summary != error:
+        lines.append(f"📝 {summary}")
+    if state.url:
+        lines.append(f"🔗 {sanitize_text(state.url, max_length=500, secrets=secrets)}")
+    if error:
+        lines.append(f"⚠️ {error}")
+    tail: list[str] = []
+    for raw_line in state.log_lines[:MAX_LOG_LINES]:
+        cleaned = sanitize_text(raw_line, max_length=160, secrets=secrets)
+        if cleaned and cleaned not in tail:
+            tail.append(cleaned)
+    if tail:
+        lines.append("Log tail:")
+        lines.extend(f"  {line}" for line in tail)
     return sanitize_text("\n".join(lines), max_length=max_length, secrets=secrets)
 
 
@@ -474,16 +524,146 @@ class HttpTelegramTransport:
 
 # -- OpenCode JSON output parsing ------------------------------------------
 
-
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+_FILE_TOOL_NAMES = ("read", "write", "edit", "patch", "apply_patch", "multiedit", "view")
+_SHELL_TOOL_NAMES = ("bash", "shell")
+_EDIT_TOOL_NAMES = ("edit", "patch", "apply_patch", "multiedit")
 
 
 def _safe_token(value: Any, max_length: int) -> str:
     return _SAFE_TOKEN_RE.sub("", str(value or ""))[:max_length]
 
 
+def _clean_field(value: Any, max_length: int = TOOL_FIELD_MAX) -> str:
+    if value is None:
+        return ""
+    return sanitize_text(value, max_length=max_length)
+
+
+def _short_path(value: Any, max_length: int = TOOL_FIELD_MAX) -> str:
+    raw = str(value or "").replace("\\", "/").strip()
+    if not raw:
+        return ""
+    parts = [part for part in raw.split("/") if part not in ("", ".", "..")]
+    if not parts:
+        return ""
+    short = "/".join(parts[-2:]) if len(parts) > 2 else "/".join(parts)
+    return _clean_field(short, max_length)
+
+
+def _first_input_value(tool_input: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _diff_counts(metadata: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Compute (+added, -removed) line counts from metadata patch/diff text."""
+
+    diff = ""
+    for key in ("diff", "patch"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            diff = value
+            break
+    if not diff:
+        return None
+    added = 0
+    removed = 0
+    saw_change = False
+    for line in diff.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            added += 1
+            saw_change = True
+        elif line.startswith("-"):
+            removed += 1
+            saw_change = True
+    if not saw_change:
+        return None
+    return added, removed
+
+
+def _content_line_count(input_data: Mapping[str, Any], metadata: Mapping[str, Any]) -> int | None:
+    for source in (input_data, metadata):
+        value = source.get("content")
+        if isinstance(value, str):
+            return len(value.splitlines())
+    return None
+
+
+def format_tool_info(part: Any) -> str:
+    """Build a compact, chat-style line for a ``tool_use`` part.
+
+    Only safe, short input fields (short path, truncated command/pattern/
+    description) and line counts derived from metadata patches/content are
+    included.  File contents, patches/diffs, tool output, raw inputs and
+    provider metadata are never included.
+    """
+
+    if not isinstance(part, dict):
+        return ""
+    tool = _safe_token(part.get("tool") or part.get("name") or "", 32) or "tool"
+    state = part.get("state")
+    state_dict = state if isinstance(state, dict) else {}
+    raw_input = state_dict.get("input")
+    if not isinstance(raw_input, dict):
+        raw_input = part.get("input") if isinstance(part.get("input"), dict) else {}
+    tool_input: Mapping[str, Any] = raw_input if isinstance(raw_input, dict) else {}
+    raw_metadata = state_dict.get("metadata")
+    metadata: Mapping[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
+
+    if tool in ("read", "view"):
+        path = _short_path(_first_input_value(tool_input, ("filePath", "path", "file_path")))
+        line = f"📖 read {path}".strip()
+    elif tool in _EDIT_TOOL_NAMES:
+        path = _short_path(_first_input_value(tool_input, ("filePath", "path", "file_path")))
+        line = f"✏️ edit {path}".strip()
+        counts = _diff_counts(metadata)
+        if counts is not None:
+            line = f"{line} (+{counts[0]} -{counts[1]})"
+    elif tool == "write":
+        path = _short_path(_first_input_value(tool_input, ("filePath", "path", "file_path")))
+        line = f"📝 write {path}".strip()
+        count = _content_line_count(tool_input, metadata)
+        if count is not None:
+            line = f"{line} (+{count} lines)"
+    elif tool in _SHELL_TOOL_NAMES:
+        command = _first_input_value(tool_input, ("command", "cmd", "script"))
+        command_text = _clean_field(command, TOOL_FIELD_MAX)
+        line = f"🖥 shell: {command_text}".rstrip()
+    elif tool == "grep":
+        pattern = _clean_field(_first_input_value(tool_input, ("pattern", "query")), TOOL_FIELD_MAX)
+        path = _short_path(_first_input_value(tool_input, ("path", "filePath", "file_path", "include")))
+        line = f"🔎 grep {pattern}".strip()
+        if path:
+            line = f"{line} {path}"
+    elif tool in ("task", "subagent"):
+        description = _clean_field(
+            _first_input_value(tool_input, ("description", "title", "subagent_type")),
+            TOOL_FIELD_MAX,
+        )
+        line = f"🤖 task: {description}".rstrip()
+    else:
+        target = ""
+        path = _first_input_value(tool_input, ("filePath", "path", "file_path"))
+        if path:
+            target = _short_path(path)
+        if not target:
+            for key in ("pattern", "command", "description", "query", "url", "name"):
+                candidate = _clean_field(tool_input.get(key), 64)
+                if candidate:
+                    target = candidate
+                    break
+        line = f"🔧 {tool} {target}".rstrip()
+    return sanitize_text(line, max_length=TOOL_LINE_MAX)
+
+
 def safe_tool_action(part: Any) -> str | None:
-    """Build a safe one-line action summary from a ``tool_use`` part.
+    """Build a safe compact ``last_action`` summary for job JSON.
 
     Only the tool name and, for file tools, the basename or, for shell tools,
     the first simple command token are included.  Arguments, prompts, file
@@ -498,36 +678,59 @@ def safe_tool_action(part: Any) -> str | None:
     target = ""
     state = part.get("state")
     tool_input = state.get("input") if isinstance(state, dict) else None
+    if not isinstance(tool_input, dict):
+        tool_input = part.get("input") if isinstance(part.get("input"), dict) else None
     if isinstance(tool_input, dict):
-        if tool in ("read", "write", "edit", "patch", "apply_patch", "multiedit", "view"):
+        if tool in _FILE_TOOL_NAMES:
             for key in ("filePath", "path", "file_path"):
                 value = tool_input.get(key)
                 if isinstance(value, str) and value.strip():
                     base = value.replace("\\", "/").rstrip("/").split("/")[-1]
                     target = _safe_token(base, 40)
                     break
-        elif tool in ("bash", "shell"):
+        elif tool in _SHELL_TOOL_NAMES:
             command = tool_input.get("command")
             if isinstance(command, str):
                 first = command.strip().split()[0] if command.strip() else ""
                 if first and "=" not in first and "$" not in first and not first.startswith("-"):
                     target = _safe_token(first, 24)
+        elif tool == "grep":
+            pattern = tool_input.get("pattern")
+            if isinstance(pattern, str) and pattern.strip():
+                target = _safe_token(pattern.strip().split()[0], 24)
     return f"tool: {tool}" + (f" {target}" if target else "")
 
 
-class AgentOutputParser:
-    """Parse OpenCode ``run --format json`` lines into safe progress events."""
+def _text_event_action(text: str, max_length: int = 80) -> str:
+    concise = short_title(text, max_length=max_length)
+    if not concise or concise == "Autopilot task":
+        return ""
+    return sanitize_text(f"text: {concise}", max_length=100)
 
-    def __init__(self) -> None:
+
+class AgentOutputParser:
+    """Parse OpenCode ``run --format json`` lines into safe live events."""
+
+    def __init__(
+        self,
+        *,
+        secrets: tuple[str, ...] | list[str] = (),
+        max_text_length: int = TEXT_EVENT_MAX_LENGTH,
+    ) -> None:
         self.step = 0
         self.last_error: str | None = None
+        self.secrets = tuple(str(secret) for secret in secrets if secret)
+        self.max_text_length = max(1, min(int(max_text_length), TELEGRAM_MAX_TEXT))
 
     def feed(self, line: str) -> dict[str, Any] | None:
         text = (line or "").strip()
         if not text:
             return None
         if not text.startswith("{"):
-            return {"kind": "log", "line": sanitize_text(text, max_length=200)}
+            return {
+                "kind": "log",
+                "line": sanitize_text(text, max_length=200, secrets=self.secrets),
+            }
         try:
             data = json.loads(text)
         except ValueError:
@@ -535,17 +738,42 @@ class AgentOutputParser:
         if not isinstance(data, dict):
             return None
         event_type = str(data.get("type") or "")
-        if event_type in ("text", "reasoning", "step_finish"):
-            # Never expose model text/chain-of-thought in progress messages.
+        if event_type == "reasoning" or event_type == "step_finish":
+            # Never expose chain-of-thought/reasoning or step-finish internals.
             return None
+        if event_type == "text":
+            part = data.get("part")
+            raw_text = part.get("text") if isinstance(part, dict) else None
+            if not isinstance(raw_text, str):
+                raw_text = data.get("text") if isinstance(data.get("text"), str) else ""
+            cleaned = sanitize_text(
+                raw_text,
+                max_length=self.max_text_length,
+                secrets=self.secrets,
+            )
+            if not cleaned:
+                return None
+            return {
+                "kind": "text",
+                "text": cleaned,
+                "action": _text_event_action(cleaned),
+                "step": self.step,
+            }
         if event_type == "step_start":
             self.step += 1
             return {"kind": "step", "step": self.step}
         if event_type == "tool_use":
-            action = safe_tool_action(data.get("part"))
-            if not action:
+            part = data.get("part")
+            line_text = format_tool_info(part)
+            action = safe_tool_action(part)
+            if not line_text and not action:
                 return None
-            return {"kind": "tool", "action": action, "step": self.step}
+            return {
+                "kind": "tool",
+                "line": line_text or action or "tool",
+                "action": action or line_text or "tool",
+                "step": self.step,
+            }
         if event_type == "error":
             error = data.get("error")
             if isinstance(error, dict):
@@ -554,17 +782,17 @@ class AgentOutputParser:
                 message = error
             else:
                 message = data.get("message") or ""
-            cleaned = sanitize_text(message, max_length=200) or "agent error"
+            cleaned = sanitize_text(message, max_length=200, secrets=self.secrets) or "agent error"
             self.last_error = cleaned
             return {"kind": "error", "message": cleaned}
         return None
 
 
-# -- one editable message per job ------------------------------------------
+# -- Telegram notifier ------------------------------------------------------
 
 
 class JobNotifier:
-    """Send Telegram progress per configured mode (edits, or new messages)."""
+    """Send Telegram chat-style updates per configured mode."""
 
     def __init__(
         self,
@@ -575,7 +803,6 @@ class JobNotifier:
         title: str = "Autopilot task",
         clock: Callable[[], float] | None = None,
         heartbeat_seconds: float = DEFAULT_HEARTBEAT_SECONDS,
-        verbose_update_seconds: float = DEFAULT_VERBOSE_UPDATE_SECONDS,
         max_length: int = TELEGRAM_MAX_TEXT,
         secrets: tuple[str, ...] | list[str] = (),
         warn: Callable[[str], None] | None = None,
@@ -587,7 +814,6 @@ class JobNotifier:
         self.transport = transport
         self.clock = clock or time.time
         self.heartbeat_seconds = max(0.001, float(heartbeat_seconds))
-        self.verbose_update_seconds = max(0.0, float(verbose_update_seconds))
         self.max_length = int(max_length)
         self.secrets = tuple(str(secret) for secret in secrets if secret)
         self._warn = warn or (lambda _message: None)
@@ -599,7 +825,8 @@ class JobNotifier:
         self._last_sent_text: str | None = None
         self._last_sent_phase: str | None = None
         self._last_sent_action: str | None = None
-        self._quiet_initial_done = False
+        self._last_message_text: str | None = None
+        self._final_sent = False
 
     @property
     def enabled(self) -> bool:
@@ -630,7 +857,7 @@ class JobNotifier:
         self._warn(cleaned)
 
     def render(self) -> str:
-        """Render the current state into Telegram message text."""
+        """Render the current state into the compact status card."""
 
         return format_progress_message(
             self.state,
@@ -638,52 +865,23 @@ class JobNotifier:
             secrets=self.secrets,
         )
 
-    def _upsert(self, text: str, now: float) -> bool:
+    def _render_final(self) -> str:
+        return format_final_message(
+            self.state,
+            max_length=self.max_length,
+            secrets=self.secrets,
+        )
+
+    def _send_new_message(self, text: str, now: float) -> bool:
+        """Send *text* as a brand-new Telegram message (never edits)."""
+
         if not self.enabled:
             return False
         text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
         if not text:
             return False
-        if self.mode == "messages":
-            return self._send_new_message(text, now)
-        if text == self._last_sent_text:
+        if text == self._last_message_text:
             return False
-        self._last_attempt_at = now
-        if self.message_id is None:
-            try:
-                message_id = self.transport.send_message(text)
-            except Exception as exc:
-                self._warn_safe(f"telegram send failed: {type(exc).__name__}")
-                return False
-            if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
-                self._warn_safe("telegram send failed")
-                return False
-            self.message_id = message_id
-            self._last_sent_text = text
-            self._last_sent_phase = self.state.phase
-            self._last_sent_action = self.state.last_action
-            return True
-        try:
-            edited = bool(self.transport.edit_message(self.message_id, text))
-        except Exception as exc:
-            self._warn_safe(f"telegram edit failed: {type(exc).__name__}")
-            return False
-        if not edited:
-            self._warn_safe("telegram edit failed")
-            return False
-        self._last_sent_text = text
-        self._last_sent_phase = self.state.phase
-        self._last_sent_action = self.state.last_action
-        return True
-
-    def _send_new_message(self, text: str, now: float) -> bool:
-        """Send *text* as a brand-new Telegram message (never edits).
-
-        Used by ``messages`` mode so every update is a separate message.
-        ``message_id`` tracks the most recently sent message id for
-        diagnostics; it is never reused for ``edit_message`` here.
-        """
-
         self._last_attempt_at = now
         try:
             message_id = self.transport.send_message(text)
@@ -694,10 +892,47 @@ class JobNotifier:
             self._warn_safe("telegram send failed")
             return False
         self.message_id = message_id
+        self._last_message_text = text
         self._last_sent_text = text
         self._last_sent_phase = self.state.phase
         self._last_sent_action = self.state.last_action
         return True
+
+    def _upsert_card(self, text: str, now: float) -> bool:
+        """Create or edit the single status card (``compact`` mode)."""
+
+        if not self.enabled:
+            return False
+        text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        if not text:
+            return False
+        if text == self._last_sent_text:
+            return False
+        if self.message_id is None:
+            return self._send_new_message(text, now)
+        self._last_attempt_at = now
+        try:
+            edited = bool(self.transport.edit_message(self.message_id, text))
+        except Exception as exc:
+            self._warn_safe(f"telegram edit failed: {type(exc).__name__}")
+            return False
+        if not edited:
+            self._warn_safe("telegram edit failed")
+            return False
+        self._last_sent_text = text
+        self._last_message_text = text
+        self._last_sent_phase = self.state.phase
+        self._last_sent_action = self.state.last_action
+        return True
+
+    def _deliver_event(self, text: str, now: float) -> bool:
+        """Deliver a chat event per mode: new message or card edit."""
+
+        if self.mode == "messages":
+            return self._send_new_message(text, now)
+        if self.mode == "compact":
+            return self._upsert_card(self.render(), now)
+        return False
 
     def phase(
         self,
@@ -711,7 +946,7 @@ class JobNotifier:
         elapsed: float | None = None,
         now: float | None = None,
     ) -> bool:
-        """Record a phase transition and update the message per mode."""
+        """Record a phase transition and update Telegram per mode."""
 
         now_value = self._now(now)
         if self._started_at is None:
@@ -730,34 +965,99 @@ class JobNotifier:
             self.state.error = error
         if log_lines is not None:
             self.state.log_lines = list(log_lines)
-        if not self.enabled:
+        if not self.enabled or self.state.finished:
             return False
-        if self.mode == "quiet":
-            if self._quiet_initial_done:
-                return False
-            self._quiet_initial_done = True
-            return self._upsert(self.render(), now_value)
-        return self._upsert(self.render(), now_value)
+        if self.mode == "messages":
+            detail = action if phase in ("worktree_created", "issue_created") else None
+            text = format_phase_message(
+                self.state,
+                detail=detail,
+                max_length=self.max_length,
+                secrets=self.secrets,
+            )
+            return self._send_new_message(text, now_value)
+        return self._upsert_card(self.render(), now_value)
 
-    def action(self, action: str, *, step: int | None = None, now: float | None = None) -> None:
-        """Record the latest safe tool/step summary (sent on next tick)."""
+    def action(self, action: str, *, step: int | None = None, now: float | None = None) -> bool:
+        """Record the latest safe tool/step summary.
+
+        In ``compact`` mode the status card is updated in place; in
+        ``messages`` mode raw ``tool: ...`` actions are not sent (chat events
+        go through :meth:`tool_event` / :meth:`text_event`).
+        """
 
         now_value = self._now(now)
+        self._sync_elapsed(now_value)
         self.state.last_action = sanitize_text(action, max_length=100, secrets=self.secrets)
         if step is not None:
             self.set_step(step)
-        if self._started_at is not None:
-            self.state.elapsed_seconds = max(0.0, now_value - self._started_at)
+        if not self.enabled or self.state.finished:
+            return False
+        if self.mode == "compact":
+            return self._upsert_card(self.render(), now_value)
+        return False
+
+    def tool_event(
+        self,
+        line: str,
+        *,
+        action: str | None = None,
+        step: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Record and deliver a compact tool-call line immediately."""
+
+        now_value = self._now(now)
+        self._sync_elapsed(now_value)
+        cleaned_line = sanitize_text(line, max_length=TOOL_LINE_MAX, secrets=self.secrets)
+        if not cleaned_line:
+            return False
+        self.state.activity = cleaned_line
+        if action:
+            self.state.last_action = sanitize_text(action, max_length=100, secrets=self.secrets)
+        elif not self.state.last_action:
+            self.state.last_action = cleaned_line
+        if step is not None:
+            self.set_step(step)
+        if not self.enabled or self.state.finished:
+            return False
+        if self.mode == "messages":
+            return self._send_new_message(cleaned_line, now_value)
+        return self._upsert_card(self.render(), now_value)
+
+    def text_event(
+        self,
+        text: str,
+        *,
+        action: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Record and deliver an assistant text block immediately."""
+
+        now_value = self._now(now)
+        self._sync_elapsed(now_value)
+        cleaned = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        if not cleaned:
+            return False
+        self.state.activity = f"💬 {short_title(cleaned, max_length=120)}"
+        safe_action = action or _text_event_action(cleaned)
+        if safe_action:
+            self.state.last_action = sanitize_text(safe_action, max_length=100, secrets=self.secrets)
+        if not self.enabled or self.state.finished:
+            return False
+        if self.mode == "messages":
+            return self._send_new_message(cleaned, now_value)
+        return self._upsert_card(self.render(), now_value)
 
     def tick(self, now: float | None = None) -> bool:
-        """Send a throttled heartbeat/tool update if one is due."""
+        """Send an idle heartbeat / card refresh if one is due."""
 
         now_value = self._now(now)
         if (
             not self.enabled
             or self.state.finished
             or self._started_at is None
-            or self.mode not in ("progress", "verbose", "messages")
+            or self.mode not in ("messages", "compact")
         ):
             return False
         self._sync_elapsed(now_value)
@@ -766,15 +1066,14 @@ class JobNotifier:
             if self._last_attempt_at is None
             else now_value - self._last_attempt_at
         )
-        action_changed = (
-            self.mode in ("verbose", "messages")
-            and self.state.last_action != self._last_sent_action
-        )
-        if action_changed and since >= self.verbose_update_seconds:
-            return self._upsert(self.render(), now_value)
-        if since >= self.heartbeat_seconds:
-            return self._upsert(self.render(), now_value)
-        return False
+        if self.mode == "messages":
+            if since < self.heartbeat_seconds:
+                return False
+            text = f"⏳ still working… {format_elapsed(self.state.elapsed_seconds)}"
+            return self._send_new_message(text, now_value)
+        if since < self.heartbeat_seconds:
+            return False
+        return self._upsert_card(self.render(), now_value)
 
     def finish(
         self,
@@ -788,8 +1087,10 @@ class JobNotifier:
         elapsed: float | None = None,
         now: float | None = None,
     ) -> bool:
-        """Finalize the message with outcome, PR URL or failure summary."""
+        """Send the separate final result message (PR URL or failure summary)."""
 
+        if self.state.finished or self._final_sent:
+            return False
         now_value = self._now(now)
         if elapsed is not None:
             self._started_at = now_value - max(0.0, float(elapsed))
@@ -810,5 +1111,8 @@ class JobNotifier:
             self.state.log_lines = list(log_lines)
         if not self.enabled:
             return False
-        self._last_attempt_at = now_value
-        return self._upsert(self.render(), now_value)
+        self._final_sent = True
+        final_text = self._render_final()
+        # Both messages and compact modes deliver the final result as a
+        # separate new message (never edited into the compact card).
+        return self._send_new_message(final_text, now_value)

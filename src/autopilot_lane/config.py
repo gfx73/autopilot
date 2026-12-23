@@ -24,7 +24,6 @@ from .notifications import (
     DEFAULT_HEARTBEAT_SECONDS,
     DEFAULT_NOTIFY_MODE,
     DEFAULT_TOKEN_FILE,
-    DEFAULT_VERBOSE_UPDATE_SECONDS,
     NOTIFY_MODES,
 )
 
@@ -92,7 +91,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "scheduled_timeout_minutes": 180,
         "notifications": DEFAULT_NOTIFY_MODE,
         "heartbeat_seconds": DEFAULT_HEARTBEAT_SECONDS,
-        "verbose_update_seconds": DEFAULT_VERBOSE_UPDATE_SECONDS,
         "token_file": DEFAULT_TOKEN_FILE,
         "chat_id_file": DEFAULT_CHAT_ID_FILE,
     },
@@ -204,13 +202,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
             problems.append(
                 "telegram.notifications must be one of " + ", ".join(NOTIFY_MODES)
             )
-        for key, default_value in (
-            ("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS),
-            ("verbose_update_seconds", DEFAULT_VERBOSE_UPDATE_SECONDS),
-        ):
-            value = telegram.get(key, default_value)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-                problems.append(f"telegram.{key} must be a positive number")
+        value = telegram.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            problems.append("telegram.heartbeat_seconds must be a positive number")
         for key, default_value in (
             ("token_file", DEFAULT_TOKEN_FILE),
             ("chat_id_file", DEFAULT_CHAT_ID_FILE),
