@@ -45,6 +45,12 @@ permissions:
     resource: "gh pr merge*"
     effect: deny
   - action: shell
+    resource: "*autopilot-local merge*"
+    effect: deny
+  - action: shell
+    resource: "*autopilot_lane.local_runner*merge*"
+    effect: deny
+  - action: shell
     resource: "gh pr create*"
     effect: deny
   - action: shell

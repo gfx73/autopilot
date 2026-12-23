@@ -3,6 +3,59 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Owner-confirmed merge command (`autopilot-local merge`)
+
+- Added `scripts/autopilot-local merge TARGET` (`LocalRunner.merge` in
+  `src/autopilot_lane/local_runner.py`) so the owner can merge a PR from
+  Telegram/chat by explicitly asking. `TARGET` accepts a PR number
+  (`16`/`#16`), PR URL, branch name (`gh pr list --head ...`, ambiguous open
+  matches fail clearly), or detached job id (job JSON PR URL/branch).
+- Safety gates: refuses when `AUTOPILOT_TASK_MODE` or `AUTOPILOT_JOB_ID` is set
+  (the runner exports `AUTOPILOT_TASK_MODE=1` to task/worktree/queue agent
+  processes and detached job children), refuses non-git repos, closed/already-
+  merged PRs, fork/cross-repository heads, and bases other than `main` unless
+  `--base` explicitly states it. Draft PRs are marked ready (`gh pr ready`) and
+  checks are awaited again; checks are polled from
+  `gh pr view --json statusCheckRollup` with configurable timeout (default
+  25 min) / interval (15 s) and `--no-wait` for a single check. Failing checks,
+  pending checks under `--no-wait`, timeouts, and `gh pr merge` failures
+  (branch protection) return clear errors.
+- Merge uses `gh pr merge <n> --merge --delete-branch` (merge commits per
+  repository/stacked-PR convention) with optional `--squash`; never `--admin`
+  or force, never bypassing checks/rules. Prints the merge commit and URL.
+  `merge` also refuses in `--dry-run` mode, validates `--base`/timeout/poll
+  values, and refuses while the runner lock is active (covering server-
+  transport task sessions whose shell env cannot inherit the child marker).
+  Merge-commit fallback parsing from `gh pr merge` output is covered when the
+  final `gh pr view` fails.
+- Agent/prompt/docs: `agents/autopilot.md` now allows the interactive
+  orchestrator to run `scripts/autopilot-local merge` only on an explicit
+  owner request for a specific PR, keeps raw `gh pr merge` denied, adds
+  `scripts/autopilot-local merge*` deny permissions to subagents, and the task
+  prompt templates + dispatch issue template explicitly forbid merge in task
+  mode. Updated `AGENTS.md`, `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`,
+  `README.md` including consumer-project `AGENTS.md` guidance for the narrow
+  interactive exception. `VERSION` bumped 0.4.0 → 0.5.0 (stacked on the
+  issue-16 stacked-task-bases branch).
+- Tests: new `MergeCommandTests` with offline fake `gh` covering target
+  resolution (number/hash/URL/branch/job id), draft→ready ordering and re-check,
+  pending→success polling, `--no-wait`/timeout/failing-check refusals, merge
+  args and success output (`--merge`/`--squash`, no `--admin`/`--force`),
+  task-mode marker refusal + runner marker export for agents/detached jobs,
+  fork/closed/merged/non-default-base refusals, non-git repo, repeat-on-merged,
+  multiple open PRs for a branch, job without PR/branch, gh merge failure, and
+  CLI non-zero/zero behavior.
+- Also hardened `create_worktree` branch naming (`_branch_exists` now also
+  checks the `refs/remotes/origin/<branch>` tracking ref) so a second worktree
+  with the same day-based branch prefix gets a suffixed name instead of failing
+  `git push` against the already-pushed remote branch; surfaced by the
+  stacked-base test in the full suite.
+- Stacking note: this branch sits on top of the issue-16 stacked-task-bases PR
+  branch (`local/issue-16-support-stacked-task-bases-in-local-runn-20261223`)
+  as instructed; parent commits are preserved.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`, full unittest
+  suite.
+
 ## 2026-12-23 — Stacked task bases (`--base`) in local runner and queue
 
 - Added `--base REF` to `worktree`, `dispatch` (local and queue routes), and

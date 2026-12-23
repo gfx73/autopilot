@@ -140,9 +140,12 @@ Permissions deny reading `.env*`, `~/.config/opencode/autopilot-opencode-key`,
 `autopilot/**`, `docs/VISION.md`, `docs/ROADMAP.md` (configurable via
 `protected_docs`/`protected_paths`); deny `git push`, `gh pr create/merge`,
 `git reset --hard`, `git clean`, `sudo`; the orchestrator may launch only its
-three subagents. These are guardrails, not a security sandbox (shell runs with
-user authority; do not put secrets in the repo). The runner enforces branch,
-push, and PR ownership independently.
+three subagents. The interactive orchestrator may run
+`scripts/autopilot-local merge ...` only on an explicit owner request (see
+below); raw `gh pr merge` stays denied and dispatched/automated runs never
+merge. These are guardrails, not a security sandbox (shell runs with user
+authority; do not put secrets in the repo). The runner enforces branch, push,
+and PR ownership independently.
 
 `scripts/autopilot-local` wraps `python3 -m autopilot_lane.local_runner --repo
 <project>` (stdlib only). Options come before the subcommand:
@@ -166,10 +169,14 @@ scripts/autopilot-local dispatch --notify compact "..."   # text blocks + final 
 scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
 scripts/autopilot-local dispatch --route queue --base 15 "..."  # stacked issue; base persisted in issue metadata
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
+scripts/autopilot-local merge 16           # owner-requested interactive merge (merge commit + delete branch)
+scripts/autopilot-local merge "#16" --no-wait       # check checks once, do not poll
+scripts/autopilot-local merge <url|branch|job-id> --squash
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
-#          --base REF (worktree/dispatch/task; default origin/main)
+#          --base REF (worktree/dispatch/task; default origin/main; merge: expected base, default main)
 #          --notify {full,compact,slim,off} (worktree/dispatch; default full)
+#          merge: --squash --no-wait --timeout-minutes N (default 25) --poll-seconds S (default 15)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
@@ -217,6 +224,7 @@ Modes:
 | `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
 | `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` (or `--base REF`); main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
 | `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`), persisting `--base REF` in issue metadata; `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
+| `merge TARGET` | — | — | owner-confirmed interactive merge of a PR (number/`#N`/URL/branch/job id); refuses task mode, forks, closed/merged PRs, non-main base unless `--base`; marks draft ready, waits for checks, merges with merge commit + `--delete-branch` (`--squash` optional) |
 | `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, phase/elapsed/last action, notify mode, session id, report path, PR/issue URL, message, logs; `--json` for raw) |
 | `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
@@ -255,6 +263,50 @@ Modes:
   ancestors of `main`; the child PR's diff against `main` then contains only
   the child's own changes and merges without conflicts. No force-push or
   `git reset --hard` is used.
+
+### Owner-confirmed merge (`merge`)
+
+The interactive orchestrator may merge a PR only when the owner explicitly
+asks to merge that specific PR in chat (for example «мержи PR #16»,
+`/merge 16`). Dispatched task/worktree/queue runs, the cloud lane, and all
+automated flows never merge: the runner exports `AUTOPILOT_TASK_MODE=1` (and
+`AUTOPILOT_JOB_ID` for detached jobs) to agent processes, and `merge` refuses
+to run when either marker is set. Raw `gh pr merge` remains permission-denied
+for agents.
+
+```bash
+scripts/autopilot-local merge TARGET [--base BRANCH] [--squash] [--no-wait]
+                                     [--timeout-minutes N] [--poll-seconds S]
+```
+
+- `TARGET` accepts a PR number (`16` or `#16`), PR URL (must match the repo
+  origin), branch name (`gh pr list --head ...`, multiple open matches fail
+  clearly), or detached job id (resolved from `.autopilot/jobs/<id>.json` PR
+  URL/branch).
+- Refusals (non-zero exit with a clear message): task-mode marker, active
+  runner lock (covers server-transport task sessions that cannot inherit the
+  child env marker), `--dry-run`, not a git repository, empty/invalid `--base`,
+  negative timeout/poll values, PR closed or already merged,
+  fork/cross-repository head (including head repository/owner mismatch), base
+  other than `main` unless `--base BRANCH` explicitly states it, failing
+  required checks, still-pending checks under `--no-wait`, check timeout, or
+  a `gh pr merge` failure (including branch protection).
+- Draft PRs are marked ready (`gh pr ready`) first so the self-hosted
+  version-bump workflow can run; checks are then awaited again.
+- Checks are read from `gh pr view --json statusCheckRollup` and polled
+  (default 25 min timeout, 15 s interval); `--no-wait` checks once. No checks
+  reported means the merge proceeds and GitHub branch protection remains the
+  final gate.
+- Merge uses `gh pr merge <n> --merge --delete-branch` by default (merge
+  commits are the repository convention, also required for stacked PRs);
+  `--squash` swaps `--merge` for `--squash`. `--admin` and force are never
+  passed and checks/rules are never bypassed. On success the merge commit and
+  PR URL are printed.
+- Consumer projects: after updating the framework, add a short note to the
+  project's own `AGENTS.md` interactive section stating that the interactive
+  agent may run `scripts/autopilot-local merge ...` only for an explicit
+  owner-requested PR merge, never in dispatched task mode/automated flows,
+  and never via raw `gh pr merge`.
 
 Isolated worktree and dispatch behaviour:
 
@@ -424,8 +476,10 @@ gate in repository settings:
    **`version-check`** as a required check (stable job name), and preferably
    enable **Require branches to be up to date before merging** (so stale
    branches must be updated; the gate itself already compares to latest main).
-3. Keep the usual review requirements; the agent lanes still open draft PRs and
-   never merge.
+3. Keep the usual review requirements; the agent lanes open draft PRs, and
+   auto/dispatched runs never merge. Only an interactive owner-requested
+   `scripts/autopilot-local merge` may merge after checks pass, and it never
+   bypasses branch protection/rules (`--admin`/force are never used).
 
 `gh pr ready <N>` marks a draft PR ready; `gh pr edit <N> --add-label
 bump:minor` adds a bump label while non-draft.

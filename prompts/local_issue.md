@@ -22,8 +22,9 @@ Requirements:
 - Run the project checks before finishing:
 {{TEST_COMMANDS}}
 - Stay on the current branch. Do NOT run `git push`, create PRs, merge, or
-  switch branches; the runner commits/pushes and opens a draft PR that closes
-  this issue.
+  switch branches; this is task mode, so never run
+  `scripts/autopilot-local merge` (it refuses task mode). The runner
+  commits/pushes and opens a draft PR that closes this issue.
 - Do NOT modify anything under `.github/workflows/`, the human-owned docs
   listed in `AGENTS.md`, the vendored framework under `autopilot/`, or files
   marked `DO NOT EDIT`. Framework improvements belong upstream as described in

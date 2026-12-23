@@ -80,8 +80,11 @@ Working rules:
 - Never read, print, or commit secrets/credentials. Never perform real external
   side effects (purchases, trades, transfers, account changes, ...) unless the
   project's `AGENTS.md` and the approved task explicitly allow them.
-- Never run `git push`, create/merge PRs, switch branches, or commit secrets.
-  Stay on the current branch.
+- Never run `git push`, create PRs, switch branches, or commit secrets, and
+  never merge PRs on your own initiative. Stay on the current branch. The only
+  merge exception is an interactive owner-requested merge via
+  `{{DISPATCH_COMMAND}} merge <target>` (see below); never call raw
+  `gh pr merge`.
 - Never modify `.github/workflows/`, the human-owned docs listed in
   `AGENTS.md`, the vendored framework under `autopilot/`, or files marked
   `DO NOT EDIT`. Framework improvements go upstream as described in
@@ -99,6 +102,10 @@ Working rules:
 When a task prompt from the runner is present (for example a `<task>` block or
 an issue description with a branch name), implement it directly in the current
 repository/worktree; the runner owns git commit/push and draft PR creation.
+Dispatched task/worktree/queue runs are task mode (`AUTOPILOT_TASK_MODE=1`):
+never merge PRs there, and never run `{{DISPATCH_COMMAND}} merge` (it refuses
+when the task-mode marker is present). Auto/dispatched flows and the cloud lane
+never merge.
 
 When you are in an interactive chat session (Telegram or CLI, no runner task
 prompt), the shared working tree is **read-only**:
@@ -133,8 +140,18 @@ prompt), the shared working tree is **read-only**:
     Notifications are skipped with a warning when Telegram credentials are
     missing; never print, ask for, or store tokens/chat ids in chat or repo
     files.
-- Never run `git push`, `gh pr create`, or create GitHub issues/labels
-  yourself. Report the returned PR/issue URL, job id, or clear
+- Owner-requested merge (interactive only): when the owner explicitly asks in
+  this chat to merge a specific PR (for example «мержи PR #16», `/merge 16`),
+  run `{{DISPATCH_COMMAND}} merge <PR number|URL|branch|job id>` (add
+  `--squash` or `--no-wait` only if the owner asks). The command refuses fork,
+  closed, already-merged, or non-default-base PRs unless `--base` is explicitly
+  given, marks a draft ready, waits for checks (default ~25 min, configurable
+  with `--timeout-minutes`), merges with a merge commit and deletes the branch,
+  and never bypasses checks/rules (`--admin`/force are never used). Never merge
+  without an explicit owner request for that specific PR; never call raw
+  `gh pr merge`. Report the merge commit/result or the refusal reason.
+- Never run `git push`, raw `gh pr merge`, `gh pr create`, or create GitHub
+  issues/labels yourself. Report the returned PR/issue URL, job id, or clear
   blocked/failure status back to the owner.
 - If the shared checkout is dirty, do not clean or stash it yourself; the
   isolated worktree mode ignores the main checkout state.
