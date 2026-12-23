@@ -1140,6 +1140,109 @@ class MergeCommandTests(LocalRunnerTestBase):
         self.assertGreaterEqual(len(view_indexes), 2)
         self.assertFalse(json.loads(self.merge_state.read_text()).get("isDraft"))
 
+    def test_draft_ready_waits_past_skipped_version_check(self) -> None:
+        skipped_draft = self.pr_json(isDraft=True, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SKIPPED"},
+        ])
+        still_skipped = self.pr_json(isDraft=False, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SKIPPED"},
+        ])
+        passed = self.pr_json(isDraft=False)
+        self.write_queue([skipped_draft, still_skipped, passed])
+        sleeps: list[float] = []
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(FAKE_MERGE_VIEW_QUEUE=str(self.view_queue)),
+            clear=False,
+        ):
+            outcome = self.make_runner().merge(
+                "16", timeout_minutes=1, poll_seconds=5, sleep=lambda s: sleeps.append(s)
+            )
+        self.assertTrue(outcome.was_draft)
+        self.assertEqual(sleeps, [5.0])
+        self.assertEqual(len([c for c in self.gh_commands() if c[:2] == ["pr", "merge"]]), 1)
+
+    def test_draft_ready_skipped_version_check_is_not_passing(self) -> None:
+        skipped = self.pr_json(isDraft=True, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SKIPPED"},
+        ])
+        with mock.patch.dict(
+            os.environ, self.merge_env(FAKE_MERGE_PR=json.dumps(skipped)), clear=False
+        ):
+            runner = self.make_runner()
+            with self.assertRaisesRegex(RunnerError, r"pending.*version-check.*--no-wait"):
+                runner.merge("16", wait=False)
+            with self.assertRaisesRegex(RunnerError, r"timed out.*version-check"):
+                runner.merge("16", timeout_minutes=0.0, poll_seconds=0, sleep=lambda _s: None)
+        self.assertFalse(any(cmd[:2] == ["pr", "merge"] for cmd in self.gh_commands()))
+
+    def test_draft_ready_empty_rollup_still_awaits_version_check(self) -> None:
+        skipped = self.pr_json(isDraft=True, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SKIPPED"},
+        ])
+        empty = self.pr_json(isDraft=False, statusCheckRollup=[])
+        self.write_queue([skipped, empty])
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(FAKE_MERGE_VIEW_QUEUE=str(self.view_queue)),
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RunnerError, r"timed out.*version-check"):
+                self.make_runner().merge(
+                    "16", timeout_minutes=0.0, poll_seconds=0, sleep=lambda _s: None
+                )
+        self.assertFalse(any(cmd[:2] == ["pr", "merge"] for cmd in self.gh_commands()))
+
+    def test_draft_ready_with_workflow_file_requires_fresh_version_check(self) -> None:
+        workflow = self.repo / ".github" / "workflows" / "version-bump.yml"
+        workflow.parent.mkdir(parents=True, exist_ok=True)
+        workflow.write_text("name: Version bump\n", encoding="utf-8")
+        draft_empty = self.pr_json(isDraft=True, statusCheckRollup=[])
+        still_empty = self.pr_json(isDraft=False, statusCheckRollup=[])
+        skipped = self.pr_json(isDraft=False, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SKIPPED"},
+        ])
+        passed = self.pr_json(isDraft=False)
+        self.write_queue([draft_empty, still_empty, skipped, passed])
+        sleeps: list[float] = []
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(FAKE_MERGE_VIEW_QUEUE=str(self.view_queue)),
+            clear=False,
+        ):
+            outcome = self.make_runner().merge(
+                "16", timeout_minutes=1, poll_seconds=5, sleep=lambda s: sleeps.append(s)
+            )
+        self.assertTrue(outcome.was_draft)
+        self.assertEqual(sleeps, [5.0, 5.0])
+        self.assertEqual(len([c for c in self.gh_commands() if c[:2] == ["pr", "merge"]]), 1)
+
+    def test_draft_ready_fresh_failing_version_check_refuses_merge(self) -> None:
+        skipped = self.pr_json(isDraft=True, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "SKIPPED"},
+        ])
+        failing = self.pr_json(isDraft=False, statusCheckRollup=[
+            {"__typename": "CheckRun", "name": "version-check",
+             "status": "COMPLETED", "conclusion": "FAILURE"},
+        ])
+        self.write_queue([skipped, failing])
+        with mock.patch.dict(
+            os.environ,
+            self.merge_env(FAKE_MERGE_VIEW_QUEUE=str(self.view_queue)),
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RunnerError, r"failed.*version-check"):
+                self.make_runner().merge(
+                    "16", timeout_minutes=1, poll_seconds=5, sleep=lambda _s: None
+                )
+        self.assertFalse(any(cmd[:2] == ["pr", "merge"] for cmd in self.gh_commands()))
+
     def test_waits_for_pending_checks_until_success(self) -> None:
         pending = self.pr_json(statusCheckRollup=[
             {"__typename": "CheckRun", "name": "version-check", "status": "IN_PROGRESS", "conclusion": None}

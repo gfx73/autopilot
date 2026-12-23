@@ -621,6 +621,43 @@ class LocalRunner:
             )
 
     @staticmethod
+    def _rollup_entries(rollup: Any) -> list[dict[str, Any]]:
+        if not isinstance(rollup, list):
+            return []
+        return [entry for entry in rollup if isinstance(entry, dict)]
+
+    @classmethod
+    def _has_skipped_version_check(cls, rollup: Any) -> bool:
+        for entry in cls._rollup_entries(rollup):
+            name = str(entry.get("name") or entry.get("context") or "")
+            if name != "version-check":
+                continue
+            if "status" in entry or "conclusion" in entry:
+                if str(entry.get("conclusion") or "").upper() == "SKIPPED":
+                    return True
+            elif str(entry.get("state") or "").upper() == "SKIPPED":
+                return True
+        return False
+
+    @classmethod
+    def _version_check_resolved(cls, rollup: Any) -> bool:
+        """A non-skipped completed success from the post-draft workflow run."""
+        for entry in cls._rollup_entries(rollup):
+            name = str(entry.get("name") or entry.get("context") or "")
+            if name != "version-check":
+                continue
+            if "status" in entry or "conclusion" in entry:
+                status = str(entry.get("status") or "").upper()
+                conclusion = str(entry.get("conclusion") or "").upper()
+                if conclusion in {"SUCCESS", "NEUTRAL"} and (
+                    not status or status == "COMPLETED"
+                ):
+                    return True
+            elif str(entry.get("state") or "").upper() == "SUCCESS":
+                return True
+        return False
+
+    @staticmethod
     def _classify_checks(rollup: Any) -> tuple[list[str], list[str], list[str]]:
         pending: list[str] = []
         failing: list[str] = []
@@ -670,11 +707,23 @@ class LocalRunner:
         timeout_minutes: float,
         poll_seconds: float,
         sleep: Any,
+        require_version_check: bool = False,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.0, float(timeout_minutes)) * 60.0
+        # A draft PR's version-check job is skipped (SKIPPED counts as passing
+        # for branch protection). After marking ready, do not treat that stale
+        # skipped entry as the merge gate: wait for a fresh non-skipped
+        # version-check result (or a real failure) before merging.
+        awaiting_version_check = require_version_check
         while True:
             pr = self._view_merge_pr(number)
-            pending, failing, passing = self._classify_checks(pr.get("statusCheckRollup"))
+            rollup = pr.get("statusCheckRollup")
+            pending, failing, passing = self._classify_checks(rollup)
+            if awaiting_version_check and not failing:
+                if self._version_check_resolved(rollup):
+                    awaiting_version_check = False
+                elif "version-check" not in pending:
+                    pending.append("version-check")
             if failing:
                 raise RunnerError(
                     f"required checks failed for PR #{number}: {', '.join(failing)}"
@@ -762,6 +811,14 @@ class LocalRunner:
         branch = pr.get("headRefName")
         branch_name = str(branch).strip() if isinstance(branch, str) and branch.strip() else None
         was_draft = bool(pr.get("isDraft"))
+        # Self-hosted repos gate merges with the version-check job. When that
+        # workflow exists (or a skipped version-check is already in the
+        # rollup), require a fresh non-skipped result after marking ready.
+        version_check_workflow = self.repo / ".github" / "workflows" / "version-bump.yml"
+        require_version_check = (
+            version_check_workflow.is_file()
+            or self._has_skipped_version_check(pr.get("statusCheckRollup"))
+        )
         if was_draft:
             self._info(f"PR #{number} is a draft; marking it ready for review")
             self._gh("pr", "ready", str(number))
@@ -775,6 +832,7 @@ class LocalRunner:
             timeout_minutes=timeout_minutes,
             poll_seconds=poll_seconds,
             sleep=sleep or time.sleep,
+            require_version_check=require_version_check,
         )
         merge_mode_flag = "--squash" if squash else "--merge"
         proc = self._gh(

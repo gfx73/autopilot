@@ -128,13 +128,20 @@ it):
   while draft takes effect when the PR becomes ready. Manual `VERSION` edits in
   a PR are respected when above `main` (and must be valid/above main or the job
   fails clearly); do not hand-bump `VERSION` in self-hosted task prompts — the
-  workflow defaults to `patch` (add a `bump:*` label for minor/major).
+  workflow defaults to `patch` (add a `bump:*` label for minor/major). The
+  owner can also trigger the same logic manually via `workflow_dispatch` with a
+  required `pr_number` input; it validates that the PR is open,
+  same-repository, and targets `main`, reuses the same plan/check/commit/push
+  logic (idempotent no-op when no bump is needed), and reports `version-check`
+  on a pushed bump commit through the Checks API.
 - Merge is gated by the `version-check` job / required status check: PR head
   `VERSION` must be valid `X.Y.Z` semver and strictly greater than the latest
   `origin/main` `VERSION` (compared to latest `main`, not a stale PR base).
-  It runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/`unlabeled`/
-  `synchronize` events (not `edited`).
-  Enable `version-check` as a required status check on `main` in branch
+  It runs on non-draft PR `opened`/`reopened`/`ready_for_review`/`labeled`/
+  `unlabeled`/`synchronize` events (not `edited`) and is skipped while the PR
+  is a draft, so draft PR creation shows the gate as skipped instead of
+  failing before the bump. Enable `version-check` as a required status check
+  on `main` in branch
   protection/ruleset, preferably with "Require branches to be up to date";
   GitHub Actions cannot block merge by itself.
 - Fork PRs skip auto-bump (no write token/secrets on fork PR events) and must
