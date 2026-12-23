@@ -117,7 +117,11 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   never merge on their own initiative, never push to `main`, never force-push.
   The only exception is an interactive owner-requested merge in the local lane
   via `scripts/autopilot-local merge <target>` (never in dispatched task mode,
-  automation, or the cloud lane); raw `gh pr merge` remains forbidden.
+  automation, or the cloud lane); raw `gh pr merge` remains forbidden. In
+  Telegram the bot fork's native `/merge <target>` command (inline
+  confirmation) invokes the same runner command; natural-language merge
+  requests reach the interactive agent, which runs it only on the owner's
+  explicit request for that PR.
 - Labels: `proposal` → `approved` → in progress → done; `local`, `local-wip`
   (local lane), `research`, `needs-human` (blocked on owner),
   `autopilot-upstream` (consumer projects' framework proposals), cloud
@@ -156,8 +160,30 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   checks/rules. Consumer projects should mention this narrow owner-requested
   merge exception in their own `AGENTS.md` interactive section after updating
   the framework (their project files are project-owned).
+- Interactive chat vs task mode: when an interactive chat session (Telegram or
+  CLI, no runner task prompt) runs in the shared checkout, that checkout is
+  **read-only** — answer/discuss only, do not edit/create branches/commit/push
+  or create issues/labels/PRs there. Formal tasks are dispatched through the
+  runner: `scripts/autopilot-local dispatch "<instructions>"` (default local
+  isolated worktree; `--detach` background job; `--route queue`/`cloud` for
+  GitHub issue routing; `--base REF` stacked base; `--notify
+  full|compact|slim|off` bot preset; default intent prefix `/ship`, which the
+  Telegram bot fork registers and forwards to the interactive agent).
+- Telegram architecture: one TypeScript bot fork
+  (`gfx73/opencode-telegram-bot`, pinned by `telegram.bot_repo`/`telegram.bot_ref`,
+  default `v0.31.0-autopilot.1`) owns all Telegram transport, streaming,
+  credentials and commands (`/status`, `/jobs`, `/job`, `/merge`, `/ship`,
+  `/settings` plus upstream commands). The Python runner never talks to
+  Telegram or reads `TELEGRAM_*`/token files; it only writes the durable
+  sanitized **job journal** under `.autopilot/jobs/` (`docs/JOB_JOURNAL.md`)
+  with notify presets `full`/`compact`/`slim`/`off`. Telegram allows a single
+  `getUpdates` consumer: stop any legacy npm bot/launchd agent before running
+  `scripts/setup-telegram-bot.sh` (see setup/migration/rollback in
+  `docs/AUTOPILOT.md`).
 - Never commit secrets or tokens; never print secret file contents. Local
-  secrets live in private files under `~/.config/opencode/`.
+  secrets live in private files under `~/.config/opencode/`; the setup script
+  writes the Telegram token/chat id only into the bot app-home `.env` (mode
+  600), never into the repository or runner state.
 
 ## Cloud lane rules
 

@@ -3,6 +3,49 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Task M5: final Telegram-bot consolidation cleanup, docs, prompts, consumer migration
+
+- Audited framework docs/prompts/AGENTS/README/config example for stale
+  Python-Telegram or single-bot claims and updated them to the final
+  architecture: Python runner = git/worktree/PR/queue + durable job journal
+  only (no Telegram transport/credentials); TypeScript fork
+  `gfx73/opencode-telegram-bot` = all Telegram transport/streaming/credentials
+  and commands (`/status`, `/jobs`, `/job`, owner-confirmed `/merge`, `/ship`,
+  `/settings`) with journal delivery modes `full`/`compact`/`slim`/`off`; pins
+  `telegram.bot_repo`/`bot_ref` default `gfx73/opencode-telegram-bot` /
+  `v0.31.0-autopilot.1`; legacy `token_file`/`chat_id_file` tolerated/unused.
+  Recorded fork M1–M3b (PRs #2–#5, contract fixtures PR #3, release
+  `v0.31.0-autopilot.1` with tarball+sha256), framework M2 (PRs #32/#33), M4
+  (PR #34), and the completed owner cutover (legacy npm bot stopped, fork
+  installed at `~/.local/share/autopilot/opencode-telegram-bot`, app-home
+  `.env` merged, launchd label `com.autopilot.framework.telegram-bot` running).
+- `docs/AUTOPILOT.md`: removed stale "fork tag/M1/M3 pending" status, updated
+  merge/setup/migration/rollback sections, added `~/Library/LaunchAgents`
+  fallback caveat (root-owned/unwritable dir → `~/.config/autopilot/launchd`
+  does not auto-load after reboot until fixed with `sudo chown` + reinstall),
+  and expanded the **Consumer migration runbook (M4/M5)**: update/sync/check,
+  fork pin config (legacy keys ignored), stop legacy single-polling bot first,
+  `scripts/setup-telegram-bot.sh` pin/build/`.env` merge/launchd
+  `KeepAlive`/`RunAtLoad`, verify `/status`, `/jobs`, `/job <id>`, `/merge
+  <target>`, `/settings`, `/ship`, and rollback; noted active consumer
+  `gfx73/game-trader` still needs a consumer update PR for M4/M5 templates.
+- `docs/FRAMEWORK.md`: added fork repo row, final architecture paragraph,
+  config-example/legacy-key notes, template-variable clarification
+  (`TELEGRAM_*` are rendered template vars, not runner credentials), updated
+  runner integration notes. `docs/JOB_JOURNAL.md`: linked fork
+  repo, marked M0–M5 complete and recorded cutover. `README.md`: removed
+  "pending owner action" claim, documented fork release/setup/runbook.
+  `AGENTS.md`, `agents/autopilot.md`, `prompts/*.md`: documented single
+  TS-bot architecture, `/ship` forwarding, native `/merge` vs CLI merge,
+  read-only interactive checkout/dispatch via runner, notify presets, and
+  `{{DISPATCH_COMMAND}}` merge wording. `autopilot.config.json`: full
+  `telegram.*` example keys. `docs/HYPOTHESES.md`: H-006 validation note.
+- Checks: `scripts/autopilot sync`, `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v`. No
+  `.github/workflows/`, `docs/VISION.md`, `docs/ROADMAP.md`, or fork-repo
+  changes. `VERSION` not hand-edited (recommend `bump:minor` on the PR for
+  the breaking Python Telegram-layer removal / M4 M5 feature set).
+
 ## 2026-12-23 — Issue #30 M4: setup/launchd pin for the Telegram bot fork
 
 - Rewrote `templates/scripts/setup-telegram-bot.sh` per research §4.7:
