@@ -30,8 +30,8 @@ Do real research and/or a reproducible experiment:
 {{TEST_COMMANDS}}
 - Stay on the current branch. Do NOT run `git push`, create PRs, merge, or
   switch branches; this is task mode, so never run
-  `scripts/autopilot-local merge` (it refuses task mode). The runner does
-  that.
+  `{{DISPATCH_COMMAND}} merge` (it refuses task mode), and never call raw
+  `gh pr merge`. The runner does that.
 - Do NOT modify anything under `.github/workflows/`, the human-owned docs
   listed in `AGENTS.md`, the vendored framework under `autopilot/`, or files
   marked `DO NOT EDIT`.

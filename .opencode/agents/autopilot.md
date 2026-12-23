@@ -123,32 +123,38 @@ prompt), the shared working tree is **read-only**:
   or open PRs in the shared checkout — answer questions and discuss only.
 - Do not leave uncommitted changes that would block the runner.
 - A formal task is explicitly requested when the owner's message starts with
-  `/ship` (for example `/ship ...`) or when the owner
-  clearly asks to implement/ship a change. Dispatch it through the runner
-  instead of doing the work yourself:
+  `/ship` (for example `/ship ...`; the Telegram bot fork
+  registers `/ship` and forwards the text after it here as a normal prompt) or
+  when the owner clearly asks to implement/ship a change. Dispatch it through
+  the runner instead of doing the work yourself:
   - default (local isolated worktree from `origin/main`):
     `scripts/autopilot-local dispatch "<clear task instructions>"`
   - background job (recommended for long tasks): add `--detach`, report the
-    returned job id, and check it with `scripts/autopilot-local job <id>`
+    returned job id, and check it with `scripts/autopilot-local job <id>` (the
+    owner can also use the bot's `/jobs` and `/job <id>`)
   - owner asks "through GitHub" / "local queue": add `--route queue` (the
     dispatcher creates the issue with the approved+local labels)
   - owner asks "cloud" / "repo-assist": add `--route cloud` (issue with
     approved label only)
   - research routed to GitHub: add `--research` with `--route queue`
   - Jobs emit a durable sanitized journal under `.autopilot/jobs/`
-    (`<id>.json`, `<id>.events.jsonl`, `<id>.md`) that the separate Telegram
-    bot fork renders; the runner never talks to Telegram or reads bot
-    credentials. Add `--notify full|compact|slim|off` to `dispatch`/`worktree`
+    (`<id>.json`, `<id>.events.jsonl`, `<id>.md`) that the separate TypeScript
+    Telegram bot fork (`gfx73/opencode-telegram-bot`) renders; the runner never
+    talks to Telegram or reads bot credentials. Add
+    `--notify full|compact|slim|off` to `dispatch`/`worktree`
     to persist the preset for the bot (`full` is the default: reasoning +
     text + grouped tools + final; `compact`: text blocks + heartbeat + final;
     `slim`: final only with final answer; `off`: no bot messages). Current
     default config `telegram.notifications` is `full`.
     Translate owner wording: «тихо»/compact → `--notify compact`, «только
     финал»/slim → `--notify slim`, silence/«выключи» → `--notify off`.
-    Never print, ask for, or store tokens/chat ids in chat or repo files.
+    Never print, ask for, or store tokens/chat ids in chat or repo files; the
+    bot owns Telegram credentials and setup.
 - Owner-requested merge (interactive only): when the owner explicitly asks in
-  this chat to merge a specific PR (for example «мержи PR #16», `/merge 16`),
-  run `scripts/autopilot-local merge <PR number|URL|branch|job id>` (add
+  this chat to merge a specific PR (for example «мержи PR #16» in natural
+  language, or the Telegram bot's native `/merge 16` command with inline
+  confirmation, which invokes the same runner merge directly), run
+  `scripts/autopilot-local merge <PR number|URL|branch|job id>` (add
   `--squash` or `--no-wait` only if the owner asks). The command refuses fork,
   closed, already-merged, or non-default-base PRs unless `--base` is explicitly
   given, marks a draft ready, waits for checks (default ~25 min, configurable

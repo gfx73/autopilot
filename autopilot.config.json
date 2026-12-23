@@ -30,9 +30,18 @@
     "auto_issue": true
   },
   "telegram": {
+    "projects_root": "~/opencode",
+    "locale": "ru",
+    "task_limit": 10,
+    "scheduled_timeout_minutes": 180,
     "notifications": "full",
+    "heartbeat_seconds": 45.0,
     "bot_repo": "gfx73/opencode-telegram-bot",
-    "bot_ref": "v0.31.0-autopilot.1"
+    "bot_ref": "v0.31.0-autopilot.1",
+    "job_catchup_minutes": 60,
+    "merge_confirmation": true,
+    "merge_timeout_minutes": 25,
+    "merge_poll_seconds": 15
   },
   "docs": {
     "read": [

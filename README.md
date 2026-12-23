@@ -52,6 +52,12 @@ VERSION                    framework version (pinned in consumers' lock file)
 autopilot.config.json      this repository's own config (self-hosted)
 ```
 
+The TypeScript Telegram bot fork lives in the separate public repository
+[`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
+(MIT fork of `grinev/opencode-telegram-bot`, pinned release
+`v0.31.0-autopilot.1`); it is not vendored into projects. It owns all Telegram
+transport/streaming/credentials/commands and renders the runner's job journal.
+
 The framework repository is **self-hosted**: the root files
 `.github/workflows/{repo-assist.md,repo-assist.lock.yml,shared/opencode.md,version-bump.yml}`,
 `.github/aw/actions-lock.json`, `.opencode/agents/*.md`, `scripts/*`,
@@ -156,19 +162,27 @@ Local worktree/dispatch jobs no longer talk to Telegram or read bot
 credentials. They write a durable sanitized job journal under
 `.autopilot/jobs/` (`<id>.json` state, `<id>.events.jsonl` schema-1 events with
 monotonic `seq`, one `final` event, child/subagent events, and `<id>.md`
-report) for the separate TypeScript Telegram bot fork to render; notification
+report) for the separate TypeScript Telegram bot fork
+[`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
+(release `v0.31.0-autopilot.1`, tarball + sha256) to render; notification
 presets `full`/`compact`/`slim`/`off` are persisted per job (`--notify`,
-`telegram.notifications`, default `full`). OpenCode v2 server endpoint and
-password come from the registered service file or `AUTOPILOT_OPENCODE_*`/
-`opencode.*` overrides (CLI fallback documented; secrets are redacted and
-never printed). See [`docs/JOB_JOURNAL.md`](docs/JOB_JOURNAL.md) for the
-contract and [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#job-journal-bot-delivery-contract)
-for runner behaviour. The bot fork repository creation and M1/M3 fork modules
-are still pending owner action (see `docs/JOB_JOURNAL.md`); the framework
-setup/launchd templates already install the pinned fork wrapper
-(`telegram.bot_repo`/`telegram.bot_ref`, default
-`gfx73/opencode-telegram-bot@v0.31.0-autopilot.1`) — see the setup, migration,
-and rollback runbook in `docs/AUTOPILOT.md`.
+`telegram.notifications`, default `full`). The fork owns all Telegram transport,
+streaming, credentials, and commands (`/status`, `/jobs`, `/job`, owner-confirmed
+`/merge`, `/ship`, `/settings`, plus upstream commands). OpenCode v2 server
+endpoint and password come from the registered service file or
+`AUTOPILOT_OPENCODE_*`/`opencode.*` overrides (CLI fallback documented; secrets
+are redacted and never printed). See [`docs/JOB_JOURNAL.md`](docs/JOB_JOURNAL.md)
+for the contract and [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-control-optional)
+for runner behaviour. `scripts/setup-telegram-bot.sh` installs/builds the
+pinned fork (`telegram.bot_repo`/`telegram.bot_ref`, defaults
+`gfx73/opencode-telegram-bot`/`v0.31.0-autopilot.1`) under
+`~/.local/share/autopilot/opencode-telegram-bot`, merges the bot app-home
+`.env`, and `scripts/install-launchd.sh bot` points launchd at its wrapper
+(`KeepAlive`/`RunAtLoad`); see the setup, migration, consumer, and rollback
+runbook in `docs/AUTOPILOT.md#telegram-control-optional`. Consumer projects pick
+up the M4/M5 templates through `scripts/autopilot update` +
+`scripts/autopilot check` and a setup re-run; the active consumer
+`gfx73/game-trader` still needs such a consumer update PR.
 
 ```bash
 scripts/autopilot sync

@@ -39,6 +39,7 @@ shared across projects without one-off copies drifting apart.
 | `gfx73/autopilot` | canonical upstream; also self-hosted (runs its own generated files) | repo root: `workflows/`, `agents/`, `prompts/`, `templates/`, `src/autopilot_lane/`, `tests/` |
 | consumer project (e.g. `gfx73/game-trader`) | project overlay + generated files + pinned vendored snapshot | `autopilot/` (snapshot of the upstream repo) |
 | `gfx73/autopilot-lab` | public testbed/demo; migrated consumer with its own overlay + pinned vendored snapshot | `autopilot/` (snapshot of the upstream repo) |
+| `gfx73/opencode-telegram-bot` | separate TypeScript fork of `grinev/opencode-telegram-bot`; all Telegram transport, streaming, credentials and commands; not vendored into projects | release tags (default pin `v0.31.0-autopilot.1`), installed under `~/.local/share/autopilot/opencode-telegram-bot` |
 
 ## Consumer layout
 
@@ -136,12 +137,12 @@ defaults live in `src/autopilot_lane/config.py`.
   "telegram": {
     "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
     "scheduled_timeout_minutes": 180,
-    "notifications": "full",           // bot preset: full | compact | slim | off
+    "notifications": "full",           // default bot job notify: full | compact | slim | off
     "heartbeat_seconds": 45,           // bot compact heartbeat threshold
-    "bot_repo": "gfx73/opencode-telegram-bot",       // pinned fork (M0/M4)
-    "bot_ref": "v0.31.0-autopilot.1",                // fork tag/commit pin
+    "bot_repo": "gfx73/opencode-telegram-bot",       // pinned TS bot fork
+    "bot_ref": "v0.31.0-autopilot.1",                // fork release tag/commit pin
     "job_catchup_minutes": 60,         // bot final-only catch-up window (0 off)
-    "merge_confirmation": true,       // bot /merge inline confirm button
+    "merge_confirmation": true,        // bot /merge inline confirm button
     "merge_timeout_minutes": 25,       // bot /merge runner timeout
     "merge_poll_seconds": 15           // bot /merge check poll interval
   },
@@ -176,6 +177,11 @@ defaults live in `src/autopilot_lane/config.py`.
 ```
 
 `autopilot/**` is always added to the edit-deny list of generated agents.
+Legacy `telegram.token_file`/`chat_id_file` keys from older consumer configs
+are tolerated and ignored: the Python runner never reads Telegram credentials;
+the setup script reads the fixed private files `~/.config/opencode/telegram-bot-token`
+and `telegram-user-id` (or `TELEGRAM_BOT_TOKEN`/`TELEGRAM_ALLOWED_USER_ID` env)
+and writes them only into the bot app-home `.env` (mode 600).
 
 ### Template variables
 
@@ -199,6 +205,11 @@ the config, framework version, and layout:
 | `DISPATCH_COMMAND`, `DISPATCH_INTENT_PREFIX`, `DISPATCH_DEFAULT_ROUTE`, `DISPATCH_WORKTREE_ROOT`, `DISPATCH_AUTO_ISSUE` | `dispatch.*` |
 | `TELEGRAM_PROJECTS_ROOT`, `TELEGRAM_LOCALE`, `TELEGRAM_TASK_LIMIT`, `TELEGRAM_SCHEDULED_TIMEOUT_MINUTES`, `TELEGRAM_NOTIFICATIONS` | `telegram.*` |
 | `TELEGRAM_BOT_REPO`, `TELEGRAM_BOT_REF`, `TELEGRAM_HEARTBEAT_SECONDS`, `TELEGRAM_JOB_CATCHUP_MINUTES`, `TELEGRAM_MERGE_CONFIRMATION`, `TELEGRAM_MERGE_TIMEOUT_MINUTES`, `TELEGRAM_MERGE_POLL_SECONDS` | `telegram.*` (fork pin/bot job/merge settings) |
+
+`TELEGRAM_*` above are **template variable names** rendered into the setup
+script/plist (e.g. `AUTOPILOT_*` `.env` lines and fork pin); they are not
+Telegram credential env vars read by the runner. The runner only reads
+`AUTOPILOT_*`/OpenCode server overrides and never reads bot credentials.
 
 Unknown `{{UPPER_CASE}}` placeholders are a hard error. Lowercase placeholders
 (`{{repo}}`, `{{branch}}`, `{{date}}`, `{{issue_number}}`, `{{issue_title}}`,
@@ -375,8 +386,10 @@ fresh-process sync automatically.
   end`/`error`/one `final`) and `<id>.md` report (phase timeline, tools,
   subagents, tests/checks, changed files, result). Notification presets
   `full`/`compact`/`slim`/`off` are persisted in job JSON and rendered by the
-  separate TypeScript bot fork (M1/M3; see `docs/JOB_JOURNAL.md` for the
-  contract, rendering rules and remaining fork milestones). The translator
+  separate TypeScript bot fork `gfx73/opencode-telegram-bot` (released tag
+  `v0.31.0-autopilot.1` with tarball + sha256; fork PRs #2–#5 cover M0–M3b:
+  job monitor/renderer/modes, `/jobs`, `/job`, owner-confirmed native
+  `/merge`, `/ship`, `/settings`, contract fixtures). The translator
   tracks child sessions/subagents (`session.created.parentID`, task tool
   `metadata.sessionID`, nested root/parent/depth) and emits labeled child
   events plus `subagent_start`/`subagent_end`; child failures never finish the
@@ -384,6 +397,21 @@ fresh-process sync automatically.
   and capped; tool lines are compact safe metadata only; the runner has no
   Bot API/credential/HTML/throttle code and ignores legacy
   `telegram.token_file`/`chat_id_file` config keys.
+- Final Telegram architecture: Python runner = git/worktree/PR/queue/merge
+  orchestration + durable job journal only (no Telegram transport or
+  credentials); TypeScript fork = all Telegram transport, streaming,
+  formatting, credentials and commands (`/status`, `/jobs`, `/job`,
+  owner-confirmed `/merge` with inline confirmation, `/ship`, `/settings`
+  plus upstream commands),
+  journal delivery modes `full`/`compact`/`slim`/`off`, and job-session
+  suppression. Framework pins `telegram.bot_repo`/`telegram.bot_ref` (defaults
+  `gfx73/opencode-telegram-bot` / `v0.31.0-autopilot.1`); M4
+  `scripts/setup-telegram-bot.sh` installs/builds the pinned ref into
+  `~/.local/share/autopilot/opencode-telegram-bot` with wrapper/`.installed-ref`/
+  `.prev`, merges app-home `.env` (`AUTOPILOT_*` keys) preserving state, and
+  `scripts/install-launchd.sh bot` points the `<label_prefix>.telegram-bot`
+  plist at the wrapper (`KeepAlive`/`RunAtLoad`). Setup, migration, consumer
+  runbook, and rollback live in `docs/AUTOPILOT.md` (`Telegram control`).
 - `merge TARGET` is the owner-confirmed interactive merge path (never used by
   automated/dispatched runs). `TARGET` is a PR number (`16`/`#16`), PR URL,
   branch name, or detached job id (resolved from `.autopilot/jobs/<id>.json`).
@@ -407,7 +435,10 @@ fresh-process sync automatically.
   interactive section after updating the framework: the interactive agent may
   run `scripts/autopilot-local merge ...` only when the owner explicitly asks
   to merge that specific PR; never in dispatched/automated/task modes, never
-  raw `gh pr merge`.
+  raw `gh pr merge`. In Telegram the bot fork's native `/merge <target>`
+  command (inline confirmation) invokes the same runner merge. Consumer
+  migration steps (update/sync/check, fork pin, stop legacy single-poller bot,
+  setup/launchd, verification, rollback) are in `docs/AUTOPILOT.md`.
 - `scripts/autopilot-local` at the project root resolves the vendored
   `autopilot/src` (or `src/` in the framework repo) and forwards all arguments.
 

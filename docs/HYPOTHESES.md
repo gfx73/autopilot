@@ -169,8 +169,7 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   MIT/attribution preserved, pinned tag/install wrapper, app home kept for
   settings state) and the file job journal contract; Python keeps
   runner/OpenCode control but loses all Bot API/credential/formatting code.
-  Implementation plan and milestones are in the report; fork creation awaits
-  owner approval.
+  Implementation plan and milestones are in the report.
 - **Implementation note (2026-12-23, issue #30):** M2 implemented in this
   framework repo — `src/autopilot_lane/job_events.py` (schema-1 sanitized
   journal writer + safe formatting/parser), runner journal/final emission with
@@ -178,11 +177,22 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   permission auto-approval in `opencode_server.py`, removal of
   `notifications.py`/Bot API/credentials/HTML/throttle/notifier code, config
   cleanup + fork pin/merge variables, tests (`tests/test_job_events.py`,
-  updated `tests/test_opencode_server.py`). Contract and remaining fork-side
-  milestones (M0 fork repo creation/CI/tag, M1 `src/autopilot/*` modules/tests,
-  M3 commands, M4 setup/launchd pin) are documented in
-  [`docs/JOB_JOURNAL.md`](JOB_JOURNAL.md); the fork repo could not be created
-  or pushed from task mode.
+  updated `tests/test_opencode_server.py`).
+- **Validation note (2026-12-23, M0–M5 complete):** fork
+  `gfx73/opencode-telegram-bot` was created from upstream `v0.31.0`; M1–M3b
+  (journal monitor/renderer/modes, V1 contract fixtures in PR #3, `/jobs`,
+  `/job`, owner-confirmed native `/merge`, `/ship`, `/settings`, i18n/tests)
+  shipped in fork PRs #2–#5. Release tag `v0.31.0-autopilot.1` is published
+  with a source/built tarball + sha256. Framework M2 (PRs #32/#33) removed
+  Python Telegram delivery and added the journal emitter; M4 (PR #34) added
+  the setup/launchd pin, discovery, and migration runbook; M5 (this change)
+  finished docs/prompts/AGENTS/README cleanup and the consumer migration
+  guidance. Owner cutover completed on the Mac: legacy npm bot stopped, fork
+  installed at `~/.local/share/autopilot/opencode-telegram-bot`, app-home
+  `.env` merged with `AUTOPILOT_*` keys, launchd label
+  `com.autopilot.framework.telegram-bot` running. The job-journal contract is
+  verified end-to-end across the Python fixtures/tests and the fork's suites
+  and commands; no fork-side milestones remain open.
 
 ### H-007 — GitHub auto-delete head branches plus conservative cleanup removes merged branches safely
 - **Status:** validated
