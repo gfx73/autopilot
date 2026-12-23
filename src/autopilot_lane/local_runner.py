@@ -1872,7 +1872,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--notify",
         choices=list(NOTIFY_MODES),
         default=None,
-        help="Telegram progress notifications: off, quiet, progress (default), or verbose",
+        help="Telegram progress notifications: off, quiet, progress (default), verbose, or messages",
     )
     worktree.add_argument("--job-id", default=None, help=argparse.SUPPRESS)
     dispatch = sub.add_parser("dispatch", help="route a formal task (local isolated worktree or GitHub issue)")
@@ -1890,7 +1890,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--notify",
         choices=list(NOTIFY_MODES),
         default=None,
-        help="Telegram progress notifications: off, quiet, progress (default), or verbose",
+        help="Telegram progress notifications: off, quiet, progress (default), verbose, or messages",
     )
     job = sub.add_parser("job", help="show status of a detached background job")
     job.add_argument("job_id")

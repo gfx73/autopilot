@@ -1,11 +1,13 @@
 """Telegram progress notifications and safe progress formatting (stdlib only).
 
-The local runner calls :class:`JobNotifier` to keep one editable Telegram
-message per dispatched job: an initial status, throttled phase/heartbeat
-updates while the agent works, and a final result with the PR URL or a concise
-failure summary.  Messages are sanitized and truncated before they are sent;
-tokens and chat IDs are resolved from the environment or private local files
-and are never printed or stored in job state.
+The local runner calls :class:`JobNotifier` to keep Telegram progress in sync
+with a dispatched job: ``quiet``/``progress``/``verbose`` edit one message per
+job (initial status, throttled phase/heartbeat updates while the agent works,
+and a final result with the PR URL or a concise failure summary), while
+``messages`` sends every update as a new Telegram message (never edits).
+Messages are sanitized and truncated before they are sent; tokens and chat IDs
+are resolved from the environment or private local files and are never printed
+or stored in job state.
 
 OpenCode's ``run --format json`` stream is parsed by
 :class:`AgentOutputParser` into safe high-level actions (tool names and, where
@@ -25,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-NOTIFY_MODES = ("off", "quiet", "progress", "verbose")
+NOTIFY_MODES = ("off", "quiet", "progress", "verbose", "messages")
 DEFAULT_NOTIFY_MODE = "progress"
 DEFAULT_HEARTBEAT_SECONDS = 45.0
 DEFAULT_VERBOSE_UPDATE_SECONDS = 10.0
@@ -68,7 +70,7 @@ class NotifyConfigError(ValueError):
 
 
 def normalize_notify_mode(value: Any, default: str = DEFAULT_NOTIFY_MODE) -> str:
-    """Return a validated notification mode (off/quiet/progress/verbose)."""
+    """Return a validated notification mode (off/quiet/progress/verbose/messages)."""
 
     if value is None or (isinstance(value, str) and not value.strip()):
         return default
@@ -562,7 +564,7 @@ class AgentOutputParser:
 
 
 class JobNotifier:
-    """Manage one editable Telegram status message for a job (or one-shot)."""
+    """Send Telegram progress per configured mode (edits, or new messages)."""
 
     def __init__(
         self,
@@ -640,7 +642,11 @@ class JobNotifier:
         if not self.enabled:
             return False
         text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
-        if not text or text == self._last_sent_text:
+        if not text:
+            return False
+        if self.mode == "messages":
+            return self._send_new_message(text, now)
+        if text == self._last_sent_text:
             return False
         self._last_attempt_at = now
         if self.message_id is None:
@@ -665,6 +671,29 @@ class JobNotifier:
         if not edited:
             self._warn_safe("telegram edit failed")
             return False
+        self._last_sent_text = text
+        self._last_sent_phase = self.state.phase
+        self._last_sent_action = self.state.last_action
+        return True
+
+    def _send_new_message(self, text: str, now: float) -> bool:
+        """Send *text* as a brand-new Telegram message (never edits).
+
+        Used by ``messages`` mode so every update is a separate message.
+        ``message_id`` tracks the most recently sent message id for
+        diagnostics; it is never reused for ``edit_message`` here.
+        """
+
+        self._last_attempt_at = now
+        try:
+            message_id = self.transport.send_message(text)
+        except Exception as exc:
+            self._warn_safe(f"telegram send failed: {type(exc).__name__}")
+            return False
+        if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+            self._warn_safe("telegram send failed")
+            return False
+        self.message_id = message_id
         self._last_sent_text = text
         self._last_sent_phase = self.state.phase
         self._last_sent_action = self.state.last_action
@@ -728,7 +757,7 @@ class JobNotifier:
             not self.enabled
             or self.state.finished
             or self._started_at is None
-            or self.mode not in ("progress", "verbose")
+            or self.mode not in ("progress", "verbose", "messages")
         ):
             return False
         self._sync_elapsed(now_value)
@@ -737,7 +766,10 @@ class JobNotifier:
             if self._last_attempt_at is None
             else now_value - self._last_attempt_at
         )
-        action_changed = self.mode == "verbose" and self.state.last_action != self._last_sent_action
+        action_changed = (
+            self.mode in ("verbose", "messages")
+            and self.state.last_action != self._last_sent_action
+        )
         if action_changed and since >= self.verbose_update_seconds:
             return self._upsert(self.render(), now_value)
         if since >= self.heartbeat_seconds:

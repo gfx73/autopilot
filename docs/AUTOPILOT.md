@@ -155,6 +155,7 @@ scripts/autopilot-local worktree "Implement ..."   # isolated worktree from orig
 scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
 scripts/autopilot-local worktree --detach "..."    # background job, prints job id
 scripts/autopilot-local worktree --notify quiet "..."  # Telegram progress mode
+scripts/autopilot-local worktree --notify messages "..."  # new Telegram message per update
 scripts/autopilot-local job <job-id>               # show job status/phase/progress/result
 scripts/autopilot-local dispatch "..."             # default local worktree route
 scripts/autopilot-local dispatch --notify verbose "..."  # detailed step/tool updates
@@ -162,7 +163,7 @@ scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: appr
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
-#          --notify {off,quiet,progress,verbose} (worktree/dispatch)
+#          --notify {off,quiet,progress,verbose,messages} (worktree/dispatch)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
@@ -219,7 +220,7 @@ Isolated worktree and dispatch behaviour:
   `scripts/autopilot-local job <id>` (or `--json`) to get `status`, `phase`,
   `elapsed_seconds`, `last_action`, `notify`, `url`, `message`, `log`,
   `run_log`, `events_file`; no Telegram token is exposed to repo scripts.
-- `--notify {off,quiet,progress,verbose}` on `worktree`/`dispatch` selects
+- `--notify {off,quiet,progress,verbose,messages}` on `worktree`/`dispatch` selects
   Telegram progress notifications for that job (persisted as `notify` in job
   state; default `telegram.notifications`, default `progress`). See
   [Telegram progress notifications](#telegram-progress-notifications).
@@ -347,10 +348,12 @@ Telegram-first dispatch (no manual GitHub issues/labels):
 ### Telegram progress notifications
 
 Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) can
-keep one editable Telegram message per job: start, phase changes, throttled
-heartbeats while the agent works, then the final result with the draft PR link
-or a concise failure summary + a few sanitized log lines. Select the behaviour
-with `--notify` (or config `telegram.notifications`, default `progress`):
+report progress to Telegram. Modes `quiet`/`progress`/`verbose` keep one
+editable message per job: start, phase changes, throttled heartbeats while the
+agent works, then the final result with the draft PR link or a concise failure
+summary + a few sanitized log lines. `messages` sends each update as a new
+Telegram message instead of editing in place. Select the behaviour with
+`--notify` (or config `telegram.notifications`, default `progress`):
 
 | Mode | Behaviour |
 |---|---|
@@ -358,6 +361,7 @@ with `--notify` (or config `telegram.notifications`, default `progress`):
 | `quiet` | one initial message, then final edit only |
 | `progress` | default: initial message, edits on phase changes (`queued`, `worktree_created`, `agent_running`, `agent_finished`, `pr_opened`/`noop`/`blocked`/`failed`/`timeout`), and periodic heartbeats (`telegram.heartbeat_seconds`, default 45s) with elapsed time and the last safe tool/action summary; always edits the same message |
 | `verbose` | like `progress` plus rate-limited (`telegram.verbose_update_seconds`, default 10s) step/tool detail; still sanitized and truncated |
+| `messages` | new Telegram message per update (never edits): initial status, phase changes, throttled heartbeats (`telegram.heartbeat_seconds`), rate-limited safe action updates (`telegram.verbose_update_seconds`), and the final result; sanitized/truncated like the other modes |
 
 Progress is derived from `opencode run --format json`; only the step count and
 safe tool summaries (tool name plus file basename or first simple command
@@ -376,7 +380,8 @@ printed, stored in job JSON, or logged. If credentials are missing or the
 network fails, notifications are skipped with a one-line warning and the job
 continues normally. In chat, the generated orchestrator translates owner
 wording: «тихо» → `--notify quiet`, «следи» → `--notify progress` (default),
-«подробно» → `--notify verbose`, and `--notify off` silences updates.
+«подробно» → `--notify verbose`, «новым сообщением» → `--notify messages`, and
+`--notify off` silences updates.
 
 ## Setting up a new project
 
