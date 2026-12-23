@@ -127,6 +127,41 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
 - **Decision:** adopt v2 server event streaming as the default live-progress
   source; keep the documented CLI fallback (`opencode.transport=auto`).
 
+### H-006 — GitHub auto-delete head branches plus conservative cleanup removes merged branches safely
+- **Status:** validated
+- **Why it matters:** repository setting `delete_branch_on_merge` is `false` in
+  `gfx73/autopilot`; 10 merged-PR `local/*` branches and 4 stale local merged
+  branches had accumulated by 2026-12-23 05:02 UTC, and cloud-lane PRs rely
+  entirely on this setting because they have no post-merge deletion logic.
+- **Hypothesis:** enabling GitHub's `delete_branch_on_merge` (UI/`gh repo edit
+  --delete-branch-on-merge`/REST `PATCH` `delete_branch_on_merge=true`) is the
+  correct baseline for all merge paths, while an explicit, conservative
+  owner-run cleanup command (PR-state + ancestry checks, prefix scoping,
+  open-PR/stacked-base protection, no automatic closed-unmerged deletion) is the
+  right complement for stale local/remote branches left by closed PRs, failures,
+  or UI merges performed with deletion off.
+- **Method:** primary-source review (GitHub Docs automatic branch deletion,
+  deleting/restoring PR branches, REST update-repository docs, `gh repo edit`
+  manual/help) plus read-only inspection of the repo (`gh api
+  repos/gfx73/autopilot`, branch/PR lists, `git merge-base` ancestry, worktrees)
+  and `LocalRunner.merge`/cleanup code; full analysis and design in
+  `docs/research/2026-12-23-automatic-branch-deletion.md`.
+- **Result:** validated (2026-12-23, 05:02 UTC): `delete_branch_on_merge=false`;
+  11 remote `local/*` branches remained (10 from merged PRs, 1
+  closed-unmerged); 4 stale local merged branches existed; one merged PR branch
+  (#15) advanced by a post-merge VERSION bump commit so ancestry alone is
+  insufficient and PR state must be checked. PR #23 merged during the research
+  and its branch was also left behind. GitHub docs confirm the setting deletes
+  head branches only on merged PRs, is subject to branch protection/rules, uses
+  the fork's setting for fork PRs, and branches referenced by open PRs cannot be
+  deleted. The `merge` command already passes `--delete-branch` but lacks
+  open-child/base-PR and remote-deleted verification guards; `sync`/`doctor` are
+  not appropriate mutation points.
+- **Decision:** adopt the documented recommendation (enable setting for framework
+  and consumers; keep `merge --delete-branch` with stacked-base safeguards;
+  follow-up explicit cleanup command, read-only `doctor` warning, and setup
+  docs); no settings/branches changed in the research task.
+
 ## Active hypotheses
 
 (none beyond the above)
