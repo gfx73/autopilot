@@ -94,6 +94,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "token_file": DEFAULT_TOKEN_FILE,
         "chat_id_file": DEFAULT_CHAT_ID_FILE,
     },
+    "opencode": {
+        "transport": "auto",
+        "url": "",
+        "username": "opencode",
+        "password_file": "",
+        "service_file": "",
+    },
     "docs": {
         "read": [
             "AGENTS.md",
@@ -212,6 +219,20 @@ def validate_config(cfg: dict[str, Any]) -> None:
             value = telegram.get(key, default_value)
             if not isinstance(value, str) or not value.strip():
                 problems.append(f"telegram.{key} must be a non-empty path string")
+    opencode = cfg.get("opencode")
+    if opencode is not None and not isinstance(opencode, dict):
+        problems.append("opencode must be an object")
+    elif isinstance(opencode, dict):
+        transport = str(opencode.get("transport", "auto") or "auto").strip().lower()
+        if transport not in ("auto", "server", "cli"):
+            problems.append("opencode.transport must be auto, server, or cli")
+        for key in ("url", "password_file", "service_file"):
+            value = opencode.get(key, "")
+            if value is not None and not isinstance(value, str):
+                problems.append(f"opencode.{key} must be a string")
+        username = opencode.get("username", "opencode")
+        if not isinstance(username, str) or not username.strip():
+            problems.append("opencode.username must be a non-empty string")
     if problems:
         raise ConfigError("invalid " + CONFIG_FILENAME + ": " + "; ".join(problems))
 

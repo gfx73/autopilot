@@ -3,6 +3,62 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Live-streaming Telegram notifications via OpenCode v2 server events
+
+- Replaced the `messages`/`compact`/`off` notification set with feature-preset
+  modes `full` (default: live reasoning blocks + live assistant text blocks +
+  grouped compact tool-call blocks + final result), `compact` (text blocks +
+  final, optional silent heartbeat), `slim` (final message only with the
+  agent's final answer/summary + PR/status/error), `off` (silent kill switch).
+  `DEFAULT_NOTIFY_MODE = "full"`, config `telegram.notifications: "full"`,
+  CLI `--notify full|compact|slim|off`; `messages` and old names are rejected.
+- Added `src/autopilot_lane/opencode_server.py` (stdlib only): registered
+  service discovery (`$XDG_STATE_HOME/opencode/service.json` →
+  `~/.local/state/opencode/service.json` → legacy
+  `~/.config/opencode/service.json`; env/config overrides; secrets never
+  printed), HTTP client (`/api/info`, session create with worktree location +
+  agent/model, prompt, agent/model switch, interrupt, permission reply), SSE
+  `/api/event` parser/reconnecting stream, `V2EventTranslator` (text/reasoning
+  deltas/snapshots, synthetic-part filtering, delta/snapshot dedupe, compact
+  tool lines from inputs/metadata only, steps/errors/idle), and
+  `run_server_agent` with timeout interrupt plus deterministic headless
+  permission auto-approval (`permission.asked` → reply `once`, equivalent to
+  `--auto` without widening deny rules). `opencode.transport` defaults to
+  `auto` (server → documented CLI fallback); `server` fails instead of
+  falling back. Raw server events are appended to the local run log.
+- Rewrote `JobNotifier` streaming: per-job FIFO serialized Telegram operation
+  queue, one active reasoning/text block at a time (send on start, progressive
+  throttled edits 1s/2s/5s/10s, final flush on end), consecutive tool calls
+  grouped into one editable message, reasoning rendered as a sanitized/escaped
+  `<blockquote expandable>…</blockquote>` with tail-windowing under 4096
+  chars, all interim sends/edits silent (`disable_notification: true`), only
+  the single final result message notifies normally; no double final.
+- Runner/job artifacts: OpenCode `session_id` stored in job JSON, shown by
+  `job <id>` and in the new per-job report `.autopilot/jobs/<id>.md` (phase
+  timeline, tools/commands, tests observed, changed files, branch/worktree,
+  PR URL, session id, raw log paths); `job <id>` shows session/report; detached
+  job JSON carries notify/session/report. Fixed NOOP/failure/timeout reports.
+- Docs/prompts: regenerated `.opencode/agents/autopilot.md` via
+  `scripts/autopilot sync` (new modes/streaming wording and owner wording
+  mapping), updated `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`, `README.md`,
+  `docs/HYPOTHESES.md`; VERSION bumped to 0.3.3.
+- Tests: rewrote `tests/test_notifications.py` (streaming blocks, throttling,
+  tool grouping, HTML reasoning escaping/windowing, silent flags, single
+  notifying final, modes, config/CLI validation, CLI fallback integration,
+  detached report/session/job state) and added `tests/test_opencode_server.py`
+  (discovery/config/secret-safe, SSE/client request shapes, v2 event parsing
+  incl. synthetic filtering/tool compaction/dedupe/ordering, run_server_agent
+  permission/timeout/failure, runner server integration with fake client).
+  Live protocol probe against the local OpenCode v2.2.5 server in a temp
+  directory confirmed `session.reasoning.delta`/`session.text.delta`/
+  `session.execution.succeeded` parsing and a PONG reply. Review-driven
+  hardening: registered server password/credential redaction for streamed
+  reasoning/text, final summaries, job JSON/report, and raw local event logs;
+  failed send/edit retries throttled; preempted blocks can still receive a
+  late end without losing the final answer; reconnect/stream-error catch-up
+  via `session.outcome` and stream-open failure handling. Full suite (131
+  tests) and `scripts/autopilot check` pass offline.
+
 ## 2026-12-23 — Chat-style Telegram notifications redesign (`messages` default)
 
 - Replaced the legacy notification modes (`quiet`, `progress`, `verbose`) with

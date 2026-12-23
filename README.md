@@ -41,7 +41,8 @@ templates/
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR)
-  notifications.py         Telegram chat notifications + safe JSON event parsing
+  notifications.py         Telegram streaming notifications + safe event formatting
+  opencode_server.py       local OpenCode v2 server API/SSE client + event translation
   sync.py                  sync / check / update CLI
 tests/                     unittest suite (stdlib only, no network)
 docs/                      framework docs + the framework's own overlay docs
@@ -90,7 +91,8 @@ scripts/autopilot-local research "Question?"
 scripts/autopilot-local prompt "Implement ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
-scripts/autopilot-local worktree --notify compact "..."  # one edited Telegram status card
+scripts/autopilot-local worktree --notify compact "..."  # text blocks + final only
+scripts/autopilot-local worktree --notify slim "..."     # final result only
 scripts/autopilot-local worktree --notify off "..."      # silence Telegram for this job
 scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
 scripts/autopilot-local queue
@@ -103,16 +105,22 @@ gh aw compile repo-assist
 
 Python 3.11+, standard library only; shell scripts are POSIX `sh`.
 
-Local worktree/dispatch jobs report Telegram updates (`--notify
-messages|compact|off`, default config `telegram.notifications: messages`).
-`messages` is a chat-style live feed: phase updates, assistant text blocks,
-compact tool-call lines, idle heartbeats and the final PR link/failure summary
-arrive promptly as separate new messages (never edits, no raw file contents,
-tool outputs or reasoning). `compact` edits one status card per job plus a
-separate final message; `off` silences notifications. Credentials come from
-`AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` or the private files
-under `~/.config/opencode/` and are never logged. See
-[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-notifications-chat-style-live-feed).
+Local worktree/dispatch jobs stream Telegram updates from the OpenCode v2
+server event stream (`--notify full|compact|slim|off`, default config
+`telegram.notifications: full`). `full` streams live reasoning blocks
+(expandable HTML quote), assistant text blocks, grouped compact tool-call lines
+(no file contents, tool outputs, diffs or raw JSON) and the single final
+message; `compact` sends live text blocks + final; `slim` sends only the final
+result (answer/summary + PR/status link or error); `off` is the silent kill
+switch. All intermediate sends/edits are silent (`disable_notification: true`);
+only the final result notifies. Telegram credentials come from
+`AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` or private files
+under `~/.config/opencode/` and are never logged; OpenCode v2 server endpoint
+and password come from the registered service file or `AUTOPILOT_OPENCODE_*`/
+`opencode.*` overrides (CLI fallback is documented; secrets are never printed).
+Job state records the OpenCode `session_id` and writes a concise local report at
+`.autopilot/jobs/<id>.md`. See
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-notifications-live-streaming).
 
 ```bash
 scripts/autopilot sync
