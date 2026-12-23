@@ -119,17 +119,21 @@ it):
 
 - When a same-repository PR to `main` is moved out of draft
   (`ready_for_review`), reopened, or gets a `bump:patch` / `bump:minor` /
-  `bump:major` label while not a draft, the workflow computes the target from
-  the latest `origin/main` `VERSION` (default `patch`; conflicting labels pick
-  deterministic precedence `major > minor > patch`) and pushes a
-  `github-actions[bot]` commit `chore(version): bump VERSION to X.Y.Z` to the
-  PR branch. It does **not** run on every `synchronize` push, does not touch
-  `main`, and is idempotent. A label added while draft takes effect when the PR
-  becomes ready. Manual `VERSION` edits in a PR are respected when above
-  `main` (and must be valid/above main or the job fails clearly).
+  `bump:major` label added or removed while not a draft, the workflow computes
+  the target from the latest `origin/main` `VERSION` (default `patch`;
+  conflicting labels pick deterministic precedence `major > minor > patch`) and
+  pushes a `github-actions[bot]` commit `chore(version): bump VERSION to X.Y.Z`
+  to the PR branch. It does **not** run on every `synchronize` push or on PR
+  title/body edits, does not touch `main`, and is idempotent. A label added
+  while draft takes effect when the PR becomes ready. Manual `VERSION` edits in
+  a PR are respected when above `main` (and must be valid/above main or the job
+  fails clearly); do not hand-bump `VERSION` in self-hosted task prompts — the
+  workflow defaults to `patch` (add a `bump:*` label for minor/major).
 - Merge is gated by the `version-check` job / required status check: PR head
   `VERSION` must be valid `X.Y.Z` semver and strictly greater than the latest
   `origin/main` `VERSION` (compared to latest `main`, not a stale PR base).
+  It runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/`unlabeled`/
+  `synchronize` events (not `edited`).
   Enable `version-check` as a required status check on `main` in branch
   protection/ruleset, preferably with "Require branches to be up to date";
   GitHub Actions cannot block merge by itself.

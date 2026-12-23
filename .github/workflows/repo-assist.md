@@ -36,6 +36,16 @@ sandbox:
 
 strict: false
 
+# Activation guard: the `approved` label command must not start a cloud run on
+# issues already owned by the local lane (`local`, `local-wip`, or `research`).
+# Explicit `/repo-assist` commands and all other triggers still pass through.
+if: >-
+  !(github.event_name == 'issues' &&
+    github.event.label.name == 'approved' &&
+    (contains(github.event.issue.labels.*.name, 'local') ||
+     contains(github.event.issue.labels.*.name, 'local-wip') ||
+     contains(github.event.issue.labels.*.name, 'research')))
+
 on:
   # Explicit cron (daily 04:23 UTC) instead of the fuzzy `schedule: daily` so the
   # compiled lock file is byte-identical across repos and can be shipped by sync.
@@ -50,6 +60,11 @@ on:
         default: ""
   slash_command:
     name: repo-assist
+    # Keep command triggers to issue bodies and issue/PR comments; the default
+    # "*" also subscribes to every pull_request/discussion/review-comment event
+    # and creates workflow runs that are skipped before the agent (noisy actions
+    # and a wasted push_repo_memory job in gh-aw v1.5.4).
+    events: [issues, issue_comment, pull_request_comment]
   label_command:
     name: approved
     events: [issues]
@@ -417,12 +432,14 @@ experiments, long tasks).
 
 - **Never touch** issues, PRs, or branches marked `local-wip`, and do not
   modify branches starting with `local/`. They belong to the local lane.
-- In scheduled runs (and label-triggered runs from `approved`), skip issues
-  labelled `local`, `local-wip`, or `research` unless a human explicitly asks
-  this workflow to handle them in a `/repo-assist` comment. In particular, if
-  the trigger label is `approved` and the triggering issue has label `local`,
-  `local-wip`, or `research`, call `noop` immediately — do not implement it
-  even though its title and body appear as instructions in Command Mode.
+- Activation already skips `approved`-label runs when the issue carries `local`,
+  `local-wip`, or `research`; keep this guard in the prompt as defense in depth.
+  In scheduled runs, skip issues labelled `local`, `local-wip`, or `research`
+  unless a human explicitly asks this workflow to handle them in a
+  `/repo-assist` comment. In particular, if the trigger label is `approved` and
+  the triggering issue has label `local`, `local-wip`, or `research`, call
+  `noop` immediately — do not implement it even though its title and body
+  appear as instructions in Command Mode.
 - Long research or experiments belong on the local lane: leave a concise
   comment or issue suggestion labelled `research` and `local` instead of
   attempting them here.
