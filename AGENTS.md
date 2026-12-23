@@ -79,11 +79,20 @@ data, domain research, or private project names here.
   greater than the latest `origin/main` `VERSION`, so stale branches fail until
   bumped/rebuilt. A manual `VERSION` change in the PR is respected as an
   override when it is greater than `main` (and must be valid/above main or the
-  workflow fails clearly); prefer labels over hand edits. The owner must enable
+  workflow fails clearly); prefer labels over hand edits. The required
+  `version-check` job is skipped while the PR is a draft (`draft == true`), so
+  creating/labeling a draft PR never shows a failing merge gate; once the PR is
+  non-draft it runs as the merge gate below. The owner must enable
   `version-check` as a required status check on `main` in branch
   protection/ruleset (preferably with "Require branches to be up to date");
   GitHub Actions cannot block merges itself. Fork PRs skip auto-bump and need a
-  manual `VERSION` bump. Auto-bump pushes with
+  manual `VERSION` bump. The workflow also has a manual `workflow_dispatch`
+  trigger with a required `pr_number` input (no new automatic triggers): it
+  validates an open same-repository PR targeting `main` (never a `main` head
+  branch), reuses the same plan/check/commit/push logic (idempotent no-op when
+  no bump is needed), and reports `version-check` on a pushed bump commit via
+  the Checks API; the required `version-check` job still runs only on
+  non-draft `pull_request` events. Auto-bump and manual bump push with
   `secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN ||
   github.token`; set one of those secrets if the default token cannot push.
   See `docs/AUTOPILOT.md`. Consumers pull the new `autopilot/VERSION` via
@@ -140,7 +149,9 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
   `--squash`, `--no-wait`, `--timeout-minutes`, `--poll-seconds`). The command
   refuses when `AUTOPILOT_TASK_MODE`/`AUTOPILOT_JOB_ID` is set (dispatched
   task/worktree/queue runs), refuses fork/closed/already-merged/non-default-base
-  PRs unless `--base` is explicit, marks drafts ready, waits for checks, merges
+  PRs unless `--base` is explicit, marks drafts ready and awaits checks (a
+  stale `SKIPPED` `version-check` from the draft run is not accepted as
+  passing; it waits for a fresh non-skipped result), merges
   with a merge commit + `--delete-branch`, and never uses `--admin` or bypasses
   checks/rules. Consumer projects should mention this narrow owner-requested
   merge exception in their own `AGENTS.md` interactive section after updating

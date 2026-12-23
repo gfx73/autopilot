@@ -9,12 +9,20 @@
 #     bump:patch (default patch; precedence major > minor > patch), and push a
 #     bot commit updating VERSION on the PR branch when needed. It never runs
 #     on synchronize (no bump on every code push) and never mutates main.
+#   * version-bump-manual: manual workflow_dispatch trigger (input pr_number)
+#     for the owner to run the same bump logic on an open same-repository PR
+#     targeting main. It validates the PR via gh, reuses the same versioning
+#     plan/check/commit/push logic (idempotent no-op when no bump is needed),
+#     and reports the merge-gate check run on a pushed bump commit. It adds no
+#     automatic triggers.
 #   * version-check: required status check that validates PR head VERSION is
 #     valid semver and strictly greater than latest origin/main VERSION. Runs
-#     on PR lifecycle events with read-only permissions. The owner must enable
-#     it as a required status check on main (branch protection / ruleset,
-#     preferably "Require branches to be up to date") — GitHub Actions cannot
-#     block merges by itself.
+#     on PR lifecycle events (read-only permissions) but is skipped while the
+#     PR is a draft, so opening/labeling a draft PR does not show a failing
+#     merge gate before the ready_for_review bump can run. The owner must
+#     enable it as a required status check on main (branch protection /
+#     ruleset, preferably "Require branches to be up to date") — GitHub
+#     Actions cannot block merges by itself.
 #
 # Rules handled by src/autopilot_lane/versioning.py:
 #   * PR VERSION == main VERSION -> write target.
@@ -49,6 +57,12 @@ on:
     # then.
     types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number (open same-repository PR targeting main)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -58,6 +72,7 @@ jobs:
   version-bump:
     name: auto version bump
     if: >-
+      github.event_name == 'pull_request' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
@@ -148,10 +163,181 @@ jobs:
           echo "::error::could not push VERSION ${TARGET_VERSION} to ${HEAD_BRANCH}; if branch protections block GITHUB_TOKEN, set a VERSION_BUMP_TOKEN (or AUTOPILOT_VERSION_TOKEN) repository secret"
           exit 1
 
+  version-bump-manual:
+    name: manual version bump
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: version-bump-pr-${{ inputs.pr_number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: write
+    steps:
+      - name: Checkout workflow ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Resolve and validate PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -eu
+          case "$PR_NUMBER" in
+            ''|*[!0-9]*)
+              echo "::error::pr_number must be a numeric pull request number"
+              exit 1
+              ;;
+          esac
+          meta=$(gh pr view "$PR_NUMBER" --repo "$REPO" \
+            --json number,url,state,isDraft,isCrossRepository,headRefName,baseRefName,headRepository,headRepositoryOwner,labels)
+          printf '%s' "$meta" | PYTHONPATH=src python3 -m autopilot_lane.versioning manual-pr \
+            --input - \
+            --repo-slug "$REPO" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.head_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN || github.token }}
+
+      - name: Fetch latest main
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+      - name: Plan VERSION bump
+        id: plan
+        env:
+          PR_LABELS: ${{ steps.pr.outputs.labels }}
+        run: |
+          set -eu
+          PYTHONPATH=src python3 -m autopilot_lane.versioning plan \
+            --repo . \
+            --main-ref origin/main \
+            --version-file VERSION \
+            --labels "$PR_LABELS" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Report manual no-op
+        if: steps.plan.outputs.action != 'update'
+        env:
+          CURRENT_VERSION: ${{ steps.plan.outputs.current }}
+          MAIN_VERSION: ${{ steps.plan.outputs.main }}
+          TARGET_VERSION: ${{ steps.plan.outputs.target }}
+        run: |
+          set -eu
+          echo "VERSION is already ${CURRENT_VERSION} (main ${MAIN_VERSION}, target ${TARGET_VERSION}); manual bump is a no-op"
+
+      - name: Write VERSION and verify
+        if: steps.plan.outputs.action == 'update'
+        env:
+          TARGET_VERSION: ${{ steps.plan.outputs.target }}
+        run: |
+          set -eu
+          printf '%s\n' "$TARGET_VERSION" > VERSION
+          scripts/autopilot check
+
+      - name: Commit and push version bump
+        id: commit
+        if: steps.plan.outputs.action == 'update'
+        env:
+          TARGET_VERSION: ${{ steps.plan.outputs.target }}
+          HEAD_BRANCH: ${{ steps.pr.outputs.head_branch }}
+        run: |
+          set -eu
+          subject=$(PYTHONPATH=src python3 -m autopilot_lane.versioning commit-subject \
+            --version "$TARGET_VERSION")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add VERSION
+          if git diff --cached --quiet; then
+            echo "VERSION is already ${TARGET_VERSION}; nothing to commit"
+            exit 0
+          fi
+          git commit -m "$subject"
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/$HEAD_BRANCH"; then
+              echo "pushed VERSION ${TARGET_VERSION} to ${HEAD_BRANCH}"
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              break
+            fi
+            echo "push rejected (attempt ${attempt}); fetching origin/${HEAD_BRANCH} and rebasing"
+            git fetch --no-tags origin "+refs/heads/${HEAD_BRANCH}:refs/remotes/origin/${HEAD_BRANCH}"
+            if ! git rebase "refs/remotes/origin/${HEAD_BRANCH}"; then
+              git rebase --abort || true
+              echo "::error::could not rebase the VERSION bump onto origin/${HEAD_BRANCH}; resolve VERSION manually or re-run"
+              exit 1
+            fi
+          done
+          echo "::error::could not push VERSION ${TARGET_VERSION} to ${HEAD_BRANCH}; if branch protections block GITHUB_TOKEN, set a VERSION_BUMP_TOKEN (or AUTOPILOT_VERSION_TOKEN) repository secret"
+          exit 1
+
+      - name: Verify pushed VERSION (merge gate)
+        id: verify
+        if: steps.commit.outputs.pushed == 'true'
+        run: |
+          set -eu
+          PYTHONPATH=src python3 -m autopilot_lane.versioning gate \
+            --repo . \
+            --main-ref origin/main \
+            --version-file VERSION
+
+      # A manual-dispatch push made with the default GITHUB_TOKEN does not
+      # trigger a follow-up pull_request run, so report the completed required
+      # check run on the new PR head SHA via the Checks API.
+      - name: Report version-check on pushed PR head
+        if: ${{ always() && steps.commit.outputs.pushed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          set -eu
+          sha=$(git rev-parse HEAD)
+          if [ "$VERIFY_OUTCOME" = "success" ]; then
+            conclusion=success
+            title="version-check passed"
+            summary="VERSION in ${sha} is valid semver and greater than main"
+          else
+            conclusion=failure
+            title="version-check failed"
+            summary="VERSION in ${sha} is not greater than main; add a bump before merge"
+          fi
+          payload=$(python3 - "$sha" "$conclusion" "$title" "$summary" <<'PY'
+          import json, sys
+          sha, conclusion, title, summary = sys.argv[1:5]
+          print(json.dumps({
+              "name": "version-check",
+              "head_sha": sha,
+              "status": "completed",
+              "conclusion": conclusion,
+              "output": {"title": title, "summary": summary},
+          }))
+          PY
+          )
+          printf '%s' "$payload" | gh api -X POST "repos/${REPO}/check-runs" --input - >/dev/null
+          echo "reported version-check ${conclusion} for ${sha}"
+
   version-check:
     name: version-check
     needs: version-bump
-    if: ${{ always() }}
+    # Skip the merge gate while the PR is a draft: drafts are not mergeable and
+    # are expected to have no VERSION bump yet, so failing here on opened/
+    # labeled draft events would only create red checks. Once ready_for_review
+    # (or any non-draft event) fires, auto-bump runs first and this gate
+    # validates the PR head as the required merge check.
+    if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
