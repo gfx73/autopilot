@@ -137,9 +137,11 @@ it):
 - Merge is gated by the `version-check` job / required status check: PR head
   `VERSION` must be valid `X.Y.Z` semver and strictly greater than the latest
   `origin/main` `VERSION` (compared to latest `main`, not a stale PR base).
-  It runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/`unlabeled`/
-  `synchronize` events (not `edited`).
-  Enable `version-check` as a required status check on `main` in branch
+  It runs on non-draft PR `opened`/`reopened`/`ready_for_review`/`labeled`/
+  `unlabeled`/`synchronize` events (not `edited`) and is skipped while the PR
+  is a draft, so draft PR creation shows the gate as skipped instead of
+  failing before the bump. Enable `version-check` as a required status check
+  on `main` in branch
   protection/ruleset, preferably with "Require branches to be up to date";
   GitHub Actions cannot block merge by itself.
 - Fork PRs skip auto-bump (no write token/secrets on fork PR events) and must

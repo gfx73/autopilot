@@ -17,10 +17,12 @@
 #     automatic triggers.
 #   * version-check: required status check that validates PR head VERSION is
 #     valid semver and strictly greater than latest origin/main VERSION. Runs
-#     on PR lifecycle events with read-only permissions. The owner must enable
-#     it as a required status check on main (branch protection / ruleset,
-#     preferably "Require branches to be up to date") — GitHub Actions cannot
-#     block merges by itself.
+#     on PR lifecycle events (read-only permissions) but is skipped while the
+#     PR is a draft, so opening/labeling a draft PR does not show a failing
+#     merge gate before the ready_for_review bump can run. The owner must
+#     enable it as a required status check on main (branch protection /
+#     ruleset, preferably "Require branches to be up to date") — GitHub
+#     Actions cannot block merges by itself.
 #
 # Rules handled by src/autopilot_lane/versioning.py:
 #   * PR VERSION == main VERSION -> write target.
@@ -330,7 +332,12 @@ jobs:
   version-check:
     name: version-check
     needs: version-bump
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    # Skip the merge gate while the PR is a draft: drafts are not mergeable and
+    # are expected to have no VERSION bump yet, so failing here on opened/
+    # labeled draft events would only create red checks. Once ready_for_review
+    # (or any non-draft event) fires, auto-bump runs first and this gate
+    # validates the PR head as the required merge check.
+    if: ${{ always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

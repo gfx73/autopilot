@@ -3,6 +3,44 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Skip version-check on draft PRs
+
+- Fixed `templates/github/workflows/version-bump.yml` so the `version-check`
+  job condition is
+  `always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false`
+  (regenerated `.github/workflows/version-bump.yml` via
+  `scripts/autopilot sync`). Draft PR `opened`/`labeled`/`unlabeled`/
+  `synchronize` runs now show `version-check` as skipped instead of red
+  (`VERSION X must be greater than main X` before a bump is possible), matching
+  auto-bump's existing draft skip.
+- Non-draft behavior is unchanged: `ready_for_review`/non-draft opened,
+  reopened, bump-labeled/unlabeled, and synchronize events still run the
+  merge gate (`always()` + `needs: version-bump`, pushed-head checks report
+  preserved), with auto-bump running where applicable (`ready_for_review`,
+  non-draft opened/reopened, `bump:*` label changes; never synchronize), so
+  once ready the gate fails only for real errors (stale/equal `VERSION`, fork
+  PR without manual bump, invalid manual `VERSION`) and blocks merge. Manual
+  `workflow_dispatch` validation/reporting and `version-check`'s skip on
+  dispatch are unchanged; `VERSION` not hand-bumped.
+- Hardened `scripts/autopilot-local merge`: because GitHub treats a `SKIPPED`
+  check as passing, when the repo has `.github/workflows/version-bump.yml` or
+  the existing rollup already contains a skipped `version-check` (draft PR just
+  marked ready), the merge waiter no longer accepts a skipped/empty rollup as
+  the gate; it waits for a fresh non-skipped `version-check` result (or fails
+  on a real failure).
+- Tests: updated `tests/test_sync.py` to assert the exact draft-guarded
+  `version-check` condition, the two draft guards (auto-bump + gate), and that
+  `version-bump-manual` stays unguarded (manual dispatch may target drafts);
+  added `tests/test_local_runner.py` cases for draft-ready skipped gate waiting,
+  `--no-wait`/timeout refusal, empty rollup after ready, workflow-file-present
+  fresh-gate waiting, and fresh failure.
+  Docs updated: `AGENTS.md`, `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`,
+  `README.md`.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (239 tests OK).
+  `gh aw validate repo-assist` (workflow template not in gh-aw source; run as
+  sanity check).
+
 ## 2026-12-23 — Resolve merge conflict in PR #27 (merge origin/main into branch)
 
 - Merged `origin/main` (workflow review, branch-deletion research, VERSION

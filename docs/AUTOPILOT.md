@@ -442,10 +442,11 @@ PRs no longer need a manual `VERSION` bump, and the workflow never mutates
 
 ### Flow
 
-1. **Open the PR** (usually as a draft). `version-check` runs on PR events and
-   compares PR head `VERSION` with the latest `origin/main` `VERSION`; a draft
-   or fresh PR with no bump shows a failing `version-check` until it is bumped
-   (expected — the check is a merge gate).
+1. **Open the PR** (usually as a draft). While the PR is a draft,
+   `version-check` is **skipped** (not failed), because drafts are not
+   mergeable and usually have no `VERSION` bump yet; draft `opened`/`labeled`/
+   `unlabeled`/`synchronize` events therefore show the gate as skipped rather
+   than red.
 2. **Mark the PR ready** (`Ready for review` in the UI, or `gh pr ready N`), or
    add/remove a bump label while the PR is not a draft. The **auto-bump** job
    runs on `pull_request` events `opened`, `reopened`, `ready_for_review`, and
@@ -479,7 +480,11 @@ PRs no longer need a manual `VERSION` bump, and the workflow never mutates
    colliding stale branches fail until rebased/bumped; invalid semver fails
    with a strict-semver parse message. The gate job declares
    `needs: version-bump` and runs with `always() && github.event_name ==
-   'pull_request'`, running after any automatic bump in the same workflow run.
+   'pull_request' && github.event.pull_request.draft == false`: it is skipped
+   while the PR is a draft and otherwise runs after any automatic bump in the
+   same workflow run. Once the PR is non-draft it fails only for real errors
+   (stale/equal `VERSION`, fork PR without a manual bump, invalid manual
+   `VERSION`) and blocks merge.
 5. **Merge** once `version-check` passes and the owner approves.
 
 ### Manual bump (`workflow_dispatch`)
@@ -516,9 +521,10 @@ group `version-bump-pr-<pr_number>` shared with auto-bump):
    protection coverage on the pushed commit; with a PAT secret the normal
    `synchronize` gate run also fires.
 
-The `version-check` job (required check) still runs only on `pull_request`
-events; it is skipped on `workflow_dispatch` so manual runs never replace or
-alter the PR merge gate. Restrict who may run the workflow via repository
+The `version-check` job (required check) still runs only on non-draft
+`pull_request` events; it is skipped on `workflow_dispatch` and while the PR is
+a draft, so manual runs and draft PR creation never replace or fail the PR
+merge gate. Restrict who may run the workflow via repository
 Actions permissions if needed (manual dispatch requires write access by
 default).
 
@@ -613,8 +619,8 @@ bump:minor` adds a bump label while non-draft.
   repository secrets, so the auto-bump job is skipped
   (`head.repo.full_name == github.repository`). Fork PRs must bump `VERSION`
   manually in the fork branch; `version-check` still runs read-only and gates
-  the merge. Use same-repository branches (`local/*`, `repo-assist/*`) for
-  automatic bumps.
+  the merge once the PR is non-draft (skipped while draft). Use same-repository
+  branches (`local/*`, `repo-assist/*`) for automatic bumps.
 - The required `version-check` check should be enabled after this workflow
   lands on `main`; until then, treat a passing `version-check` and a bumped
   `VERSION` as the merge requirement. This PR itself bumps `VERSION` manually

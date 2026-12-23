@@ -788,11 +788,25 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             self.assertEqual(content.count("pull_request:"), 1)
             self.assertEqual(content.count("types: [opened, reopened, ready_for_review, labeled, synchronize, unlabeled]"), 1)
 
-            # Merge gate job: read-only + checks:write to report on pushed head.
+            # Merge gate job: read-only + checks:write to report on pushed head;
+            # skipped on draft PRs so draft opened/labeled events do not fail
+            # before the ready_for_review bump can run.
             self.assertIn("version-check:", content)
             self.assertIn("name: version-check", content)
             self.assertIn("needs: version-bump", content)
-            self.assertIn("if: ${{ always() && github.event_name == 'pull_request' }}", content)
+            self.assertIn(
+                "if: ${{ always() && github.event_name == 'pull_request' && "
+                "github.event.pull_request.draft == false }}",
+                content,
+            )
+            self.assertEqual(
+                content.count("github.event.pull_request.draft == false"),
+                2,
+                "draft guard expected on both auto-bump and version-check",
+            )
+            # Manual dispatch deliberately allows draft PRs: no draft guard there.
+            manual_job = content.split("  version-bump-manual:")[1].split("  version-check:")[0]
+            self.assertNotIn("draft == false", manual_job)
             self.assertIn("ref: refs/pull/${{ github.event.pull_request.number }}/head", content)
             self.assertIn("python3 -m autopilot_lane.versioning gate", content)
             self.assertIn("+refs/heads/main:refs/remotes/origin/main", content)

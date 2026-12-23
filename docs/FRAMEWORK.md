@@ -390,7 +390,10 @@ fresh-process sync automatically.
   unless `--base` explicitly says otherwise, and waits for status checks
   (`--timeout-minutes`, default 25, `--poll-seconds`; `--no-wait` checks once).
   Draft PRs are marked ready first (`gh pr ready`) so the version-bump workflow
-  can run, then checks are awaited again. It merges with
+  can run, then checks are awaited again; a stale `SKIPPED` `version-check` from
+  the draft run is not accepted as passing (`SKIPPED` counts as passing for
+  branch protection), so the waiter requires a fresh non-skipped `version-check`
+  result. It merges with
   `gh pr merge --merge --delete-branch` (or `--squash`), reports the merge
   commit/URL, never passes `--admin` or bypasses branch protection, and fails
   clearly for fork/closed/already-merged PRs, failing/pending checks, or
@@ -452,19 +455,23 @@ In `gfx73/autopilot`:
   semantics. A PR whose `VERSION` is already valid and above main finishes as a
   clear idempotent no-op; when a bump commit is pushed, the job verifies the
   gate and reports a completed `version-check` check run on the new head SHA
-  via the Checks API. The `version-check` job runs only on `pull_request`
-  events and is skipped on `workflow_dispatch`.
+  via the Checks API. The `version-check` job runs only on non-draft
+  `pull_request` events and is skipped on `workflow_dispatch` and while the PR
+  is a draft.
 - Merge gate job `version-check` (stable required status check, read-only
-  permissions) runs on PR `opened`/`reopened`/`ready_for_review`/`labeled`/
-  `unlabeled`/`synchronize` events (`edited` is omitted: title/body edits do
-  not change PR head `VERSION`/SHA; a base retarget to `main` is covered by the
-  next synchronize/label event or manual re-run, and the required check blocks
-  merge until then): it checks out the PR head
+  permissions) runs on non-draft PR `opened`/`reopened`/`ready_for_review`/
+  `labeled`/`unlabeled`/`synchronize` events (`edited` is omitted: title/body
+  edits do not change PR head `VERSION`/SHA; a base retarget to `main` is
+  covered by the next synchronize/label event or manual re-run, and the
+  required check blocks merge until then); it is **skipped while the PR is a
+  draft** (`draft == true`), so draft creation/labeling does not show a failing
+  gate before the `ready_for_review` bump can run: it checks out the PR head
   (`refs/pull/<N>/head`), fetches latest `origin/main`, and fails with
   `VERSION X must be greater than main Y; add a bump before merge` when the PR
   `VERSION` is invalid, equal, or lower. It compares against latest
   `origin/main` (not the stale PR base), so colliding stale branches fail.
-  The job `needs: version-bump` and runs with `always()`. When auto-bump
+  The job `needs: version-bump` and runs with `always() && github.event_name ==
+  'pull_request' && github.event.pull_request.draft == false`. When auto-bump
   pushed a commit with the default `GITHUB_TOKEN` (which suppresses follow-up
   `synchronize` runs), the gate job reports a completed `version-check` check
   run on the new PR head SHA via the Checks API (`checks: write`) so branch
