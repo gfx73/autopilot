@@ -30,7 +30,7 @@ workflows/                 generic gh-aw workflow sources
   repo-assist.md           Repo Assist adapted to OpenCode Go (gh-aw v1.5.4)
   shared/opencode.md       vendored experimental OpenCode engine definition
 agents/                    generic OpenCode V2 agent templates
-  autopilot.md autopilot-researcher.md autopilot-engineer.md autopilot-reviewer.md
+  autopilot.md autopilot-worker.md autopilot-researcher.md autopilot-engineer.md autopilot-reviewer.md
 prompts/                   generic local-runner prompt templates
   local_cycle.md local_issue.md local_research.md local_task.md dispatch_issue.md
 templates/
@@ -157,6 +157,26 @@ it):
 - Consumers are unaffected: they never get the workflow and keep refreshing
   their lock and `autopilot/VERSION` via `scripts/autopilot update`. See
   [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#automatic-version-bumps-self-hosted).
+
+Local lane agent profiles are split: `autopilot` (the interactive chat
+orchestrator, `agent.default_agent` / `opencode.jsonc` `default_agent`) follows
+the dispatch flow by default and has permission-`ask` (confirm-before-action)
+rules for risky actions like workflow/protected-doc edits, push, tags, PR
+merge/create, and issue/label/release mutations, so a direct, explicit owner
+request in chat can be performed after confirmation (secrets and `sudo *` stay
+denied). The strict headless `autopilot-worker` profile (`agent.task_agent`,
+default `autopilot-worker`) keeps the previous hard deny-list (plus read-only
+`gh issue view/list/status`, `gh label list`, `gh release list/view` allowed)
+and is used by the runner for `task`/`worktree`/`dispatch`/`cycle`/`research`/
+`queue` runs; `agent.task_agent` must differ from `agent.default_agent`,
+explicit `--agent`/`AUTOPILOT_AGENT` may override for non-interactive agents,
+and the runner refuses the interactive agent for headless runs (its `ask`
+rules would otherwise be auto-approved under `--auto`). Consumers pick up both
+generated profiles with `scripts/autopilot sync` after updating; Telegram bot
+interactive sessions use the interactive `default_agent` profile (no bot-repo
+change for the default setup). See
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#local-lane) and the consumer migration
+notes.
 
 Local worktree/dispatch jobs no longer talk to Telegram or read bot
 credentials. They write a durable sanitized job journal under

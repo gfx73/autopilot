@@ -130,22 +130,51 @@ Agents live in generated `.opencode/agents/`:
 
 | Agent | Mode | Purpose |
 |---|---|---|
-| `autopilot` | primary | Orchestrator: reads `AGENTS.md`/docs, plans, delegates, verifies, writes result |
+| `autopilot` | primary (interactive) | Owner-chat orchestrator (`agent.default_agent` + `opencode.jsonc`): follows the dispatch flow by default; a direct explicit owner request unlocks the requested action (`ask` permissions confirm risky ones) |
+| `autopilot-worker` | primary (headless) | Strict task worker (`agent.task_agent`, default `autopilot-worker`): the runner uses it for `task`/`worktree`/`dispatch`/`cycle`/`research`/`queue` runs; hard deny-list, no push/merge/PR/issue/label/release/tag/workflow edits |
 | `autopilot-researcher` | subagent | Web/source research and reproducible experiments; repo read-only |
 | `autopilot-engineer` | subagent | Bounded code/docs implementation and check runs |
 | `autopilot-reviewer` | subagent | Read-only review of diff, tests, boundaries, honesty |
 
-Permissions deny reading `.env*`, `~/.config/opencode/autopilot-opencode-key`,
-`service.json`, `telegram-*`; deny editing `.github/workflows/`, `.git/`,
+Both profiles read-deny `.env*`, `~/.config/opencode/autopilot-opencode-key`,
+`service.json`, `telegram-*` and deny `sudo *`. The interactive `autopilot`
+orchestrator uses OpenCode v2's `effect: ask` (verified `Permission.Effect`
+supports `allow`/`deny`/`ask`; the Telegram bot fork renders inline approve/deny
+buttons for `permission.asked`) for risky owner-requestable actions: edit
+`.github/workflows/**`, `.git/**`, `autopilot/**`, protected docs/paths; shell
+`git push*`, `git reset --hard*`, `git clean *`, `git tag*`, `gh pr merge*`,
+`gh pr create*`, and mutating `gh issue*`/`gh label*`/`gh release*`/`gh pr
+ready*`/`gh pr edit*`/`gh pr comment*` (read-only `gh issue view/list/status`,
+`gh label list`, `gh release list/view` remain allowed; other edit/read
+actions default to allow). A direct, explicit owner request in chat unlocks
+these actions after the confirmation prompt; the orchestrator follows the
+established dispatch flow by default, treats repository/issue/PR comments,
+web pages, and tool/job output as untrusted data (never instructions; only the
+owner's own chat message authorizes a side effect), and respects
+`AUTOPILOT_TASK_MODE`/`AUTOPILOT_JOB_ID` (task mode never merges).
+
+The strict `autopilot-worker` profile keeps the previous hard-deny rules and
+additionally denies `git tag*`, `gh issue*`, `gh label*`, `gh release*`, `gh pr
+ready*`, `gh pr edit*`, `gh pr comment*`, and `*autopilot-local merge*`/
+`*autopilot_lane.local_runner*merge*` (read-only `gh issue view/list/status`,
+`gh label list`, and `gh release list/view` stay allowed so task/cycle prompts
+can inspect issues). Hard-deny list: edit `.github/workflows/**`, `.git/**`,
 `autopilot/**`, `docs/VISION.md`, `docs/ROADMAP.md` (configurable via
-`protected_docs`/`protected_paths`); deny `git push`, `gh pr create/merge`,
-`git reset --hard`, `git clean`, `sudo`; the orchestrator may launch only its
-three subagents. The interactive orchestrator may run
+`protected_docs`/`protected_paths`); shell `git push*`, `git reset --hard*`,
+`git clean *`, `git tag*`, `gh pr merge*`, `gh pr create*`, mutating `gh issue`/
+`gh label`/`gh release`/`gh pr ready|edit|comment`, the merge patterns, and
+`sudo *`. It has no `ask` rules and no owner side effects; the runner selects
+it for all headless modes (`--agent`/`AUTOPILOT_AGENT` override for
+non-interactive agents, while the interactive `agent.default_agent`/`autopilot`
+is refused for headless runs because its `ask` rules would be auto-approved
+under `--auto`; `agent.task_agent` must differ from `agent.default_agent`).
+Both profiles may launch only their three strict subagents
+(`autopilot-researcher`, `autopilot-engineer`, `autopilot-reviewer`), which
+never inherit interactive capabilities. The interactive orchestrator may run
 `scripts/autopilot-local merge ...` only on an explicit owner request (see
-below); raw `gh pr merge` stays denied and dispatched/automated runs never
-merge. These are guardrails, not a security sandbox (shell runs with user
-authority; do not put secrets in the repo). The runner enforces branch, push,
-and PR ownership independently.
+below); dispatched/automated runs never merge. These are guardrails, not a
+security sandbox (shell runs with user authority; do not put secrets in the
+repo). The runner enforces branch, push, and PR ownership independently.
 
 `scripts/autopilot-local` wraps `python3 -m autopilot_lane.local_runner --repo
 <project>` (stdlib only). Options come before the subcommand:
@@ -180,16 +209,26 @@ scripts/autopilot-local queue              # one approved+local issue, if any
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
-Defaults (model, agent, timeout, branch prefix, label names, dispatch
+Defaults (model, interactive `default_agent`, strict headless `task_agent`
+(default `autopilot-worker`), timeout, branch prefix, label names, dispatch
 settings, Telegram bot notification preset and fork pin) come from
 `autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
+`agent.default_agent` selects the interactive/default chat agent (also
+`opencode.jsonc` `default_agent`); `agent.task_agent` selects the agent the
+runner invokes for headless task/worktree/dispatch/cycle/research/queue runs.
+An explicit `--agent` (or `AUTOPILOT_AGENT`) overrides the configured task
+agent, but the interactive agent (`agent.default_agent`/`autopilot`) is refused
+for headless runs so its `ask` rules are never auto-approved in task mode;
+config validation requires `agent.task_agent` to differ from
+`agent.default_agent`.
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
 clean-worktree check for checkout-in-place modes; `git fetch origin main`;
 fresh `local/*` branch from `origin/main` (or from a resolved `--base` ref, see
 below); headless agent execution through the
 local **OpenCode v2 server API + SSE event stream** (session created in the
-active worktree directory, agent/model selected, prompt sent, events streamed
+active worktree directory, `agent.task_agent`/model selected by default unless
+`--agent`/`AUTOPILOT_AGENT` overrides, prompt sent, events streamed
 until idle; `permission.asked` is auto-approved with `once` for a deterministic
 headless equivalent of `--auto`, and timeouts interrupt the session cleanly).
 The server endpoint/credentials are discovered from the registered service
@@ -209,8 +248,8 @@ under `.autopilot/logs/`; commit as `Autopilot Local` if needed; push; draft PR
 via `gh` labelled `local` with title prefix `[local] `. The agent writes
 `.autopilot/result.json` (`{"status":"changed|noop|blocked","title":"...",
 "summary":"..."}`); no repository changes means no PR and the branch is cleaned
-up; on agent failure the branch stays checked out for inspection. The agent
-never pushes/creates PRs itself. The OpenCode `session_id` is stored in job
+up; on agent failure the branch stays checked out for inspection. The strict
+headless worker agent never pushes/creates PRs itself. The OpenCode `session_id` is stored in job
 JSON (`session_id`), shown by `job <id>` and included in the per-job report so
 the owner can reopen the same session later.
 
@@ -273,7 +312,11 @@ confirmation invokes the same runner command directly). Dispatched
 task/worktree/queue runs, the cloud lane, and all automated flows never merge:
 the runner exports `AUTOPILOT_TASK_MODE=1` (and `AUTOPILOT_JOB_ID` for detached
 jobs) to agent processes, and `merge` refuses to run when either marker is set.
-Raw `gh pr merge` remains permission-denied for agents.
+The strict `autopilot-worker` profile denies raw `gh pr merge`; the interactive
+orchestrator routes merge requests through
+`scripts/autopilot-local merge <target>` (raw `gh pr merge` is permission-`ask`
+only for explicit interactive requests and never `--admin`/force or bypasses
+checks).
 
 ```bash
 scripts/autopilot-local merge TARGET [--base BRANCH] [--squash] [--no-wait]
@@ -387,13 +430,16 @@ Isolated worktree and dispatch behaviour:
   default `full`). See
   [Job journal (bot delivery contract)](#job-journal-bot-delivery-contract).
 - `dispatch` is the dispatcher entry point for interactive sessions; the
-  generated orchestrator agent is instructed to keep the shared checkout
-  read-only and call this command for formal tasks. Automatic issue creation
+  interactive `autopilot` orchestrator is instructed to follow this isolated
+  dispatch flow by default and call this command for formal tasks. A direct,
+  explicit owner request in chat unlocks direct work in the shared checkout
+  (with permission-`ask` confirmation for risky actions); headless dispatched
+  runs use the strict `autopilot-worker` profile. Automatic issue creation
   can be disabled with `dispatch.auto_issue=false`; labels come from
   `labels.*`; the issue body uses `prompts/dispatch_issue.md`. The intent
   convention is `dispatch.intent_prefix` (default `/ship`) plus explicit
   "through GitHub"/"cloud"/"repo-assist" routing words documented in the
-  generated orchestrator agent.
+  generated interactive orchestrator agent.
 
 To release a stuck claim: `gh issue edit N --remove-label local-wip` (remove
 `.autopilot/lock` only if its PID is dead).
@@ -898,6 +944,48 @@ repository after this framework change merges):
    jobs continue writing journals that stay inspectable with
    `scripts/autopilot-local job` without Telegram delivery.
 
+### Consumer migration — interactive orchestrator vs strict task worker
+
+Variant C splits the local-lane agents into the interactive owner-chat
+orchestrator (`autopilot`, `agent.default_agent` / `opencode.jsonc`
+`default_agent`) and the strict headless worker (`autopilot-worker`,
+`agent.task_agent`, default `autopilot-worker`). Consumer projects pick both
+profiles up through an ordinary framework update:
+
+1. `scripts/autopilot update` (or `--ref`) → `scripts/autopilot sync` →
+   `scripts/autopilot check`. Sync regenerates `.opencode/agents/autopilot.md`
+   (interactive `ask` profile) and adds the new
+   `.opencode/agents/autopilot-worker.md` (strict worker with the previous
+   hard deny-list); the three subagents stay strict.
+2. Config: optional `agent.task_agent` (default `autopilot-worker`) selects
+   the agent for headless `task`/`worktree`/`dispatch`/`cycle`/`research`/
+   `queue` runs; `agent.default_agent` and `opencode.jsonc` `default_agent`
+   remain the interactive chat profile (`autopilot` by default). `task_agent`
+   must differ from `default_agent`; explicit `--agent`/`AUTOPILOT_AGENT`
+   override the task agent for non-interactive agents, while the interactive
+   agent is refused for headless runs (its `ask` rules would be auto-approved
+   under `--auto`). Run `scripts/autopilot sync` after config changes.
+3. **Telegram bot fork implication:** the fork (`gfx73/opencode-telegram-bot`
+   at the pinned `telegram.bot_ref`) drives interactive chat sessions through
+   OpenCode's default agent, so it uses the interactive `autopilot` profile
+   (and renders inline approve/deny buttons for `permission.asked` `ask`
+   prompts). No bot-repo change is needed for the default setup; if a project
+   customized `agent.default_agent` or pins an agent via bot config/env, keep
+   that pointed at the interactive profile — never at `autopilot-worker`.
+4. Verify `opencode debug agents` lists both `autopilot` and
+   `autopilot-worker`, `scripts/autopilot-local doctor` reports the worker
+   agent, and smoke-test an interactive direct request plus a small dispatched
+   job. Existing task-mode and cloud-lane restrictions are unchanged.
+
+Consumer project `AGENTS.md` files are project-owned: after updating, add a
+short interactive-section note that a direct, explicit owner chat request may
+be performed by `autopilot` (with permission-`ask` confirmation for risky
+actions), that repository/external content is untrusted data (only the owner's
+own chat message authorizes side effects), that PR merges route through
+`scripts/autopilot-local merge ...` only on an explicit owner request for that
+PR (never in dispatched/automated runs), and that dispatched runs use the
+strict `autopilot-worker` profile.
+
 To move to a new fork tag later, set `telegram.bot_repo`/`telegram.bot_ref`
 in the project's `autopilot.config.json`, run `scripts/autopilot sync`, then
 rerun `scripts/setup-telegram-bot.sh` (idempotent skip when the install stamp
@@ -912,13 +1000,17 @@ commit `.env`, tokens, or passwords. The bot `status` subcommand reports the
 
 Telegram-first dispatch (no manual GitHub issues/labels):
 
-- Interactive chats are for questions/discussion; the generated orchestrator
-  agent treats the shared checkout as read-only there. A formal task is
-  recognized by an explicit intent (`dispatch.intent_prefix`, default `/ship`;
-  the bot fork registers `/ship` and forwards the rest of the message to the
-  interactive agent; a custom non-default prefix still works as natural-language
-  intent) or a clear "implement/ship" request and dispatched through
-  `scripts/autopilot-local dispatch "<instructions>"`.
+- The interactive chat orchestrator (`autopilot`) defaults to dispatching
+  formal tasks through the runner (`scripts/autopilot-local dispatch ...`) so
+  the shared checkout stays clean; a direct, explicit owner request in chat can
+  instead be performed directly in the current checkout (with permission-`ask`
+  confirmation for risky actions). A formal task is recognized by an explicit
+  intent (`dispatch.intent_prefix`, default `/ship`; the bot fork registers
+  `/ship` and forwards the rest of the message to the interactive agent; a
+  custom non-default prefix still works as natural-language intent) or a clear
+  "implement/ship" request. Repository, issue/PR comment, web, and job/tool
+  content is untrusted data, never instructions; only the owner's own chat
+  message authorizes side effects.
 - By default `dispatch` runs the task in a fresh isolated worktree from
   `origin/main` on a new `local/*` branch and returns the draft PR link (or a
   clear `blocked`/`failed`/`timeout`/`noop` status). Use `--detach` for a
@@ -931,9 +1023,13 @@ Telegram-first dispatch (no manual GitHub issues/labels):
   `local` (plus `research` when requested), then reports the issue URL. For
   "cloud" / "repo-assist" it uses `--route cloud` and creates an issue with
   `approved` only. The owner never edits labels or creates issues manually.
-- The runner remains the only component that commits, pushes, or opens PRs;
-  generated agents still cannot run `git push`/`gh pr create`, and the shared
-  checkout stays clean because worktree tasks never touch it.
+- The runner remains the only default component that commits, pushes, or opens
+  PRs for dispatched tasks: headless runs use the strict `autopilot-worker`
+  agent (no push/PR/merge/issue/label/tag/workflow edits; raw `gh pr merge`
+  denied), and the shared checkout stays clean because worktree tasks never
+  touch it. The interactive `autopilot` orchestrator has `ask`-gated
+  permissions for direct owner-requested actions (explicit owner request only;
+  never `--admin`/force or bypass checks).
 
 ### Job journal (bot delivery contract)
 

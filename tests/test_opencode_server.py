@@ -1510,7 +1510,7 @@ class RunnerServerIntegrationTests(unittest.TestCase):
         self.assertEqual(outcome.url, "https://example.test/pull/77")
         self.assertEqual(outcome.session_id, "ses_fake_123")
         self.assertEqual(client.health_called, 1)
-        self.assertEqual(client.created["agent"], "autopilot")
+        self.assertEqual(client.created["agent"], "autopilot-worker")
         self.assertEqual(client.created["model"], "opencode-go/deepseek-v4.1-flash")
         self.assertTrue(client.created["directory"].endswith("autopilot/worktrees/" + Path(client.created["directory"]).name))
         self.assertNotEqual(Path(client.created["directory"]).resolve(), self.repo.resolve())

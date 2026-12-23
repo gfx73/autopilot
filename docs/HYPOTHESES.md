@@ -229,6 +229,33 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   follow-up explicit cleanup command, read-only `doctor` warning, and setup
   docs); no settings/branches changed in the research task.
 
+### H-008 — OpenCode v2 `ask` permissions let one interactive orchestrator be permissive while the headless worker stays strict
+- **Status:** validated
+- **Why it matters:** the local lane needs an owner-chat orchestrator that can
+  act on direct explicit requests (merge via runner, push/tags, issues/labels,
+  workflow/protected-doc edits, direct edits) without weakening task-mode
+  headless runs, which must stay hard-restricted.
+- **Hypothesis:** OpenCode v2 agent frontmatter supports `effect: ask`
+  (`Permission.Effect` = allow/deny/ask) rendered as an approval prompt (inline
+  approve/deny in the Telegram bot fork) and evaluated by rule order, so we can
+  split `autopilot` (secrets/sudo deny, risky actions ask) from a generated
+  `autopilot-worker` (all previous denies, no ask) selected by `agent.task_agent`.
+- **Method:** inspected the local OpenCode v2.2.5 binary schema
+  (`Permission.Effect` union `allow|deny|ask`, `Permission.Rule`
+  `{action, resource, effect}`), generated both agents and ran
+  `opencode debug agents` to confirm the frontmatter parses (`autopilot` rules
+  as `ask`, `autopilot-worker` as `deny`); added offline tests parsing generated
+  frontmatter, config validation, runner agent selection/CLI precedence, and
+  prompt rules.
+- **Result:** validated (2026-12-23): both profiles parse and select as
+  designed; runner defaults to `autopilot-worker` for headless modes while
+  `--agent`/`AUTOPILOT_AGENT` override for non-interactive agents; the runner
+  refuses selecting the interactive profile for headless runs (its `ask` rules
+  would otherwise be auto-approved under `--auto`) and config validation
+  requires `task_agent != default_agent`; task-mode/merge guards and suite pass.
+- **Decision:** adopt variant C (interactive `ask` orchestrator + strict
+  `autopilot-worker`).
+
 ## Active hypotheses
 
 (none beyond the above)

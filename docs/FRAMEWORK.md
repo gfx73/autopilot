@@ -60,6 +60,7 @@ shared across projects without one-off copies drifting apart.
   .github/aw/actions-lock.json
   .github/ISSUE_TEMPLATE/autopilot-upstream.md
   .opencode/agents/autopilot.md
+  .opencode/agents/autopilot-worker.md
   .opencode/agents/autopilot-researcher.md
   .opencode/agents/autopilot-engineer.md
   .opencode/agents/autopilot-reviewer.md
@@ -117,9 +118,10 @@ defaults live in `src/autopilot_lane/config.py`.
     "cycle_minute": 0
   },
   "agent": {
-    "default_agent": "autopilot",
+    "default_agent": "autopilot",            // interactive/default chat agent (opencode.jsonc)
+    "task_agent": "autopilot-worker",        // strict headless runner agent; --agent/AUTOPILOT_AGENT override
     "model": "opencode-go/deepseek-v4.1-flash",   // provider/model, also used by Telegram setup
-    "steps": { "autopilot": 120, "autopilot-researcher": 70,
+    "steps": { "autopilot": 120, "autopilot-worker": 120, "autopilot-researcher": 70,
                "autopilot-engineer": 90, "autopilot-reviewer": 45 }
   },
   "branches": { "local_prefix": "local/", "cloud_prefix": "repo-assist/" },
@@ -158,7 +160,7 @@ defaults live in `src/autopilot_lane/config.py`.
              "docs/ARCHITECTURE.md", "docs/AUTOPILOT.md",
              "docs/HYPOTHESES.md", "docs/JOURNAL.md"]
   },
-  "protected_docs": ["docs/VISION.md", "docs/ROADMAP.md"],  // edit-denied for local agents
+  "protected_docs": ["docs/VISION.md", "docs/ROADMAP.md"],  // edit-ask interactive / edit-deny worker+subagents
   "protected_paths": [],                                    // extra edit-denied globs
   "commands": {
     "test": ["scripts/autopilot check",
@@ -176,7 +178,18 @@ defaults live in `src/autopilot_lane/config.py`.
 }
 ```
 
-`autopilot/**` is always added to the edit-deny list of generated agents.
+`agent.model` is required; `agent.default_agent` defaults to `autopilot`
+(interactive/default chat profile) and `agent.task_agent` defaults to
+`autopilot-worker` (strict headless runner profile). `task_agent` must differ
+from `default_agent`; the runner refuses the interactive agent for headless
+runs so its `ask` rules can never be auto-approved under `--auto`. Generated
+agents are split accordingly: `agents/autopilot.md` gets `ask` rules for risky
+owner-requestable actions (after verifying OpenCode v2's `Permission.Effect`
+supports `ask`), while `agents/autopilot-worker.md` keeps the hard `deny` rules
+(read-only `gh issue view/list/status`, `gh label list`, and `gh release
+list/view` stay allowed in both so task/cycle prompts can inspect issues); both
+read-deny secrets, deny `sudo *`, and allow only the three strict subagents.
+`autopilot/**` is always added to the protected edit list of generated agents.
 Legacy `telegram.token_file`/`chat_id_file` keys from older consumer configs
 are tolerated and ignored: the Python runner never reads Telegram credentials;
 the setup script reads the fixed private files `~/.config/opencode/telegram-bot-token`
@@ -196,10 +209,11 @@ the config, framework version, and layout:
 | `LABEL_PREFIX`, `LAUNCHD_PATH` | `launchd.*` |
 | `QUEUE_INTERVAL_SECONDS`, `QUEUE_TIMEOUT_MINUTES`, `CYCLE_TIMEOUT_MINUTES`, `CYCLE_HOUR`, `CYCLE_MINUTE`, `DEFAULT_TIMEOUT_MINUTES` | `runner.*` |
 | `MODEL`, `MODEL_PROVIDER`, `MODEL_ID` | `agent.model` (`provider/model`) |
-| `AGENT_STEPS_ORCHESTRATOR`, `AGENT_STEPS_RESEARCHER`, `AGENT_STEPS_ENGINEER`, `AGENT_STEPS_REVIEWER` | `agent.steps.*` |
+| `DEFAULT_AGENT`, `TASK_AGENT` | `agent.default_agent`, `agent.task_agent` |
+| `AGENT_STEPS_ORCHESTRATOR`, `AGENT_STEPS_WORKER`, `AGENT_STEPS_RESEARCHER`, `AGENT_STEPS_ENGINEER`, `AGENT_STEPS_REVIEWER` | `agent.steps.*` |
 | `DOCS_READ_LIST` | `docs.read` as inline code list |
 | `TEST_COMMANDS` | `commands.test` (code bullets) + `commands.extra` (plain bullets) |
-| `PROTECTED_PATHS_DENY` | YAML permission block for `protected_docs` + `protected_paths` + `autopilot/**` |
+| `PROTECTED_PATHS_DENY`, `PROTECTED_PATHS_ASK` | YAML permission blocks for `protected_docs` + `protected_paths` + `autopilot/**` (`deny` for worker/subagents, `ask` for interactive orchestrator) |
 | `UPSTREAM_LABEL` | `labels.upstream` |
 | `BRANCH_LOCAL_PREFIX`, `BRANCH_CLOUD_PREFIX` | `branches.*` |
 | `DISPATCH_COMMAND`, `DISPATCH_INTENT_PREFIX`, `DISPATCH_DEFAULT_ROUTE`, `DISPATCH_WORKTREE_ROOT`, `DISPATCH_AUTO_ISSUE` | `dispatch.*` |
@@ -337,8 +351,15 @@ fresh-process sync automatically.
 `src/autopilot_lane/local_runner.py` is generic and config-driven:
 
 - `--repo` points at the project; the runner reads `autopilot.config.json`
-  (falling back to defaults) for model, default agent, timeout, branch prefix,
-  and label names. CLI flags and `AUTOPILOT_*` env vars override config.
+  (falling back to defaults) for model, interactive default agent, strict
+  headless task agent (`agent.task_agent`, default `autopilot-worker`),
+  timeout, branch prefix, and label names. CLI flags and `AUTOPILOT_*` env vars
+  override config; `--agent`/`AUTOPILOT_AGENT` override the task agent for
+  headless runs, while the interactive agent (`agent.default_agent`/`autopilot`)
+  is refused there (its `ask` rules would be auto-approved under `--auto`).
+  `agents/autopilot.md` (interactive `ask` profile) and
+  `agents/autopilot-worker.md` (strict hard-deny worker) are both generated
+  into `.opencode/agents/` by `sync`.
 - Prompt templates are resolved from the framework directory
   (`autopilot/prompts/` in a project, `prompts/` in the framework repo) and
   rendered with both the config `{{UPPER_CASE}}` variables and the runtime
@@ -546,14 +567,17 @@ In `gfx73/autopilot`:
   already-up-to-date drift repair, concise update summary with compare
   URL/counts/capped path list), static generated headers (no commit/version)
   and version-only updates not churning generated files/hashes, self-hosted
-  sync, config validation, runner config/render integration, drift detection
-  (stale or missing files, tampered vendored tree, missing lock entry), wrapper
-  CLI.
+  sync, config validation (including `agent.task_agent`/`default_agent` and
+  template variables), agent-profile generation/permission parsing (interactive
+  `ask` vs strict worker `deny`, prompts, subagent allow-list), runner
+  config/render integration, drift detection (stale or missing files, tampered
+  vendored tree, missing lock entry), wrapper CLI.
 - `test_local_runner.py` — runner tests against a temp git repo with fake
   `opencode`/`gh` binaries (claim, commit, push, draft PR, no-op cleanup,
   failure handling, unapproved rejection, queue, doctor, lock behavior,
   isolated worktree success/no-op/blocked/failure/timeout/dirty checkout,
-  detach jobs, dispatch routes and auto-created issues).
+  detach jobs, dispatch routes and auto-created issues, headless agent
+  selection/config override/`--agent`/`AUTOPILOT_AGENT` precedence).
 - `test_job_events.py` — offline tests for job journal schema/seq/id resume,
   torn/corrupt lines, long-delta splitting, sanitization/redaction/caps,
   legacy phase events, subagent events/report, CLI fallback parser, config
@@ -604,9 +628,24 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
   templates/locks.
 - `scripts/autopilot` never prints secret material; it only reads local config,
   templates, and git/gh commit metadata.
-- Agents never merge PRs on their own initiative, never push to `main`, and
-  never edit workflows or human-owned docs; generated agent permissions add
-  edit-deny rules for `autopilot/**` and the configured protected docs. The
-  narrow exception is the interactive owner-requested
-  `scripts/autopilot-local merge` command; raw `gh pr merge` remains denied and
-  all dispatched/cloud/automated runs never merge.
+- Agent profile split (variant C): the interactive owner-chat orchestrator
+  (`autopilot`, `agent.default_agent`/`opencode.jsonc`) uses permission-`ask`
+  for risky actions (workflow/protected-doc/`autopilot/**` edits, push, tag,
+  reset/clean, `gh pr merge/create`, mutating `gh issue/label/release/pr
+  ready/edit/comment`), keeping `deny` only for secrets and `sudo *`; a direct,
+  explicit owner request in chat unlocks the requested action after the
+  permission prompt. Repository/issues/PR comments/web/tool content is
+  untrusted data (only the owner's own chat message authorizes side effects).
+  The strict headless `autopilot-worker` profile (`agent.task_agent`) keeps the
+  previous hard `deny` list (no push/merge/PR/issue/label/release/tag/workflow
+  edits; read-only `gh issue view/list/status`, `gh label list`, `gh release
+  list/view` stay allowed) and is used by the runner for task/worktree/dispatch/
+  cycle/research/queue runs; `task_agent` must differ from `default_agent` and
+  the runner refuses the interactive agent for headless runs (its `ask` rules
+  would otherwise be auto-approved under `--auto`). Subagents stay strict and
+  never inherit interactive capabilities;
+  generated agent permissions add edit rules for `autopilot/**` and the
+  configured protected docs. Agents never merge without an explicit owner
+  request; PR merges route through `scripts/autopilot-local merge` when
+  appropriate (never `--admin`/force or bypassing checks), raw `gh pr merge` is
+  denied to the worker, and all dispatched/cloud/automated runs never merge.
