@@ -3,6 +3,48 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Self-hosted automatic VERSION bump workflow
+
+- Added `templates/github/workflows/version-bump.yml`; `scripts/autopilot sync`
+  now emits `.github/workflows/version-bump.yml` in self-hosted mode only
+  (`expected_files(..., self_hosted=True)`; consumer `self_hosted=False` omits
+  it and never gets a lock entry). New `workflow_yaml` generated kind prepends
+  the static `WORKFLOW_HEADER` comment (no version/commit). `repo-assist`
+  sources/compiled lock untouched.
+- Workflow: `pull_request: closed` merged into `main`, checks out `main` with
+  `fetch-depth: 0`, and delegates to `python3 -m autopilot_lane.versioning
+  decide` (`PYTHONPATH=src`), passing the PR base/merge commit SHAs and PR
+  number. `probe_git_state` in the helper gives the full offline-testable
+  decision (base vs merge diff for manual overrides, non-bump `VERSION` change
+  after merge treated as manual override, per-PR `(PR #N)` bump commit for
+  re-run idempotency, so queued merges still bump from current `main`). Writes
+  the new `VERSION`, runs `scripts/autopilot check`, commits as
+  `github-actions[bot]` with `chore(version): bump VERSION to X.Y.Z (PR #N)
+  [skip ci]` (generated via `versioning commit-subject`), and pushes to `main`
+  under concurrency group `version-bump-main` with fetch/rebase retries.
+  Permissions `contents: write` + `pull-requests: read`; checkout token
+  `VERSION_BUMP_TOKEN || AUTOPILOT_VERSION_TOKEN || GITHUB_TOKEN` with a clear
+  error pointing at the secret if a protected `main` rejects the push.
+  Documented limits: GitHub keeps one running + one pending run per concurrency
+  group (late pending bumps can be replaced in a 3+ merge burst; verify
+  `VERSION`), and fork-origin PRs are skipped by the job guard.
+- New `src/autopilot_lane/versioning.py` (stdlib only): strict `X.Y.Z`
+  parse/validate, default patch bump, PR labels `version:major`/`version:minor`/
+  `version:patch`/`version:skip` (conflicting or unknown `version:*` fail
+  clearly, validated even on skip paths), manual `VERSION` change,
+  already-bumped, and `github-actions[bot]` skips; git history probing;
+  canonical commit-subject formatter; CLI writes
+  `action`/`reason`/`current`/`next`/`bump` to `$GITHUB_OUTPUT`.
+- Tests: added `tests/test_versioning.py` (parse/bump, labels, decisions,
+  commit-subject roundtrip/validation, temp-git-repo `probe_git_state` cases,
+  CLI and `-m` invocation) and self-hosted/consumer sync guards in
+  `tests/test_sync.py`. Updated `AGENTS.md`, `docs/AUTOPILOT.md`,
+  `docs/FRAMEWORK.md`, `README.md`. VERSION bumped to 0.3.4: this PR changes
+  `VERSION` itself, so the new workflow will treat the merge as a manual
+  override and skip an extra bump.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`, full unittest
+  suite, YAML sanity parse, `gh aw validate repo-assist`.
+
 ## 2026-12-23 — Live-streaming Telegram notifications via OpenCode v2 server events
 
 - Replaced the `messages`/`compact`/`off` notification set with feature-preset

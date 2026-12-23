@@ -26,10 +26,13 @@ data, domain research, or private project names here.
   `README.md`, `AGENTS.md`, `opencode.jsonc`.
 - **Generated (do not hand-edit):** `.github/workflows/repo-assist.md`,
   `.github/workflows/repo-assist.lock.yml`, `.github/workflows/shared/opencode.md`,
+  `.github/workflows/version-bump.yml` (self-hosted only),
   `.github/aw/actions-lock.json`, `.opencode/agents/*.md`, `scripts/*`,
   `ops/launchd/*.plist.template`, `.github/ISSUE_TEMPLATE/autopilot-upstream.md`.
   They carry `DO NOT EDIT` headers (or are compiled by gh-aw). Edit the
   corresponding source/template and run `scripts/autopilot sync`.
+  `version-bump.yml` comes from `templates/github/workflows/version-bump.yml`
+  and is never emitted for consumer projects.
 - `prompts/` doubles as the local-runner prompt template source and the
   framework's own prompts; `sync` deliberately does not rewrite it in this
   repository (consumers get generated copies with a `DO NOT EDIT` header).
@@ -63,8 +66,15 @@ data, domain research, or private project names here.
   user-facing behaviour or the layout changes.
 - Record changes in `docs/JOURNAL.md` (newest first); framework hypotheses and
   their validation go into `docs/HYPOTHESES.md`.
-- Bump `VERSION` for notable framework changes (consumers pin the commit SHA in
-  `autopilot.lock.json` and display `autopilot/VERSION`).
+- `VERSION`: bumped automatically on merge to `main` by the self-hosted
+  `.github/workflows/version-bump.yml` workflow (default patch; override with PR
+  labels `version:major`, `version:minor`, `version:patch`, or opt out with
+  `version:skip`). A PR that changes `VERSION` itself is treated as an
+  intentional manual override and the workflow skips the bump; prefer labels
+  over hand edits. If `main` is protected, a `VERSION_BUMP_TOKEN` (or
+  `AUTOPILOT_VERSION_TOKEN`) repository secret must hold a token allowed to
+  push to `main`; see `docs/AUTOPILOT.md`. Consumers pull the new
+  `autopilot/VERSION` via `scripts/autopilot update` (their lock pin).
 
 ## Lanes and labels
 

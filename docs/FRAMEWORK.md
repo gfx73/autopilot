@@ -383,10 +383,25 @@ fresh-process sync automatically.
 
 In `gfx73/autopilot`:
 
-- `scripts/autopilot sync` renders `.github/workflows/*.md`, `.opencode/agents/*`,
-  `scripts/*`, `ops/launchd/*`, `.github/ISSUE_TEMPLATE/*` from `workflows/`,
-  `agents/`, `templates/`, plus the repo's own `autopilot.config.json`; it skips
+- `scripts/autopilot sync` renders `.github/workflows/*.md`,
+  `.github/workflows/version-bump.yml`, `.opencode/agents/*`, `scripts/*`,
+  `ops/launchd/*`, `.github/ISSUE_TEMPLATE/*` from `workflows/`, `agents/`,
+  `templates/`, plus the repo's own `autopilot.config.json`; it skips
   `prompts/` (template source) and writes no lock.
+- `.github/workflows/version-bump.yml` is self-hosted-only (source
+  `templates/github/workflows/version-bump.yml`; `expected_files(...,
+  self_hosted=False)` omits it so consumer projects never receive it). On a PR
+  merge to `main`, `src/autopilot_lane/versioning.py`
+  (`python3 -m autopilot_lane.versioning decide`) chooses the semver bump:
+  default `patch`; PR labels `version:major`, `version:minor`, `version:patch`
+  override it and `version:skip` opts out; a PR that already changed `VERSION`
+  is skipped as an intentional manual override, and re-runs detect the existing
+  bump commit for that PR (`(PR #N)`). The workflow writes the new `VERSION`, runs
+  `scripts/autopilot check` before committing as `github-actions[bot]`, and
+  pushes to `main` under a `version-bump-main` concurrency group (GitHub queues
+  at most one pending run per group; verify `VERSION` after rapid merge bursts).
+  Fork-origin PRs are skipped. Token, fork-PR, and protected-branch details are
+  in `docs/AUTOPILOT.md`.
 - `scripts/autopilot check` verifies the same generated files until
   `gh aw compile repo-assist` updates the compiled artifacts.
 - Workflow changes: edit `workflows/` → `scripts/autopilot sync` →
@@ -431,6 +446,11 @@ In `gfx73/autopilot`:
   and `run_server_agent` completion/permission/timeout/abort behavior.
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
+- `test_versioning.py` — offline tests for the self-hosted VERSION bump logic
+  (strict semver parsing/bumps, PR label overrides/conflicts/unknown labels,
+  manual-change/already-bumped/bot-actor skips, commit-subject roundtrip,
+  temp-git-repo history probing for manual overrides/queued merges/re-runs,
+  CLI `$GITHUB_OUTPUT` and error exits).
 - `test_text.py` — `slugify`/`word_count`.
 
 ```bash

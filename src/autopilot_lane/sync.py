@@ -76,7 +76,7 @@ class GeneratedFile:
     """One framework-owned output file in a project repository."""
 
     source: str  # path relative to the framework directory
-    kind: str  # script | yaml_frontmatter | workflow_md | prompt | issue_template | plist | verbatim
+    kind: str  # script | yaml_frontmatter | workflow_md | workflow_yaml | prompt | issue_template | plist | verbatim
 
 
 # -- hashing ---------------------------------------------------------------
@@ -227,6 +227,17 @@ def expected_files(cfg: dict[str, Any], fw: Path, self_hosted: bool) -> dict[str
     )
     files[".github/aw/actions-lock.json"] = GeneratedFile(".github/aw/actions-lock.json", "verbatim")
 
+    # Self-hosted-only workflow: consumer projects never receive the framework
+    # repository's automatic VERSION bump workflow.
+    if self_hosted:
+        require(
+            fw / "templates" / "github" / "workflows" / "version-bump.yml",
+            "templates/github/workflows/version-bump.yml",
+        )
+        files[f"{layout['workflows']}/version-bump.yml"] = GeneratedFile(
+            "templates/github/workflows/version-bump.yml", "workflow_yaml"
+        )
+
     agents_dir = fw / "agents"
     if not agents_dir.is_dir():
         raise SyncError(f"framework agents directory missing: {agents_dir}")
@@ -291,6 +302,8 @@ def apply_header(kind: str, text: str, header: str) -> str:
         if not text.startswith("---\n"):
             raise SyncError("workflow template must start with YAML frontmatter ('---')")
         return "---\n# " + WORKFLOW_HEADER + "\n" + text[4:]
+    if kind == "workflow_yaml":
+        return "# " + WORKFLOW_HEADER + "\n" + text
     if kind == "yaml_frontmatter":
         if not text.startswith("---\n"):
             raise SyncError("template must start with YAML frontmatter ('---')")

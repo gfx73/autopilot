@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -152,6 +153,10 @@ class VendorAndSyncTests(SyncTestBase):
             self.assertTrue((self.consumer / target).is_file(), target)
             self.assertIn(target, lock["generated"])
             self.assertIn("sha256", lock["generated"][target])
+
+        # The self-hosted-only VERSION bump workflow is never generated for consumers.
+        self.assertNotIn(".github/workflows/version-bump.yml", lock["generated"])
+        self.assertFalse((self.consumer / ".github" / "workflows" / "version-bump.yml").exists())
 
         agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
         self.assertTrue(agent.startswith("---\n# DO NOT EDIT:"))
@@ -694,6 +699,81 @@ class SelfHostedFrameworkTests(unittest.TestCase):
             init_git(fw)
             with self.assertRaises(sync_mod.SyncError):
                 run_capture(sync_mod.update_repo, fw, source=fw)
+
+    def test_version_bump_workflow_is_generated_only_for_self_hosted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fw = Path(tmp) / "framework"
+            copy_framework(fw)
+            workflow_path = fw / ".github" / "workflows" / "version-bump.yml"
+            self.assertTrue(workflow_path.is_file())
+            content = workflow_path.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("# " + sync_mod.WORKFLOW_HEADER + "\n"))
+            self.assertNotIn(FRAMEWORK_VERSION, content.splitlines()[0])
+            # Thin workflow: trigger/checkout guards plus the tested Python helper.
+            self.assertIn("types: [closed]", content)
+            self.assertIn("github.event.pull_request.merged == true", content)
+            self.assertIn("github.event.pull_request.base.ref == 'main'", content)
+            self.assertIn("ref: main", content)
+            self.assertIn("fetch-depth: 0", content)
+            self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", content)
+            self.assertIn("contents: write", content)
+            self.assertIn("pull-requests: read", content)
+            self.assertIn("concurrency:", content)
+            self.assertIn("secrets.VERSION_BUMP_TOKEN", content)
+            self.assertIn("secrets.AUTOPILOT_VERSION_TOKEN", content)
+            self.assertIn("secrets.GITHUB_TOKEN", content)
+            self.assertIn("python3 -m autopilot_lane.versioning decide", content)
+            self.assertIn("commit-subject", content)
+            self.assertIn('--base-sha "$BASE_SHA"', content)
+            self.assertIn('--merged-sha "$MERGED_SHA"', content)
+            self.assertIn('--pr-number "$PR_NUMBER"', content)
+            self.assertIn("scripts/autopilot check", content)
+            self.assertIn('--version "$NEXT_VERSION" --pr "$PR_NUMBER"', content)
+            self.assertIn("version:major", content)
+            self.assertIn("fork", content)
+            self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", content)
+            # GitHub expressions must survive template rendering untouched.
+            self.assertIn("secrets.VERSION_BUMP_TOKEN || secrets.AUTOPILOT_VERSION_TOKEN || secrets.GITHUB_TOKEN", content)
+            self.assertIn("${{ steps.decide.outputs.next }}", content)
+            self.assertIn("${{ join(github.event.pull_request.labels.*.name, ',') }}", content)
+            self.assertIn("${{ github.event.pull_request.base.sha }}", content)
+            self.assertIn("${{ github.event.pull_request.number }}", content)
+            # No unresolved template placeholders (ignoring GitHub ${{ ... }} expressions).
+            self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", content))
+
+            cfg = load_config(fw)
+            self_included = sync_mod.expected_files(cfg, fw, True)
+            self.assertIn(".github/workflows/version-bump.yml", self_included)
+            self.assertEqual(
+                self_included[".github/workflows/version-bump.yml"].source,
+                "templates/github/workflows/version-bump.yml",
+            )
+            consumer_files = sync_mod.expected_files(cfg, fw, False)
+            self.assertNotIn(".github/workflows/version-bump.yml", consumer_files)
+
+            # Missing generated workflow fails check; sync restores it verbatim.
+            workflow_path.unlink()
+            code, out = run_capture(sync_mod.check_repo, fw)
+            self.assertEqual(code, 1)
+            self.assertIn("missing generated file", out)
+            self.assertIn(".github/workflows/version-bump.yml", out)
+            code, out = run_capture(sync_mod.sync_repo, fw)
+            self.assertEqual(code, 0, out)
+            self.assertIn("updated: .github/workflows/version-bump.yml", out)
+            self.assertEqual(workflow_path.read_text(encoding="utf-8"), content)
+            code, out = run_capture(sync_mod.check_repo, fw)
+            self.assertEqual(code, 0, out)
+
+            # Editing the template regenerates only the workflow and keeps the static header.
+            template = fw / "templates" / "github" / "workflows" / "version-bump.yml"
+            template.write_text(template.read_text(encoding="utf-8") + "# extra note\n", encoding="utf-8")
+            code, out = run_capture(sync_mod.check_repo, fw)
+            self.assertEqual(code, 1)
+            self.assertIn("stale generated file", out)
+            self.assertIn(".github/workflows/version-bump.yml", out)
+            code, out = run_capture(sync_mod.sync_repo, fw)
+            self.assertEqual(code, 0, out)
+            self.assertIn("# extra note", workflow_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

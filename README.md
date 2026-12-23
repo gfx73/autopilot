@@ -38,12 +38,14 @@ templates/
                            setup-telegram-bot, setup-labels
   launchd/                 queue/cycle/telegram-bot plist templates
   github/ISSUE_TEMPLATE/   autopilot-upstream.md issue template
+  github/workflows/        version-bump.yml (self-hosted-only auto VERSION bump)
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR)
   notifications.py         Telegram streaming notifications + safe event formatting
   opencode_server.py       local OpenCode v2 server API/SSE client + event translation
   sync.py                  sync / check / update CLI
+  versioning.py            semver VERSION bump decision logic (version-bump.yml helper)
 tests/                     unittest suite (stdlib only, no network)
 docs/                      framework docs + the framework's own overlay docs
 VERSION                    framework version (pinned in consumers' lock file)
@@ -51,11 +53,13 @@ autopilot.config.json      this repository's own config (self-hosted)
 ```
 
 The framework repository is **self-hosted**: the root files
-`.github/workflows/{repo-assist.md,repo-assist.lock.yml,shared/opencode.md}`,
+`.github/workflows/{repo-assist.md,repo-assist.lock.yml,shared/opencode.md,version-bump.yml}`,
 `.github/aw/actions-lock.json`, `.opencode/agents/*.md`, `scripts/*`,
 `ops/launchd/*.plist.template`, and `.github/ISSUE_TEMPLATE/autopilot-upstream.md`
 are generated from the templates above by `scripts/autopilot sync`
 (`prompts/` is the template source here, so it is not rewritten in place).
+`.github/workflows/version-bump.yml` is self-hosted-only; consumers never
+receive it.
 
 ## Using the framework in a project
 
@@ -102,6 +106,18 @@ gh aw compile repo-assist
 ```
 
 ## Development (this repository)
+
+Framework `VERSION` is bumped automatically when a PR is merged into `main` by
+the self-hosted `.github/workflows/version-bump.yml` workflow (generated from
+`templates/github/workflows/version-bump.yml`; consumer projects do not receive
+it). Default is a patch bump; override with PR labels `version:major`,
+`version:minor`, `version:patch`, opt out with `version:skip`, or change
+`VERSION` manually in the PR so the workflow treats it as an intentional
+override and skips. If `main` is protected, configure a `VERSION_BUMP_TOKEN` (or
+`AUTOPILOT_VERSION_TOKEN`) secret with a token allowed to push to `main`. See
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#automatic-version-bumps-self-hosted).
+Consumer projects still refresh their lock and `autopilot/VERSION` via
+`scripts/autopilot update`.
 
 Python 3.11+, standard library only; shell scripts are POSIX `sh`.
 
