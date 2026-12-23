@@ -28,7 +28,7 @@ Both lanes and the human append entries. Newest first.
   branch verification; cloud-lane `repo-assist/*` PRs rely solely on the repo
   setting; local worktree cleanup and TTL pruning cover local branches only.
 - Recommendation recorded in `docs/research/2026-12-23-automatic-branch-deletion.md`
-  and H-006 in `docs/HYPOTHESES.md`: enable `delete_branch_on_merge` for
+  and H-007 in `docs/HYPOTHESES.md`: enable `delete_branch_on_merge` for
   `gfx73/autopilot` and recommend it in `docs/AUTOPILOT.md` setup; keep
   `merge --delete-branch` and add open-PR/stacked-base safeguards; add an
   explicit conservative owner-run cleanup command (not in `sync`/`doctor`) that
@@ -37,8 +37,41 @@ Both lanes and the human append entries. Newest first.
   them, protects `main`/`memory/*`/active worktrees; future read-only `doctor`
   warning. No repo settings changed, no branches deleted, no code changes.
 - Docs updated: `docs/AUTOPILOT.md` (branch deletion/cleanup guidance + setup
-  step), `docs/HYPOTHESES.md` (H-006), this entry, and the research report.
+  step), `docs/HYPOTHESES.md` (H-007), this entry, and the research report.
   Checks: `scripts/autopilot check` and full unittest suite.
+
+## 2026-12-23 — Research: consolidate Telegram bot into a TypeScript fork
+
+- Researched upstream `grinev/opencode-telegram-bot` at v0.31.0
+  (`3841f745...`, 2026-12-16) from a temp clone, mapped modules/extension
+  points, and verified local feasibility: `npm ci` (temp npm cache due
+  root-owned `~/.npm`), build, typecheck, lint, and tests pass — 237 test
+  files / 3916 passed / 7 skipped at v0.31.0 (239 / 3932 / 7 on upstream
+  `main`, two commits ahead with `/opencode_update`), Node v26.15.1.
+- Inventoried the Python Telegram stack (`notifications.py` 1692 lines,
+  Telegram parts of `opencode_server.py`/`local_runner.py`, setup/launchd,
+  tests/docs): classified duplicates vs owner-approved behavior to port.
+  Upstream already implements the 1s/2s/5s/10s progressive throttle, rich/
+  plain rendering + 4096-safe chunking/fallback, expandable reasoning,
+  inline permissions/questions, session attach/background tracking,
+  scheduled `/task`, and subagent cards; gaps are job journal/modes
+  (`full`/`compact`/`slim`/`off`), `/jobs`/`/job`, native owner-confirmed
+  `/merge`, `/ship` (currently rejected as unknown command), multi-project
+  job scanning, and child-session journal tracking (Python drops child
+  sessions).
+- Recommendation: separate public fork repo `gfx73/opencode-telegram-bot`
+  (MIT fork, pinned tag/install wrapper, keep app home for settings state),
+  not a submodule/vendored copy (H-001/H-002); Python runner becomes
+  Telegram-free and writes a durable sanitized job journal
+  (`.autopilot/jobs/<id>.json` + `<id>.events.jsonl`) that the fork tails and
+  renders; `/merge` confirms inline and invokes `scripts/autopilot-local
+  merge` (issue #17) in the current/main project without task-mode markers.
+- Deliverables: `docs/research/01-telegram-bot-consolidation.md` (full
+  source map, options comparison, schema/UX/config design, PR-sized
+  milestones, commands/tests/risks) and `docs/HYPOTHESES.md` H-006
+  (`validated`). No code, fork, repo, PR, or Telegram messages created
+  (research/planning task only). Verified: `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
 ## 2026-12-23 — Owner-confirmed merge command (`autopilot-local merge`)
 

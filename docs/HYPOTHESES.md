@@ -127,7 +127,52 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
 - **Decision:** adopt v2 server event streaming as the default live-progress
   source; keep the documented CLI fallback (`opencode.transport=auto`).
 
-### H-006 — GitHub auto-delete head branches plus conservative cleanup removes merged branches safely
+### H-006 — A TypeScript fork of opencode-telegram-bot + file job journal replaces Python Telegram
+- **Status:** validated
+- **Why it matters:** the local lane currently duplicates the upstream bot's
+  Telegram transport, streaming, formatting, throttle, and permission handling in
+  Python, while the owner's primary chat interface is the TypeScript
+  `@grinev/opencode-telegram-bot`; duplicated layers drift and split behavior.
+- **Hypothesis:** all Telegram functionality can live in one TypeScript fork of
+  `grinev/opencode-telegram-bot` (separate public repo, pinned install) and the
+  Python runner can stop calling the Bot API, emitting a durable sanitized job
+  journal (`.autopilot/jobs/<id>.json` + `<id>.events.jsonl`) that the fork
+  renders with its existing streaming/formatting primitives, including
+  `full`/`compact`/`slim`/`off` modes, subagent child sessions, `/jobs`/`/job`,
+  and owner-confirmed `/merge`.
+- **Method:** cloned upstream at tag `v0.31.0`
+  (`3841f74546898cbc2968809b02810dd96f6ccec3`) and inspected source; ran
+  `npm ci`, `npm run build`, `npm run typecheck`, `npm run lint`, and `npm test`
+  in a temp clone (temp npm cache; Node v26.15.1/npm 11.21.3); inventoried the
+  Python Telegram stack and mapped each feature; compared separate fork,
+  submodule/vendoring, and patch/upstream options against H-001/H-002
+  precedent. Full report:
+  [`docs/research/01-telegram-bot-consolidation.md`](research/01-telegram-bot-consolidation.md).
+- **Result:** validated (2026-12-23). Upstream v0.31.0 already has the exact
+  1s/2s/5s/10s progressive throttle, rich/plain rendering and 4096-safe
+  chunking/fallback, expandable reasoning entities, inline permission/question
+  menus, session attach/background tracking, scheduled `/task` tasks, and
+  subagent cards (including child completion/error). Its suite passes locally:
+  237 test files / 3916 passed / 7 skipped (upstream `main`, two commits ahead,
+  adds `/opencode_update`: 239 files / 3932 passed / 7 skipped); build,
+  typecheck, and lint pass. Gaps are framework-specific: job journal/modes,
+  `/jobs`/`/job`, native `/merge`, `/ship` (currently rejected as an unknown
+  command), multi-project job scanning, and child-session journal tracking
+  (Python `V2EventTranslator._belongs` drops child sessions). The Python side
+  has ~4.4k lines of Telegram/streaming coupling (`notifications.py` 1692
+  lines, `test_notifications.py` 1530 lines). Separate fork beats
+  submodule/vendoring (H-001/H-002: no nested git/cloud-agent auth barrier and
+  no Node source bloat in every consumer `autopilot/` snapshot); file journal
+  beats local IPC because it is durable, auth-free, and covers CLI/launchd/
+  queue/offline jobs.
+- **Decision:** adopt a public separate fork (`gfx73/opencode-telegram-bot`,
+  MIT/attribution preserved, pinned tag/install wrapper, app home kept for
+  settings state) and the file job journal contract; Python keeps
+  runner/OpenCode control but loses all Bot API/credential/formatting code.
+  Implementation plan and milestones are in the report; fork creation awaits
+  owner approval.
+
+### H-007 — GitHub auto-delete head branches plus conservative cleanup removes merged branches safely
 - **Status:** validated
 - **Why it matters:** repository setting `delete_branch_on_merge` is `false` in
   `gfx73/autopilot`; 10 merged-PR `local/*` branches and 4 stale local merged

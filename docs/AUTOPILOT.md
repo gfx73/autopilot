@@ -341,7 +341,7 @@ baseline for every project (framework and consumers):
 Stale branches still remain from closed-unmerged PRs, failed local worktrees
 (kept until `dispatch.worktree_ttl_hours` pruning), and historical merges when
 the setting was off. Recommended follow-up design (not yet implemented, see
-`docs/research/2026-12-23-automatic-branch-deletion.md` and H-006): an explicit
+`docs/research/2026-12-23-automatic-branch-deletion.md` and H-007): an explicit
 owner-run cleanup command — not `sync` or a mutating `doctor` — that deletes
 only merged-PR branches scoped to `branches.local_prefix`/`cloud_prefix`,
 skips any branch referenced by an open PR as head or base (stacked-child
