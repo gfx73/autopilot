@@ -3,6 +3,28 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Fix update running sync with stale framework code
+
+- `scripts/autopilot update` now runs `sync` in a fresh Python subprocess with
+  the just-vendored `autopilot/src` first on `PYTHONPATH`, instead of reusing
+  config/rendering modules imported from the old vendored copy in the same
+  process. Updating a consumer whose new templates add placeholders (e.g.
+  `{{DISPATCH_INTENT_PREFIX}}` in v0.2.0) now regenerates all files in one
+  command; `--dry-run`, `--no-sync`, lock handling, and output are preserved.
+- Sync failures after vendoring raise a clear error stating that `autopilot/`
+  and `autopilot.lock.json` were already updated, with recovery guidance: fix
+  the cause and run `scripts/autopilot sync`, or restore both from git and
+  re-run `update`.
+- Added regression tests: an upstream update adding a new template variable
+  and generated template succeeds without manual sync (fresh
+  `scripts/autopilot check` passes), `--no-sync` defers generation to the new
+  CLI, sync failure reports recovery guidance, and already-up-to-date updates
+  repair drift with fresh-process sync. VERSION bumped to 0.2.1. Consumers
+  pinned to an older snapshot run that snapshot's old updater; updates where
+  new templates need new framework code (e.g. v0.1.0 → v0.2.x) still need one
+  manual `sync` (or an update run from a 0.2.1+ checkout) before the fixed
+  updater is in their vendor tree.
+
 ## 2026-12-23 — Telegram-first dispatch with isolated worktree runner
 
 - Local runner (`local_runner.py`): added `worktree` mode that fetches

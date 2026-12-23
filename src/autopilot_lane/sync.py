@@ -504,6 +504,74 @@ def _git_head(path: Path) -> str | None:
     return sha if re.fullmatch(r"[0-9a-f]{7,40}", sha) else None
 
 
+def _sync_from_vendored_framework(repo: Path, vendor: Path, *, out: Out, updated: bool) -> None:
+    """Run ``sync`` in a fresh process using the just-vendored framework code.
+
+    ``update_repo`` already imported config/rendering helpers from the *old*
+    vendored framework in this process. Running sync in-process after replacing
+    ``autopilot/`` would keep using those old helpers, so templates that
+    introduce a new ``{{UPPER_CASE}}`` variable would fail after the files were
+    rewritten. A fresh interpreter with the new ``autopilot/src`` first on
+    ``PYTHONPATH`` always renders with the new framework.
+    """
+
+    src = vendor / "src"
+    if not (src / "autopilot_lane" / "sync.py").is_file():
+        guidance = (
+            f"restore {VENDOR_DIRNAME}/ and {LOCK_FILENAME} from git and re-run `scripts/autopilot update`"
+            if updated
+            else f"restore {VENDOR_DIRNAME}/ from git and run `scripts/autopilot sync`"
+        )
+        raise SyncError(
+            f"vendored framework is missing {VENDOR_DIRNAME}/src/autopilot_lane/sync.py; {guidance}"
+        )
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(src) + (os.pathsep + existing if existing else "")
+    env["PYTHONSAFEPATH"] = "1"
+    argv = [sys.executable, "-P", "-m", "autopilot_lane.sync", "--repo", str(repo), "sync"]
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(repo),
+            env=env,
+            text=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError as exc:
+        detail = f"could not run sync with the updated framework ({exc})"
+        guidance = (
+            f"the vendored framework and {LOCK_FILENAME} were updated; fix the cause and run "
+            "`scripts/autopilot sync`"
+            if updated
+            else "fix the cause and run `scripts/autopilot sync`"
+        )
+        raise SyncError(f"{detail}; {guidance}") from exc
+    if proc.returncode != 0:
+        detail = "\n".join(
+            part for part in ((proc.stderr or "").strip(), (proc.stdout or "").strip()) if part
+        )[-1200:]
+        if updated:
+            message = (
+                f"sync failed after updating {VENDOR_DIRNAME}/ and {LOCK_FILENAME} "
+                f"(generated files may be stale): {detail or f'exit code {proc.returncode}'}\n"
+                f"fix the cause and run `scripts/autopilot sync`, or restore {VENDOR_DIRNAME}/ and "
+                f"{LOCK_FILENAME} from git and re-run `scripts/autopilot update`"
+            )
+        else:
+            message = (
+                f"sync failed: {detail or f'exit code {proc.returncode}'}\n"
+                "fix the cause and run `scripts/autopilot sync`"
+            )
+        raise SyncError(message)
+    for line in (proc.stdout or "").splitlines():
+        out(line)
+    for line in (proc.stderr or "").splitlines():
+        out(line)
+
+
 def _copy_vendor_tree(source: Path, target: Path) -> None:
     staging = target.parent / (target.name + ".new")
     if staging.exists():
@@ -576,7 +644,7 @@ def update_repo(
             if old_commit == commit and vendor.is_dir() and not dry_run:
                 out(f"already up to date: {upstream_repo}@{commit[:12]} (v{old_version})")
                 if not no_sync:
-                    return sync_repo(repo, out=out)
+                    _sync_from_vendored_framework(repo, vendor, out=out, updated=False)
                 return 0
             tmp_dir = Path(tempfile.mkdtemp(prefix="autopilot-update-"))
             clone_dir = tmp_dir / "upstream"
@@ -635,7 +703,7 @@ def update_repo(
         )
         out(f"vendored files changed: {len(changed)}")
         if not no_sync:
-            sync_repo(repo, out=out)
+            _sync_from_vendored_framework(repo, vendor, out=out, updated=True)
         else:
             out("skipping sync (--no-sync): run `scripts/autopilot sync` to regenerate project files")
 

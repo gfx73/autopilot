@@ -108,7 +108,7 @@ class VendorAndSyncTests(SyncTestBase):
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["repo"], "example/autopilot")
         self.assertEqual(lock["framework"]["commit"], head)
-        self.assertEqual(lock["framework"]["version"], "0.2.0")
+        self.assertEqual(lock["framework"]["version"], "0.2.1")
         self.assertEqual(lock["framework"]["vendored_at"], "autopilot")
         self.assertEqual(lock["framework"]["tree_sha256"], sync_mod.tree_sha256(self.consumer / "autopilot"))
 
@@ -349,6 +349,20 @@ class DriftDetectionTests(SyncTestBase):
 
 
 class UpdateTests(SyncTestBase):
+    def add_new_framework_feature(self, version: str = "0.3.0") -> str:
+        """Simulate an upstream update with a new template variable and file."""
+
+        (self.upstream / "VERSION").write_text(version + "\n", encoding="utf-8")
+        config = self.upstream / "src" / "autopilot_lane" / "config.py"
+        text = config.read_text(encoding="utf-8")
+        anchor = '        "DISPATCH_AUTO_ISSUE": "true" if dispatch.get("auto_issue", True) else "false",\n'
+        self.assertIn(anchor, text)
+        text = text.replace(anchor, anchor + '        "UPSTREAM_NEW_VARIABLE": "from-new-framework",\n', 1)
+        config.write_text(text, encoding="utf-8")
+        helper = self.upstream / "templates" / "scripts" / "new-helper.sh"
+        helper.write_text('#!/bin/sh\necho "{{UPSTREAM_NEW_VARIABLE}}"\n', encoding="utf-8")
+        return commit_all(self.upstream, "add new template variable and generated helper")
+
     def test_update_pulls_new_upstream_commit_and_dry_run_does_not_write(self) -> None:
         self.bootstrap()
         old_lock = self.read_lock()
@@ -363,7 +377,7 @@ class UpdateTests(SyncTestBase):
         self.assertEqual(code, 0, out)
         self.assertIn("dry-run", out)
         self.assertIn("0.3.0", out)
-        self.assertEqual((self.consumer / "autopilot" / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0")
+        self.assertEqual((self.consumer / "autopilot" / "VERSION").read_text(encoding="utf-8").strip(), "0.2.1")
         self.assertEqual(self.read_lock()["framework"]["commit"], old_lock["framework"]["commit"])
         self.assertEqual((self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8"), old_agent)
 
@@ -428,6 +442,113 @@ class UpdateTests(SyncTestBase):
         run_capture(sync_mod.sync_repo, self.consumer)
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 0, out)
+
+    def run_consumer_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.consumer / "scripts" / "autopilot"), *args],
+            cwd=self.consumer,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_update_syncs_with_newly_vendored_template_variable_and_file(self) -> None:
+        self.bootstrap()
+        new_head = self.add_new_framework_feature()
+
+        code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream)
+        self.assertEqual(code, 0, out)
+        self.assertIn("updated: scripts/new-helper.sh", out)
+        self.assertIn("sync:", out)
+
+        helper = self.consumer / "scripts" / "new-helper.sh"
+        self.assertTrue(helper.is_file())
+        content = helper.read_text(encoding="utf-8")
+        self.assertIn("from-new-framework", content)
+        self.assertNotIn("{{UPSTREAM_NEW_VARIABLE}}", content)
+        self.assertTrue(os.access(helper, os.X_OK))
+
+        lock = self.read_lock()
+        self.assertEqual(lock["framework"]["commit"], new_head)
+        self.assertEqual(lock["framework"]["version"], "0.3.0")
+        self.assertIn("scripts/new-helper.sh", lock["generated"])
+
+        # Fresh consumer CLI uses the newly vendored framework for check too.
+        proc = self.run_consumer_cli("check")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("check passed", proc.stdout)
+
+    def test_update_no_sync_with_new_framework_defers_generation_to_new_cli(self) -> None:
+        self.bootstrap()
+        new_head = self.add_new_framework_feature()
+
+        code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream, no_sync=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("skipping sync (--no-sync)", out)
+        self.assertEqual(self.read_lock()["framework"]["commit"], new_head)
+        self.assertEqual(self.read_lock()["framework"]["version"], "0.3.0")
+        self.assertFalse((self.consumer / "scripts" / "new-helper.sh").exists())
+
+        proc = self.run_consumer_cli("check")
+        self.assertEqual(proc.returncode, 1)
+
+        proc = self.run_consumer_cli("sync")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        helper = (self.consumer / "scripts" / "new-helper.sh").read_text(encoding="utf-8")
+        self.assertIn("from-new-framework", helper)
+        self.assertNotIn("{{UPSTREAM_NEW_VARIABLE}}", helper)
+
+        proc = self.run_consumer_cli("check")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("check passed", proc.stdout)
+
+    def test_update_sync_failure_reports_recovery_guidance(self) -> None:
+        self.bootstrap()
+        (self.upstream / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+        bad = self.upstream / "templates" / "scripts" / "bad-new.sh"
+        bad.write_text('#!/bin/sh\necho "{{UNDEFINED_UPSTREAM_VARIABLE}}"\n', encoding="utf-8")
+        new_head = commit_all(self.upstream, "add template with unknown variable")
+
+        with self.assertRaises(sync_mod.SyncError) as ctx:
+            run_capture(sync_mod.update_repo, self.consumer, source=self.upstream)
+        message = str(ctx.exception)
+        self.assertIn("sync failed after updating", message)
+        self.assertIn("UNDEFINED_UPSTREAM_VARIABLE", message)
+        self.assertIn("scripts/autopilot sync", message)
+        self.assertIn("restore autopilot/ and autopilot.lock.json", message)
+        # The vendor tree and lock were updated before sync failed; recovery is explicit.
+        self.assertEqual(self.read_lock()["framework"]["commit"], new_head)
+        self.assertFalse((self.consumer / "scripts" / "bad-new.sh").exists())
+
+    def test_update_already_up_to_date_runs_sync_with_vendored_framework(self) -> None:
+        head = self.add_new_framework_feature()
+        code, out = self.bootstrap()
+        self.assertEqual(code, 0, out)
+        missing = self.consumer / "prompts" / "local_task.md"
+        missing.unlink()
+
+        bin_dir = self.root / "bin-uptodate"
+        bin_dir.mkdir()
+        fake_gh = bin_dir / "gh"
+        fake_gh.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"api\" ]; then printf '%s\\n' \"$FAKE_SHA\"; exit 0; fi\n"
+            "echo \"unexpected gh args: $*\" >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_gh.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "FAKE_SHA": head,
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            code, out = run_capture(sync_mod.update_repo, self.consumer, upstream="example/autopilot", ref="main")
+        self.assertEqual(code, 0, out)
+        self.assertIn("already up to date", out)
+        self.assertIn("updated: prompts/local_task.md", out)
+        self.assertTrue(missing.is_file())
 
 
 class SelfHostedFrameworkTests(unittest.TestCase):

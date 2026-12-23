@@ -266,15 +266,30 @@ used; nothing secret is printed.
    and docs, which are never used as the project's config). The previous copy is
    kept until the new one is fully staged.
 4. Write `autopilot.lock.json` with the new repo/version/commit/tree hash.
-5. Run `sync` (unless `--no-sync`), print changed `autopilot/` files, the
-   working-tree status, and next steps (review, check/tests, commit, draft PR).
+5. Run `sync` (unless `--no-sync`) in a fresh subprocess with the newly
+   vendored `autopilot/src` first on `PYTHONPATH`, so rendering uses the new
+   framework code (new `{{UPPER_CASE}}` variables, templates, and generated
+   files) rather than modules already imported from the old vendored copy in
+   this process. Then print changed `autopilot/` files, the working-tree
+   status, and next steps (review, check/tests, commit, draft PR). If this sync
+   fails, `update` exits with an error that says `autopilot/` and
+   `autopilot.lock.json` were updated and how to recover (fix the cause and run
+   `scripts/autopilot sync`, or restore both from git and re-run `update`).
 6. `--dry-run` resolves and diffs the target tree without writing anything.
 7. If the lock already pins the target commit, prints `already up to date` and
-   still runs `sync` (repairs generated drift).
+   still runs `sync` in the same fresh-process way (repairs generated drift).
 
 `--source` accepts a local framework checkout (used for bootstrapping a new
 project before the first push, for development, and in tests). With no lock
 and no `autopilot/` yet, `update` bootstraps the vendored copy and lock.
+
+A consumer pinned to a snapshot older than this fix executes that snapshot's old
+`update` code; updates where the new templates need new framework code (for
+example v0.1.0 → v0.2.x adding `{{DISPATCH_INTENT_PREFIX}}`) still need one
+manual `scripts/autopilot sync` after the swap, or an `update` run from a
+0.2.1+ framework checkout (with or without `--source`). Once the consumer's
+vendor tree contains the fixed updater, subsequent updates use the
+fresh-process sync automatically.
 
 ## Local runner integration
 
@@ -322,7 +337,9 @@ In `gfx73/autopilot`:
 `tests/` (stdlib `unittest`, no network):
 
 - `test_sync.py` — temp-dir tests for vendoring/update (`--source`, fake `gh`
-  remote path, `--dry-run`, `--no-sync`), self-hosted sync, generated headers,
+  remote path, `--dry-run`, `--no-sync`, fresh-process sync after an update
+  adds a new template variable/generated file, sync-failure recovery guidance,
+  already-up-to-date drift repair), self-hosted sync, generated headers,
   config validation, runner config/render integration, drift detection (stale
   or missing files, tampered vendored tree, missing lock entry), wrapper CLI.
 - `test_local_runner.py` — runner tests against a temp git repo with fake
