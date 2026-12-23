@@ -107,8 +107,12 @@ Framework improvements must not live only in a project.
    so the project issue can be closed after the update PR lands.
 5. **Pulling an improvement into a project**: `scripts/autopilot update`
    (latest `main` or `--ref <sha/tag>`) vendors the new commit, updates
-   `autopilot.lock.json`, regenerates root files, and prints the diff/next
-   steps. Review, run `scripts/autopilot check` + project tests +
+   `autopilot.lock.json`, regenerates root files with the newly vendored
+   framework code in a fresh process (so new template variables/files work in
+   one command), and prints the diff/next steps. If sync fails after `autopilot/`
+   and the lock were replaced, the error states how to recover: fix the cause
+   and run `scripts/autopilot sync`, or restore both from git and re-run
+   `update`. Review, run `scripts/autopilot check` + project tests +
    `scripts/autopilot-local doctor`, commit and open a draft PR. For workflow
    changes, the compiled lock ships from upstream; verify with
    `gh aw validate repo-assist` and (if needed) `gh aw compile repo-assist`.
