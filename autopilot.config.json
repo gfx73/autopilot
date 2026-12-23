@@ -20,6 +20,15 @@
     "local_prefix": "local/",
     "cloud_prefix": "repo-assist/"
   },
+  "dispatch": {
+    "default_route": "local",
+    "command": "scripts/autopilot-local",
+    "intent_prefix": "/ship",
+    "worktree_root": ".autopilot/worktrees",
+    "job_root": ".autopilot/jobs",
+    "worktree_ttl_hours": 72,
+    "auto_issue": true
+  },
   "docs": {
     "read": [
       "AGENTS.md",

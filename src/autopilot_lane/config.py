@@ -67,6 +67,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "research": "research",
         "upstream": "autopilot-upstream",
     },
+    "dispatch": {
+        "default_route": "local",
+        "command": "scripts/autopilot-local",
+        "intent_prefix": "/ship",
+        "worktree_root": ".autopilot/worktrees",
+        "job_root": ".autopilot/jobs",
+        "worktree_ttl_hours": 72,
+        "auto_issue": True,
+    },
     "telegram": {
         "projects_root": "~/opencode",
         "locale": "ru",
@@ -147,6 +156,31 @@ def validate_config(cfg: dict[str, Any]) -> None:
     read = docs.get("read", [])
     if not isinstance(read, list) or not all(isinstance(item, str) for item in read):
         problems.append("docs.read must be a list of paths")
+    dispatch = cfg.get("dispatch")
+    if dispatch is not None and not isinstance(dispatch, dict):
+        problems.append("dispatch must be an object")
+    else:
+        dispatch = dispatch or {}
+        if dispatch.get("default_route", "local") not in ("local", "queue", "cloud"):
+            problems.append("dispatch.default_route must be local, queue, or cloud")
+        for key in ("command", "intent_prefix"):
+            value = dispatch.get(key, "")
+            if not isinstance(value, str) or not value.strip():
+                problems.append(f"dispatch.{key} must be a non-empty string")
+        for key in ("worktree_root", "job_root"):
+            value = dispatch.get(key, "")
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or value.startswith("/")
+                or ".." in value.split("/")
+            ):
+                problems.append(f"dispatch.{key} must be a relative path inside the project")
+        ttl = dispatch.get("worktree_ttl_hours", 72)
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl < 0:
+            problems.append("dispatch.worktree_ttl_hours must be a non-negative number")
+        if not isinstance(dispatch.get("auto_issue", True), bool):
+            problems.append("dispatch.auto_issue must be true or false")
     if problems:
         raise ConfigError("invalid " + CONFIG_FILENAME + ": " + "; ".join(problems))
 
@@ -255,6 +289,7 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
     telegram = cfg.get("telegram") or {}
     labels = cfg.get("labels") or {}
     branches = cfg.get("branches") or {}
+    dispatch = cfg.get("dispatch") or {}
     docs = (cfg.get("docs") or {}).get("read") or []
     steps = (cfg.get("agent") or {}).get("steps") or {}
 
@@ -284,6 +319,11 @@ def template_variables(cfg: dict[str, Any], fw: Path) -> dict[str, str]:
         "UPSTREAM_LABEL": str(labels.get("upstream", "autopilot-upstream")),
         "BRANCH_LOCAL_PREFIX": str(branches.get("local_prefix", "local/")),
         "BRANCH_CLOUD_PREFIX": str(branches.get("cloud_prefix", "repo-assist/")),
+        "DISPATCH_COMMAND": str(dispatch.get("command", "scripts/autopilot-local")),
+        "DISPATCH_INTENT_PREFIX": str(dispatch.get("intent_prefix", "/ship")),
+        "DISPATCH_DEFAULT_ROUTE": str(dispatch.get("default_route", "local")),
+        "DISPATCH_WORKTREE_ROOT": str(dispatch.get("worktree_root", ".autopilot/worktrees")),
+        "DISPATCH_AUTO_ISSUE": "true" if dispatch.get("auto_issue", True) else "false",
     }
     for agent_name, count in steps.items():
         variables[_steps_var_name(str(agent_name))] = str(count)

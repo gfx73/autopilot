@@ -3,6 +3,31 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Telegram-first dispatch with isolated worktree runner
+
+- Local runner (`local_runner.py`): added `worktree` mode that fetches
+  `origin/main`, creates a temporary linked worktree under
+  `.autopilot/worktrees/` on a fresh `local/*` branch, runs the normal
+  agent/result/commit/push/draft-PR pipeline there, and removes it on
+  success/no-op/blocked (keeps it on failure/timeout for inspection). The main
+  checkout is never touched, so a dirty interactive checkout no longer blocks
+  tasks; optional `--issue N` keeps `approved` check, `local-wip` claim/comments
+  and `Closes #N` semantics.
+- Added `dispatch` routes: `local` (default isolated worktree), `queue`
+  (auto-create GitHub issue with `approved`+`local`, optional `research`) and
+  `cloud` (auto-create issue with `approved` only) using the new
+  `prompts/dispatch_issue.md` template; `--detach` runs a background job with
+  JSON status/log files under `.autopilot/jobs/` and `job <id> [--json]` reads
+  it (no Telegram tokens exposed to repo scripts).
+- Config: new `dispatch.*` block (route, command, intent_prefix `/ship`,
+  worktree_root, job_root, worktree_ttl_hours, auto_issue) with validation and
+  `DISPATCH_*` template variables; generated orchestrator agent now documents
+  read-only interactive sessions and the explicit `/ship` dispatch convention.
+- Tests: offline coverage for worktree success (origin/main base), no-op,
+  blocked, failure, timeout, dirty main checkout, issue claim/close, detach job
+  status, all dispatch routes, auto-issue disabled, missing job, plus sync
+  template/config validation. VERSION bumped to 0.2.0.
+
 ## 2026-12-23 — Canonical framework extracted; game-trader migrated
 
 - Created upstream `gfx73/autopilot` (initially private, made public the same

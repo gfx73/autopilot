@@ -108,7 +108,7 @@ class VendorAndSyncTests(SyncTestBase):
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["repo"], "example/autopilot")
         self.assertEqual(lock["framework"]["commit"], head)
-        self.assertEqual(lock["framework"]["version"], "0.1.0")
+        self.assertEqual(lock["framework"]["version"], "0.2.0")
         self.assertEqual(lock["framework"]["vendored_at"], "autopilot")
         self.assertEqual(lock["framework"]["tree_sha256"], sync_mod.tree_sha256(self.consumer / "autopilot"))
 
@@ -135,6 +135,7 @@ class VendorAndSyncTests(SyncTestBase):
             "prompts/local_issue.md",
             "prompts/local_research.md",
             "prompts/local_task.md",
+            "prompts/dispatch_issue.md",
             "scripts/autopilot",
             "scripts/autopilot-local",
             "scripts/install-launchd.sh",
@@ -159,6 +160,10 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn('resource: "autopilot/**"', agent)
         self.assertIn('resource: "docs/VISION.md"', agent)
         self.assertIn('resource: "docs/ROADMAP.md"', agent)
+        self.assertIn("scripts/autopilot-local dispatch", agent)
+        self.assertIn("/ship", agent)
+        self.assertIn("--route queue", agent)
+        self.assertIn("--route cloud", agent)
 
         prompt = (self.consumer / "prompts" / "local_cycle.md").read_text(encoding="utf-8")
         self.assertTrue(prompt.startswith("<!-- DO NOT EDIT:"))
@@ -168,6 +173,13 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn("{{repo}}", prompt)  # runtime placeholders stay intact
         self.assertNotIn("{{PROJECT_NAME}}", prompt)
         self.assertNotIn("{{TEST_COMMANDS}}", prompt)
+
+        dispatch_prompt = (self.consumer / "prompts" / "dispatch_issue.md").read_text(encoding="utf-8")
+        self.assertTrue(dispatch_prompt.startswith("<!-- DO NOT EDIT:"))
+        self.assertIn("scripts/autopilot-local dispatch", dispatch_prompt)
+        self.assertIn("{{instructions}}", dispatch_prompt)  # runtime placeholders stay intact
+        self.assertIn("{{route}}", dispatch_prompt)
+        self.assertNotIn("{{DISPATCH_COMMAND}}", dispatch_prompt)
 
         issue_template = (self.consumer / ".github" / "ISSUE_TEMPLATE" / "autopilot-upstream.md").read_text(encoding="utf-8")
         self.assertTrue(issue_template.startswith("---\n"))
@@ -245,6 +257,11 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertEqual(variables["MODEL_ID"], "deepseek-v4.1-flash")
         self.assertEqual(variables["AGENT_STEPS_ORCHESTRATOR"], "120")
         self.assertEqual(variables["UPSTREAM_LABEL"], "autopilot-upstream")
+        self.assertEqual(variables["DISPATCH_COMMAND"], "scripts/autopilot-local")
+        self.assertEqual(variables["DISPATCH_INTENT_PREFIX"], "/ship")
+        self.assertEqual(variables["DISPATCH_DEFAULT_ROUTE"], "local")
+        self.assertEqual(variables["DISPATCH_WORKTREE_ROOT"], ".autopilot/worktrees")
+        self.assertEqual(variables["DISPATCH_AUTO_ISSUE"], "true")
         self.assertIn("`make test`", variables["TEST_COMMANDS"])
         self.assertIn("autopilot/**", variables["PROTECTED_PATHS_DENY"])
 
@@ -311,6 +328,25 @@ class DriftDetectionTests(SyncTestBase):
         with self.assertRaises(ConfigError):
             run_capture(sync_mod.sync_repo, self.consumer)
 
+    def test_invalid_dispatch_config_is_rejected(self) -> None:
+        bad = {
+            **CONSUMER_CONFIG,
+            "dispatch": {
+                "default_route": "nowhere",
+                "worktree_root": "/tmp/absolute",
+                "worktree_ttl_hours": -1,
+                "auto_issue": "yes",
+            },
+        }
+        self.write_config(bad)
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self.consumer)
+        message = str(ctx.exception)
+        self.assertIn("dispatch.default_route", message)
+        self.assertIn("dispatch.worktree_root", message)
+        self.assertIn("dispatch.worktree_ttl_hours", message)
+        self.assertIn("dispatch.auto_issue", message)
+
 
 class UpdateTests(SyncTestBase):
     def test_update_pulls_new_upstream_commit_and_dry_run_does_not_write(self) -> None:
@@ -318,16 +354,16 @@ class UpdateTests(SyncTestBase):
         old_lock = self.read_lock()
         old_agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
 
-        (self.upstream / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+        (self.upstream / "VERSION").write_text("0.3.0\n", encoding="utf-8")
         template = self.upstream / "agents" / "autopilot.md"
         template.write_text(template.read_text(encoding="utf-8") + "\n- New upstream rule.\n", encoding="utf-8")
-        new_head = commit_all(self.upstream, "bump to 0.2.0")
+        new_head = commit_all(self.upstream, "bump to 0.3.0")
 
         code, out = run_capture(sync_mod.update_repo, self.consumer, source=self.upstream, dry_run=True)
         self.assertEqual(code, 0, out)
         self.assertIn("dry-run", out)
-        self.assertIn("0.2.0", out)
-        self.assertEqual((self.consumer / "autopilot" / "VERSION").read_text(encoding="utf-8").strip(), "0.1.0")
+        self.assertIn("0.3.0", out)
+        self.assertEqual((self.consumer / "autopilot" / "VERSION").read_text(encoding="utf-8").strip(), "0.2.0")
         self.assertEqual(self.read_lock()["framework"]["commit"], old_lock["framework"]["commit"])
         self.assertEqual((self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8"), old_agent)
 
@@ -335,11 +371,11 @@ class UpdateTests(SyncTestBase):
         self.assertEqual(code, 0, out)
         lock = self.read_lock()
         self.assertEqual(lock["framework"]["commit"], new_head)
-        self.assertEqual(lock["framework"]["version"], "0.2.0")
+        self.assertEqual(lock["framework"]["version"], "0.3.0")
         agent = (self.consumer / ".opencode" / "agents" / "autopilot.md").read_text(encoding="utf-8")
         self.assertIn("New upstream rule.", agent)
         self.assertIn(f"example/autopilot@{new_head[:12]}", agent)
-        self.assertIn("v0.2.0", agent)
+        self.assertIn("v0.3.0", agent)
         code, out = run_capture(sync_mod.check_repo, self.consumer)
         self.assertEqual(code, 0, out)
 

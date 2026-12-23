@@ -95,9 +95,10 @@ Two lanes share this repository (details: `docs/AUTOPILOT.md`,
 - Agents: `.opencode/agents/{autopilot,autopilot-researcher,autopilot-engineer,autopilot-reviewer}.md`
   (generated from `agents/` + config; model `opencode-go/deepseek-v4.1-flash`,
   configured in `autopilot.config.json` and `opencode.jsonc`).
-- Runner: `scripts/autopilot-local <cycle|task N|research "Q"|prompt "..."|queue|doctor>`
-  (lock, fresh `local/*` branch, headless `opencode run --standalone --auto`,
-  draft PR via `gh`). Permissions deny reading `.env*`, OpenCode secrets and
+- Runner: `scripts/autopilot-local <cycle|task N|research "Q"|prompt "..."|worktree "..."|dispatch "..."|job ID|queue|doctor>`
+  (lock, fresh `local/*` branch or isolated worktree from `origin/main`, headless
+  `opencode run --standalone --auto`, draft PR via `gh`; `worktree`/`dispatch`
+  can run detached background jobs and auto-create labelled GitHub issues). Permissions deny reading `.env*`, OpenCode secrets and
   Telegram files; deny editing `.github/workflows/`, `.git/`, `autopilot/**`,
   `docs/VISION.md`, `docs/ROADMAP.md`; deny `git push`/`gh pr create`/`merge`.
 - Never commit secrets or tokens; never print secret file contents. Local

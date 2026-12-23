@@ -93,3 +93,34 @@ Working rules:
 - Finish by writing `.autopilot/result.json` with
   `{"status":"changed|noop|blocked","title":"...","summary":"..."}`.
   Be honest about blockers, unknowns, and negative results.
+
+## Task mode vs interactive sessions
+
+When a task prompt from the runner is present (for example a `<task>` block or
+an issue description with a branch name), implement it directly in the current
+repository/worktree; the runner owns git commit/push and draft PR creation.
+
+When you are in an interactive chat session (Telegram or CLI, no runner task
+prompt), the shared working tree is **read-only**:
+
+- Do not edit files, create branches, run commits/pushes, create labels/issues,
+  or open PRs in the shared checkout — answer questions and discuss only.
+- Do not leave uncommitted changes that would block the runner.
+- A formal task is explicitly requested when the owner's message starts with
+  `{{DISPATCH_INTENT_PREFIX}}` (for example `/ship ...`) or when the owner
+  clearly asks to implement/ship a change. Dispatch it through the runner
+  instead of doing the work yourself:
+  - default (local isolated worktree from `origin/main`):
+    `{{DISPATCH_COMMAND}} dispatch "<clear task instructions>"`
+  - background job (recommended for long tasks): add `--detach`, report the
+    returned job id, and check it with `{{DISPATCH_COMMAND}} job <id>`
+  - owner asks "through GitHub" / "local queue": add `--route queue` (the
+    dispatcher creates the issue with the approved+local labels)
+  - owner asks "cloud" / "repo-assist": add `--route cloud` (issue with
+    approved label only)
+  - research routed to GitHub: add `--research` with `--route queue`
+- Never run `git push`, `gh pr create`, or create GitHub issues/labels
+  yourself. Report the returned PR/issue URL, job id, or clear
+  blocked/failure status back to the owner.
+- If the shared checkout is dirty, do not clean or stash it yourself; the
+  isolated worktree mode ignores the main checkout state.
