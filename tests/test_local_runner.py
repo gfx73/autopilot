@@ -8,7 +8,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from autopilot_lane.local_runner import LocalRunner, RunnerError, run_lock
+from autopilot_lane.local_runner import (
+    LocalRunner,
+    RunnerError,
+    encode_issue_metadata,
+    parse_issue_base,
+    run_lock,
+)
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -24,8 +30,8 @@ if args[:2] == ["issue", "view"]:
     labels = json.loads(os.environ.get("FAKE_ISSUE_LABELS", '["approved", "local"]'))
     print(json.dumps({
         "number": number,
-        "title": "Add widget tests",
-        "body": "Add tests for the widget.",
+        "title": os.environ.get("FAKE_ISSUE_TITLE", "Add widget tests"),
+        "body": os.environ.get("FAKE_ISSUE_BODY", "Add tests for the widget."),
         "labels": [{"name": name} for name in labels],
         "comments": [],
         "state": "OPEN",
@@ -47,6 +53,17 @@ elif args[:2] == ["pr", "create"]:
         print("simulated pr failure", file=sys.stderr)
         sys.exit(1)
     print("https://example.test/pull/99")
+elif args[:2] == ["pr", "view"]:
+    if os.environ.get("FAKE_GH_PR_VIEW_FAIL") == "1":
+        print("simulated pr view failure", file=sys.stderr)
+        sys.exit(1)
+    print(os.environ.get("FAKE_GH_PR_VIEW", json.dumps({
+        "headRefName": "feature/parent",
+        "isCrossRepository": False,
+        "state": "OPEN",
+        "mergedAt": None,
+        "url": "https://example.test/pull/15",
+    })))
 elif args[:2] == ["auth", "status"]:
     print("ok")
 else:
@@ -540,6 +557,350 @@ class IsolatedWorktreeTests(LocalRunnerTestBase):
             runner.job_status("no-such-job")
         with self.assertRaisesRegex(RunnerError, "invalid job id"):
             runner.job_status("../autopilot.config")
+
+
+class StackedBaseTests(LocalRunnerTestBase):
+    def gh_commands(self) -> list[list[str]]:
+        if not self.gh_log.exists():
+            return []
+        return [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+
+    def create_parent_branch(self, branch: str = "feature/parent") -> str:
+        git(self.repo, "checkout", "-q", "-b", branch)
+        (self.repo / "parent.txt").write_text("parent\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "parent commit")
+        git(self.repo, "push", "-q", "-u", "origin", branch)
+        sha = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        git(self.repo, "checkout", "-q", "main")
+        return sha
+
+    def advance_remote_main(self, filename: str = "REMOTE_MARKER", message: str = "remote main advance") -> str:
+        other = self.root / "other-main"
+        if not other.exists():
+            subprocess.run(["git", "clone", "-q", str(self.remote), str(other)], check=True)
+        (other / filename).write_text("remote\n", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", message)
+        git(other, "push", "-q", "origin", "main")
+        return git(other, "rev-parse", "HEAD").stdout.strip()
+
+    def remote_git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "--git-dir", str(self.remote), *args],
+            text=True, capture_output=True, check=True,
+        )
+
+    def remote_is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        proc = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "merge-base", "--is-ancestor", ancestor, descendant],
+            text=True, capture_output=True,
+        )
+        return proc.returncode == 0
+
+    def open_pr_json(self, **overrides: object) -> str:
+        data = {
+            "headRefName": "feature/parent",
+            "isCrossRepository": False,
+            "state": "OPEN",
+            "mergedAt": None,
+            "url": "https://example.test/pull/15",
+        }
+        data.update(overrides)
+        return json.dumps(data)
+
+    def test_worktree_branch_base_stacks_parent_and_clean_diff_after_merge(self) -> None:
+        parent_sha = self.create_parent_branch()
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            outcome = self.make_runner().worktree("Child task", base="feature/parent")
+
+        self.assertEqual(outcome.status, "changed")
+        self.assertEqual(outcome.url, "https://example.test/pull/99")
+        branch = outcome.branch
+        self.assertTrue(self.remote_is_ancestor(parent_sha, branch))
+        tree = self.remote_git("ls-tree", "-r", "--name-only", branch).stdout
+        self.assertIn("parent.txt", tree)
+        self.assertIn("src/widget.py", tree)
+
+        commands = self.gh_commands()
+        pr_calls = [cmd for cmd in commands if cmd[:2] == ["pr", "create"]]
+        self.assertEqual(len(pr_calls), 1)
+        self.assertEqual(pr_calls[0][pr_calls[0].index("--base") + 1], "main")
+
+        # Parent PR must be merged with a merge commit (never squash): after the
+        # merge, the child PR's diff against main contains only child changes.
+        before_diff = self.remote_git("diff", "--name-only", f"main...{branch}").stdout
+        self.assertIn("parent.txt", before_diff)
+        other = self.root / "other-merge"
+        subprocess.run(["git", "clone", "-q", str(self.remote), str(other)], check=True)
+        git(other, "merge", "--no-ff", "--no-edit", "origin/feature/parent")
+        git(other, "push", "-q", "origin", "main")
+        after_diff = self.remote_git("diff", "--name-only", f"main...{branch}").stdout
+        self.assertNotIn("parent.txt", after_diff)
+        self.assertIn("tests/test_widget_extra.py", after_diff)
+        self.assertTrue(self.remote_is_ancestor(parent_sha, branch))
+
+        self.assertEqual(git(self.repo, "status", "--porcelain").stdout.strip(), "")
+        self.assertFalse(Path(outcome.worktree).exists())
+
+    def test_worktree_stacked_base_noop_creates_no_empty_pr(self) -> None:
+        self.create_parent_branch()
+        with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="noop"), clear=False):
+            outcome = self.make_runner().worktree("Nothing to change", base="feature/parent")
+
+        self.assertEqual(outcome.status, "noop")
+        self.assertIsNone(outcome.url)
+        self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in self.gh_commands()))
+        remote_heads = self.remote_git("for-each-ref", "--format=%(refname)", "refs/heads").stdout
+        self.assertNotIn(outcome.branch, remote_heads)
+        self.assertFalse(Path(outcome.worktree).exists())
+
+    def test_resolve_base_formats_and_job_lookup(self) -> None:
+        self.create_parent_branch()
+        runner = self.make_runner()
+        with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW=self.open_pr_json()), clear=False):
+            for ref in ("15", "#15", "https://github.com/acme/repo/pull/15"):
+                resolved = runner.resolve_base(ref)
+                self.assertEqual(resolved.kind, "branch")
+                self.assertEqual(resolved.branch, "feature/parent")
+                self.assertEqual(resolved.ref, "origin/feature/parent")
+                self.assertEqual(resolved.pr_number, 15)
+            resolved = runner.resolve_base("feature/parent")
+            self.assertEqual(resolved.kind, "branch")
+            self.assertEqual(resolved.ref, "origin/feature/parent")
+
+            runner.job_dir.mkdir(parents=True, exist_ok=True)
+            runner._write_job("job-abc", {"job_id": "job-abc", "branch": "feature/parent"})
+            resolved = runner.resolve_base("job-abc")
+            self.assertEqual(resolved.ref, "origin/feature/parent")
+            runner._write_job(
+                "job-url",
+                {"job_id": "job-url", "url": "https://github.com/acme/repo/pull/15"},
+            )
+            resolved = runner.resolve_base("job-url")
+            self.assertEqual(resolved.branch, "feature/parent")
+            self.assertEqual(resolved.pr_number, 15)
+
+        pr_views = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "view"]]
+        self.assertTrue(pr_views)
+        self.assertTrue(all(cmd[2] == "15" for cmd in pr_views))
+
+    def test_worktree_open_pr_base_resolves_same_repo_head(self) -> None:
+        parent_sha = self.create_parent_branch()
+        with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW=self.open_pr_json()), clear=False):
+            outcome = self.make_runner().worktree("Child task", base="15")
+
+        self.assertEqual(outcome.status, "changed")
+        self.assertTrue(self.remote_is_ancestor(parent_sha, outcome.branch))
+        tree = self.remote_git("ls-tree", "-r", "--name-only", outcome.branch).stdout
+        self.assertIn("parent.txt", tree)
+        pr_views = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "view"]]
+        self.assertTrue(any(cmd[2] == "15" for cmd in pr_views))
+        pr_calls = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "create"]]
+        self.assertEqual(pr_calls[0][pr_calls[0].index("--base") + 1], "main")
+
+    def test_merged_pr_base_uses_fresh_origin_main(self) -> None:
+        self.create_parent_branch()
+        remote_main_sha = self.advance_remote_main()
+        view = self.open_pr_json(state="MERGED", mergedAt="2026-12-23T00:00:00Z")
+        with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW=view), clear=False):
+            outcome = self.make_runner().worktree("Child task", base="#15")
+
+        self.assertEqual(outcome.status, "changed")
+        self.assertTrue(self.remote_is_ancestor(remote_main_sha, outcome.branch))
+        tree = self.remote_git("ls-tree", "-r", "--name-only", outcome.branch).stdout
+        self.assertIn("REMOTE_MARKER", tree)
+        self.assertNotIn("parent.txt", tree)
+
+    def test_closed_unmerged_pr_base_fails(self) -> None:
+        view = self.open_pr_json(state="CLOSED", mergedAt=None)
+        with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW=view), clear=False):
+            with self.assertRaisesRegex(RunnerError, "closed without being merged"):
+                self.make_runner().worktree("Child task", base="15")
+        self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in self.gh_commands()))
+        self.assertFalse((self.repo / "local").exists())
+        self.assertFalse(self.opencode_log.exists())
+
+    def test_fork_pr_base_is_refused(self) -> None:
+        view = self.open_pr_json(isCrossRepository=True)
+        with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW=view), clear=False):
+            with self.assertRaisesRegex(RunnerError, "fork"):
+                self.make_runner().worktree("Child task", base="15")
+        branches = git(self.repo, "branch", "--list").stdout
+        self.assertNotIn("local/task", branches)
+        self.assertFalse(self.opencode_log.exists())
+        self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in self.gh_commands()))
+
+    def test_missing_base_branch_fails_without_fallback(self) -> None:
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            with self.assertRaisesRegex(RunnerError, "not found on origin"):
+                self.make_runner().worktree("Child task", base="feature/missing")
+        branches = git(self.repo, "branch", "--list").stdout
+        self.assertNotIn("local/task", branches)
+        self.assertFalse(self.opencode_log.exists())
+        self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in self.gh_commands()))
+
+    def test_task_uses_stacked_base_from_issue_metadata_and_strips_marker(self) -> None:
+        parent_sha = self.create_parent_branch()
+        marker = encode_issue_metadata({"base": "feature/parent"})
+        body = f"Add tests for the widget.\n\n{marker}\n"
+        with mock.patch.dict(os.environ, self.env(FAKE_ISSUE_BODY=body), clear=False):
+            url = self.make_runner().task(7)
+
+        self.assertEqual(url, "https://example.test/pull/99")
+        commands = self.gh_commands()
+        pr_calls = [cmd for cmd in commands if cmd[:2] == ["pr", "create"]]
+        branch = pr_calls[0][pr_calls[0].index("--head") + 1]
+        self.assertTrue(self.remote_is_ancestor(parent_sha, branch))
+        self.assertEqual(pr_calls[0][pr_calls[0].index("--base") + 1], "main")
+        calls = [json.loads(line) for line in self.opencode_log.read_text().splitlines()]
+        prompt = calls[-1][-1]
+        self.assertIn("Add tests for the widget.", prompt)
+        self.assertNotIn("autopilot-meta", prompt)
+
+    def test_task_explicit_base_argument(self) -> None:
+        parent_sha = self.create_parent_branch()
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            url = self.make_runner().task(7, base="feature/parent")
+        self.assertEqual(url, "https://example.test/pull/99")
+        pr_calls = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "create"]]
+        branch = pr_calls[0][pr_calls[0].index("--head") + 1]
+        self.assertTrue(self.remote_is_ancestor(parent_sha, branch))
+
+    def test_dispatch_queue_base_roundtrip_through_queue(self) -> None:
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            outcome = self.make_runner().dispatch(
+                "Implement widget tests\n\nMore details here.",
+                route="queue", title="Widget tests", base="#15",
+            )
+        self.assertEqual(outcome.status, "issue-created")
+        create = [cmd for cmd in self.gh_commands() if cmd[:2] == ["issue", "create"]][0]
+        body = create[create.index("--body") + 1]
+        parsed_base, cleaned = parse_issue_base(body)
+        self.assertEqual(parsed_base, "#15")
+        self.assertIn("Implement widget tests", cleaned)
+        self.assertNotIn("autopilot-meta", cleaned)
+
+        # The base may not exist when the issue is created; it resolves at
+        # execution time when the queue picks the issue (parent finished first).
+        parent_sha = self.create_parent_branch()
+        view = self.open_pr_json(headRefName="feature/parent")
+        with mock.patch.dict(
+            os.environ,
+            self.env(FAKE_ISSUE_BODY=body, FAKE_GH_PR_VIEW=view),
+            clear=False,
+        ):
+            urls = self.make_runner().queue()
+
+        self.assertEqual(urls, ["https://example.test/pull/99"])
+        pr_calls = [cmd for cmd in self.gh_commands() if cmd[:2] == ["pr", "create"]]
+        self.assertEqual(len(pr_calls), 1)
+        branch = pr_calls[0][pr_calls[0].index("--head") + 1]
+        self.assertTrue(self.remote_is_ancestor(parent_sha, branch))
+        calls = [json.loads(line) for line in self.opencode_log.read_text().splitlines()]
+        self.assertIn("Implement widget tests", calls[-1][-1])
+        self.assertNotIn("autopilot-meta", calls[-1][-1])
+
+    def test_dispatch_cloud_rejects_base(self) -> None:
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            with self.assertRaisesRegex(RunnerError, "--base is only supported"):
+                self.make_runner().dispatch("Small cloud task", route="cloud", base="15")
+
+    def test_queue_missing_base_fails_releases_wip_and_comments(self) -> None:
+        marker = encode_issue_metadata({"base": "feature/missing"})
+        body = f"Add tests for the widget.\n\n{marker}\n"
+        with mock.patch.dict(os.environ, self.env(FAKE_ISSUE_BODY=body), clear=False):
+            with self.assertRaisesRegex(RunnerError, "not found on origin"):
+                self.make_runner().queue()
+
+        commands = self.gh_commands()
+        self.assertIn(["issue", "edit", "7", "--add-label", "local-wip"], commands)
+        self.assertIn(["issue", "edit", "7", "--remove-label", "local-wip"], commands)
+        comments = [cmd for cmd in commands if cmd[:2] == ["issue", "comment"]]
+        self.assertTrue(any("could not complete" in cmd[-1] and "feature/missing" in cmd[-1] for cmd in comments))
+        self.assertFalse(any(cmd[:2] == ["pr", "create"] for cmd in commands))
+        self.assertFalse(self.opencode_log.exists())
+
+    def test_detached_worktree_with_base_passes_base_to_job(self) -> None:
+        parent_sha = self.create_parent_branch()
+        runner = self.make_runner()
+        with mock.patch.dict(os.environ, self.env(), clear=False):
+            outcome = runner.worktree("Child task", detach=True, base="feature/parent")
+            self.assertEqual(outcome.status, "detached")
+            job_id = outcome.job_id
+            deadline = time.time() + 30
+            data = runner.job_status(job_id)
+            while data.get("status") in ("queued", "running") and time.time() < deadline:
+                time.sleep(0.1)
+                data = runner.job_status(job_id)
+        self.assertEqual(data.get("status"), "changed")
+        self.assertEqual(data.get("base_ref"), "feature/parent")
+        self.assertTrue(self.remote_is_ancestor(parent_sha, data.get("branch")))
+
+    def test_worktree_issue_honors_metadata_base_and_explicit_base_overrides(self) -> None:
+        parent_sha = self.create_parent_branch()
+        marker = encode_issue_metadata({"base": "feature/parent"})
+        body = f"Add tests for the widget.\n\n{marker}\n"
+        with mock.patch.dict(os.environ, self.env(FAKE_ISSUE_BODY=body), clear=False):
+            outcome = self.make_runner().worktree("Implement widget tests", issue=7)
+        self.assertEqual(outcome.status, "changed")
+        self.assertTrue(self.remote_is_ancestor(parent_sha, outcome.branch))
+        calls = [json.loads(line) for line in self.opencode_log.read_text().splitlines()]
+        self.assertNotIn("autopilot-meta", calls[-1][-1])
+
+        # Explicit --base overrides even an unresolvable persisted base.
+        missing_marker = encode_issue_metadata({"base": "feature/missing"})
+        missing_body = f"Add tests for the widget.\n\n{missing_marker}\n"
+        with mock.patch.dict(os.environ, self.env(FAKE_ISSUE_BODY=missing_body), clear=False):
+            outcome2 = self.make_runner().worktree(
+                "Second widget change", issue=7, base="feature/parent"
+            )
+        self.assertEqual(outcome2.status, "changed")
+        self.assertTrue(self.remote_is_ancestor(parent_sha, outcome2.branch))
+
+    def test_resolve_base_branch_works_with_single_branch_fetch_refspec(self) -> None:
+        self.create_parent_branch()
+        git(self.repo, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        resolved = self.make_runner().resolve_base("feature/parent")
+        self.assertEqual(resolved.ref, "origin/feature/parent")
+        verify = git(self.repo, "rev-parse", "--verify", "refs/remotes/origin/feature/parent")
+        self.assertTrue(verify.stdout.strip())
+
+    def test_pr_url_from_other_repo_is_rejected(self) -> None:
+        original = git(self.repo, "remote", "get-url", "origin").stdout.strip()
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/acme/repo.git")
+        try:
+            runner = self.make_runner()
+            with self.assertRaisesRegex(RunnerError, "not this repository's origin"):
+                runner.resolve_base("https://github.com/other/repo/pull/15")
+        finally:
+            git(self.repo, "remote", "set-url", "origin", original)
+
+    def test_pr_view_failure_fails_clearly(self) -> None:
+        with mock.patch.dict(os.environ, self.env(FAKE_GH_PR_VIEW_FAIL="1"), clear=False):
+            with self.assertRaisesRegex(RunnerError, "could not resolve base PR #15"):
+                self.make_runner().resolve_base("15")
+
+
+class IssueMetadataTests(unittest.TestCase):
+    def test_roundtrip_and_cleaning(self) -> None:
+        marker = encode_issue_metadata({"base": "#15"})
+        body = f"Do the task.\n\n{marker}\n"
+        base, cleaned = parse_issue_base(body)
+        self.assertEqual(base, "#15")
+        self.assertEqual(cleaned.strip(), "Do the task.")
+        self.assertNotIn("autopilot-meta", cleaned)
+
+    def test_plain_body_unchanged(self) -> None:
+        base, cleaned = parse_issue_base("Plain body")
+        self.assertIsNone(base)
+        self.assertEqual(cleaned, "Plain body")
+
+    def test_invalid_marker_fails_clearly(self) -> None:
+        with self.assertRaisesRegex(RunnerError, "invalid autopilot metadata JSON"):
+            parse_issue_base("Task\n<!-- autopilot-meta {bad} -->")
+        with self.assertRaisesRegex(RunnerError, "invalid autopilot metadata marker"):
+            parse_issue_base("Task\n<!-- autopilot-meta broken")
 
 
 class QueueAndDoctorTests(LocalRunnerTestBase):

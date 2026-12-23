@@ -198,8 +198,8 @@ the config, framework version, and layout:
 Unknown `{{UPPER_CASE}}` placeholders are a hard error. Lowercase placeholders
 (`{{repo}}`, `{{branch}}`, `{{date}}`, `{{issue_number}}`, `{{issue_title}}`,
 `{{issue_labels}}`, `{{issue_body}}`, `{{question}}`, `{{instructions}}`,
-`{{route}}`) are runtime values substituted by the local runner when it builds
-the prompt; they are left intact by `sync`.
+`{{route}}`, `{{base_metadata}}`) are runtime values substituted by the local
+runner when it builds the prompt; they are left intact by `sync`.
 
 ## Lock file — `autopilot.lock.json`
 
@@ -333,12 +333,19 @@ fresh-process sync automatically.
   `config.docs.read` / `AGENTS.md`); lock, logs, and `.autopilot/result.json`
   stay under the project's gitignored `.autopilot/`.
 - `worktree` mode creates a temporary linked worktree under
-  `dispatch.worktree_root` from fresh `origin/main`, runs the same agent/result/
-  commit/push/draft-PR pipeline there, and removes it on success/no-op (keeping
-  it on failure/timeout for inspection). The main checkout is never touched, so
-  interactive sessions cannot block it with uncommitted changes. Detached jobs
-  store status/progress/log files under `dispatch.job_root` (`<id>.json`,
-  optional `<id>.events.jsonl`) and are queried with `job`.
+  `dispatch.worktree_root` from fresh `origin/main` (or a resolved `--base`
+  stacked parent ref: PR head/branch/job branch or, for a merged PR, fresh
+  `origin/main`), runs the same agent/result/commit/push/draft-PR pipeline
+  there, and removes it on success/no-op (keeping it on failure/timeout for
+  inspection). PRs always target `main`; stacked parent PRs are merged with
+  merge commits (never squashed) so the child diff stays clean. `--route queue`
+  persists `--base REF` in a machine-readable HTML-comment marker
+  (`autopilot-meta` JSON) that the runner parses and strips before prompting
+  the agent; unresolved explicit bases fail clearly instead of falling back to
+  `origin/main`. The main checkout is never touched, so interactive sessions
+  cannot block it with uncommitted changes. Detached jobs store
+  status/progress/log files under `dispatch.job_root` (`<id>.json`, optional
+  `<id>.events.jsonl`) and are queried with `job`.
 - `worktree`/`dispatch` accept `--notify full|compact|slim|off` (default
   `telegram.notifications`, default `full`). The default agent execution path
   uses the local OpenCode v2 server API + SSE event stream

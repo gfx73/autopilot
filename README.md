@@ -94,11 +94,13 @@ scripts/autopilot-local task 12
 scripts/autopilot-local research "Question?"
 scripts/autopilot-local prompt "Implement ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
+scripts/autopilot-local worktree --base 15 "Implement ..."  # stack on parent PR/branch/job
 scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
 scripts/autopilot-local worktree --notify compact "..."  # text blocks + final only
 scripts/autopilot-local worktree --notify slim "..."     # final result only
 scripts/autopilot-local worktree --notify off "..."      # silence Telegram for this job
 scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
+scripts/autopilot-local dispatch --route queue --base 15 "Follow-up task"  # stacked issue
 scripts/autopilot-local queue
 
 # cloud lane (after workflow template changes upstream)

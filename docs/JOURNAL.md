@@ -3,6 +3,42 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-23 — Stacked task bases (`--base`) in local runner and queue
+
+- Added `--base REF` to `worktree`, `dispatch` (local and queue routes), and
+  `task` in `src/autopilot_lane/local_runner.py`. REF can be a PR number
+  (`15`, `#15`), PR URL, branch name, or detached job id; resolution reads
+  `.autopilot/jobs/<id>.json` for job branch/PR info, calls `gh pr view` for
+  PRs (requiring same-repo head, refusing forks, rejecting closed-unmerged,
+  basing merged PRs from freshly fetched `origin/main`), or verifies and
+  fetches a remote branch with `git ls-remote --heads origin <branch>` +
+  `git fetch origin <branch>`. Explicit bases never silently fall back to
+  `origin/main` on failure.
+- Branch/worktree creation now starts from the resolved base ref
+  (`origin/<branch>` or `origin/main` by default); PRs still target `main`.
+  Change detection and changed-file reporting use the active base ref so a
+  stacked branch with no agent changes stays `noop` (no empty PR). Stacked
+  parent PRs must be merged with merge commits (repo convention, no squash),
+  which leaves the child diff containing only child changes — covered by a
+  git ancestry/merge-diff test.
+- `dispatch --route queue --base REF` persists the base in the issue body via
+  a machine-readable HTML-comment marker
+  (`<!-- autopilot-meta {"base":"..."} -->`, hyphen-escaped JSON). `queue` and
+  `worktree --issue` parse it at execution time (base may not exist when the
+  issue is created; serial queue resolves parent first), override with explicit
+  `--base`, and strip the marker from the prompt/agent issue body. Missing
+  bases fail clearly and follow queue failure behavior (claim comment,
+  `local-wip` released); cloud route rejects `--base`.
+- Tests: extended the fake `gh` with `pr view` and configurable issue body;
+  added stacked-base tests (branch/PR/#N/URL/job formats, open PR same-repo,
+  merged PR fresh `origin/main`, closed-unmerged failure, fork refusal, missing
+  branch no-fallback, worktree + task + queue metadata round-trip, detached
+  job passthrough, stacked noop, merge-commit clean diff, metadata parse
+  validation). Docs updated (`AGENTS.md`, `docs/AUTOPILOT.md`,
+  `docs/FRAMEWORK.md`, `README.md`); `VERSION` bumped 0.3.4 → 0.4.0.
+- Verified: `scripts/autopilot sync`, `scripts/autopilot check`, full unittest
+  suite.
+
 ## 2026-12-23 — Rework VERSION bump to pre-merge bump + merge gate (variant B)
 
 - Replaced the rejected after-merge bump-on-`main` design (PR #14) with the
