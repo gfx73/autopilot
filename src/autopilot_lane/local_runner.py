@@ -17,16 +17,19 @@ Stdlib only. See ``docs/AUTOPILOT.md`` for usage and conventions.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import dataclasses
 import datetime as _dt
 import json
 import os
+import queue
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -39,6 +42,22 @@ from .config import (
     load_config_or_default,
     render_template,
     template_variables,
+)
+from .notifications import (
+    AgentOutputParser,
+    DEFAULT_HEARTBEAT_SECONDS,
+    DEFAULT_VERBOSE_UPDATE_SECONDS,
+    HttpTelegramTransport,
+    JobNotifier,
+    NOTIFY_MODES,
+    NotifyConfigError,
+    format_elapsed,
+    normalize_notify_mode,
+    phase_label,
+    resolve_telegram_credentials,
+    safe_log_tail,
+    sanitize_text,
+    short_title,
 )
 
 DEFAULT_AGENT = "autopilot"
@@ -92,11 +111,13 @@ class RunLog:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._fp = path.open("a", encoding="utf-8")
+        self.recent: collections.deque[str] = collections.deque(maxlen=20)
 
     def write(self, message: str) -> None:
         line = f"[{utc_now()}] {message}"
         self._fp.write(line + "\n")
         self._fp.flush()
+        self.recent.append(message)
         print(line, flush=True)
 
     def close(self) -> None:
@@ -183,6 +204,8 @@ class LocalRunner:
         model: str | None = None,
         timeout_minutes: int | None = None,
         dry_run: bool = False,
+        notify: str | None = None,
+        telegram_transport: Any | None = None,
     ) -> None:
         self.repo = repo.resolve()
         try:
@@ -218,6 +241,34 @@ class LocalRunner:
         self.job_dir = self._project_path(dispatch_cfg.get("job_root", ".autopilot/jobs"))
         self.worktree_ttl_hours = float(dispatch_cfg.get("worktree_ttl_hours", 72) or 0)
         self.auto_issue = bool(dispatch_cfg.get("auto_issue", True))
+        telegram_cfg = self.config.get("telegram") or {}
+        if not isinstance(telegram_cfg, dict):
+            telegram_cfg = {}
+        self.telegram_config = telegram_cfg
+        raw_notify = (
+            notify
+            or os.environ.get("AUTOPILOT_NOTIFY")
+            or telegram_cfg.get("notifications", "progress")
+        )
+        try:
+            self.notify_mode = normalize_notify_mode(raw_notify)
+        except NotifyConfigError as exc:
+            raise RunnerError(str(exc)) from exc
+        try:
+            self.heartbeat_seconds = float(
+                telegram_cfg.get("heartbeat_seconds", DEFAULT_HEARTBEAT_SECONDS)
+            )
+        except (TypeError, ValueError):
+            self.heartbeat_seconds = DEFAULT_HEARTBEAT_SECONDS
+        try:
+            self.verbose_update_seconds = float(
+                telegram_cfg.get("verbose_update_seconds", DEFAULT_VERBOSE_UPDATE_SECONDS)
+            )
+        except (TypeError, ValueError):
+            self.verbose_update_seconds = DEFAULT_VERBOSE_UPDATE_SECONDS
+        self.telegram_transport = telegram_transport
+        self._last_agent_error: str | None = None
+        self._recent_agent_lines: collections.deque[str] = collections.deque(maxlen=5)
         self.dry_run = dry_run
         self.autopilot_dir = self.repo / ".autopilot"
         self.log_dir = self.autopilot_dir / "logs"
@@ -318,6 +369,229 @@ class LocalRunner:
             self.log.write(message)
         else:
             print(message, flush=True)
+
+    # -- notifications / job progress ------------------------------------
+
+    def _resolve_notify_mode(self, notify: str | None) -> str:
+        raw = self.notify_mode if notify is None else notify
+        try:
+            return normalize_notify_mode(raw)
+        except NotifyConfigError as exc:
+            raise RunnerError(str(exc)) from exc
+
+    def _build_notifier(self, mode: str, title: str, *, job_id: str | None = None) -> JobNotifier:
+        transport: Any | None = None
+        secrets: tuple[str, ...] = ()
+
+        def warn(message: str) -> None:
+            self._info(f"telegram: {sanitize_text(message, max_length=240, secrets=secrets)}")
+
+        if mode != "off":
+            if self.telegram_transport is not None:
+                transport = self.telegram_transport
+            else:
+                creds = resolve_telegram_credentials(self.telegram_config)
+                if creds is None:
+                    self._info("telegram notifications skipped: credentials not configured")
+                else:
+                    secrets = creds.secrets
+                    transport = HttpTelegramTransport(
+                        creds.token,
+                        creds.chat_id,
+                        timeout=5.0,
+                        warn=warn,
+                    )
+        return JobNotifier(
+            mode=mode,
+            transport=transport,
+            job_id=job_id,
+            title=short_title(title),
+            heartbeat_seconds=self.heartbeat_seconds,
+            verbose_update_seconds=self.verbose_update_seconds,
+            secrets=secrets,
+            warn=warn,
+        )
+
+    def _events_path(self, job_id: str) -> Path:
+        return self.job_dir / f"{job_id}.events.jsonl"
+
+    def _append_job_event(self, job_id: str | None, event: dict[str, Any]) -> None:
+        if not job_id:
+            return
+        try:
+            self.job_dir.mkdir(parents=True, exist_ok=True)
+            record: dict[str, Any] = {}
+            for key, value in event.items():
+                if isinstance(value, str):
+                    record[key] = sanitize_text(value, max_length=500)
+                else:
+                    record[key] = value
+            record.setdefault("time", utc_now())
+            record.setdefault("ts", round(time.time(), 3))
+            with self._events_path(job_id).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _job_elapsed(self, data: dict[str, Any], now_ts: float | None = None) -> float:
+        now = time.time() if now_ts is None else now_ts
+        started = data.get("started_ts")
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            started = data.get("created_ts")
+        if not isinstance(started, (int, float)) or isinstance(started, bool):
+            return 0.0
+        return max(0.0, now - float(started))
+
+    def _record_job_phase(
+        self,
+        job_id: str | None,
+        phase: str,
+        *,
+        status: str | None = None,
+        action: str | None = None,
+        detail: str | None = None,
+        url: str | None = None,
+        elapsed: float | None = None,
+    ) -> float | None:
+        if not job_id:
+            return None
+        now = time.time()
+        try:
+            data = self.read_job(job_id)
+        except RunnerError:
+            data = {"job_id": job_id}
+        elapsed_value = self._job_elapsed(data, now) if elapsed is None else max(0.0, float(elapsed))
+        updates: dict[str, Any] = {
+            "phase": phase,
+            "phase_started_at": utc_now(),
+            "updated_at": utc_now(),
+            "elapsed_seconds": round(elapsed_value, 1),
+        }
+        if status is not None:
+            updates["status"] = status
+        if action is not None:
+            updates["last_action"] = sanitize_text(action, max_length=200)
+        if url is not None:
+            updates["url"] = url
+        if detail is not None:
+            updates["detail"] = sanitize_text(detail, max_length=200)
+        self._update_job(job_id, **updates)
+        event: dict[str, Any] = {"phase": phase, "elapsed_seconds": round(elapsed_value, 1)}
+        if status is not None:
+            event["status"] = status
+        if detail is not None:
+            event["detail"] = detail
+        if action is not None:
+            event["action"] = action
+        if url is not None:
+            event["url"] = url
+        self._append_job_event(job_id, event)
+        return elapsed_value
+
+    def _record_job_progress(
+        self,
+        job_id: str | None,
+        *,
+        last_action: str | None = None,
+        step: int | None = None,
+        elapsed_seconds: float | None = None,
+    ) -> None:
+        if not job_id:
+            return
+        updates: dict[str, Any] = {"updated_at": utc_now()}
+        if last_action is not None:
+            updates["last_action"] = sanitize_text(last_action, max_length=200)
+        if step is not None:
+            updates["step"] = step
+        if elapsed_seconds is not None:
+            updates["elapsed_seconds"] = round(max(0.0, float(elapsed_seconds)), 1)
+        try:
+            self._update_job(job_id, **updates)
+        except RunnerError:
+            pass
+
+    def _notify_phase(
+        self,
+        notifier: JobNotifier | None,
+        job_id: str | None,
+        phase: str,
+        *,
+        status: str | None = None,
+        action: str | None = None,
+        detail: str | None = None,
+        elapsed: float | None = None,
+    ) -> None:
+        if notifier is not None:
+            try:
+                notifier.phase(phase, action=action)
+            except Exception:
+                pass
+        if job_id:
+            self._record_job_phase(
+                job_id,
+                phase,
+                status=status,
+                action=action,
+                detail=detail,
+                elapsed=elapsed,
+            )
+
+    def _phase_for_outcome(self, outcome: TaskOutcome) -> str:
+        status = outcome.status
+        if status == "timeout":
+            return "timeout"
+        if status == "failed":
+            return "failed"
+        if status == "blocked":
+            return "blocked"
+        if status == "noop":
+            return "noop"
+        if status in ("dry-run", "dry_run"):
+            return "dry_run"
+        if outcome.url:
+            return "pr_opened"
+        return "pr_opened" if status == "changed" else (status or "failed")
+
+    def _mark_job_failed(self, job_id: str, message: str) -> None:
+        now = time.time()
+        try:
+            data = self.read_job(job_id)
+        except RunnerError:
+            data = {"job_id": job_id}
+        elapsed_value = self._job_elapsed(data, now)
+        already_notified = bool(data.get("notify_finalized"))
+        notify_mode = data.get("notify")
+        self._update_job(
+            job_id,
+            status="failed",
+            message=message,
+            finished_at=utc_now(),
+            phase="failed",
+            phase_started_at=utc_now(),
+            updated_at=utc_now(),
+            elapsed_seconds=round(elapsed_value, 1),
+            notify_finalized=True,
+        )
+        self._append_job_event(
+            job_id,
+            {
+                "phase": "failed",
+                "status": "failed",
+                "elapsed_seconds": round(elapsed_value, 1),
+                "detail": message,
+            },
+        )
+        if already_notified:
+            return
+        if not isinstance(notify_mode, str):
+            notify_mode = self.notify_mode
+        try:
+            if self._resolve_notify_mode(notify_mode) != "off":
+                title = str(data.get("instructions") or "Autopilot task")
+                notifier = self._build_notifier(notify_mode, title, job_id=job_id)
+                notifier.finish("failed", error=message, elapsed=elapsed_value)
+        except Exception:
+            pass
 
     # -- git state -------------------------------------------------------
 
@@ -496,6 +770,8 @@ class LocalRunner:
             "run",
             "--standalone",
             "--auto",
+            "--format",
+            "json",
             "--model",
             self.model,
             "--agent",
@@ -503,40 +779,151 @@ class LocalRunner:
             prompt,
         ]
 
-    def run_agent(self, prompt: str, log: RunLog) -> int:
+    def _handle_agent_progress_event(
+        self,
+        event: dict[str, Any],
+        notifier: JobNotifier | None,
+        job_id: str | None,
+    ) -> None:
+        kind = event.get("kind")
+        if kind == "tool":
+            action = str(event.get("action") or "")
+            step = event.get("step")
+            if notifier is not None:
+                try:
+                    notifier.action(action, step=step)
+                except Exception:
+                    pass
+            if job_id:
+                self._record_job_progress(
+                    job_id,
+                    last_action=action,
+                    step=step if isinstance(step, int) else None,
+                    elapsed_seconds=notifier.state.elapsed_seconds if notifier is not None else None,
+                )
+        elif kind == "step":
+            if notifier is not None:
+                try:
+                    notifier.set_step(event.get("step"))
+                except Exception:
+                    pass
+        elif kind == "error":
+            self._last_agent_error = str(event.get("message") or "") or None
+        elif kind == "log":
+            line = sanitize_text(event.get("line") or "", max_length=160)
+            if line:
+                self._recent_agent_lines.append(line)
+
+    def run_agent(
+        self,
+        prompt: str,
+        log: RunLog,
+        *,
+        notifier: JobNotifier | None = None,
+        job_id: str | None = None,
+    ) -> int:
         argv = self.opencode_command(prompt)
         self.timed_out = False
+        self._last_agent_error = None
+        self._recent_agent_lines = collections.deque(maxlen=5)
+        parser = AgentOutputParser()
         log.write(f"running agent: {argv[0]} run --model {self.model} --agent {self.agent} (prompt {len(prompt)} chars)")
         if self.dry_run:
             log.write("dry-run: not executing OpenCode")
             return 0
         env = self._base_env()
         log_fp = log.path.open("a", encoding="utf-8")
+        out_queue: queue.Queue[str | None] = queue.Queue()
+        proc: subprocess.Popen[str] | None = None
         try:
             proc = subprocess.Popen(
                 argv,
                 cwd=str(self.active_root()),
-                stdout=log_fp,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 env=env,
                 text=True,
+                bufsize=1,
                 start_new_session=True,
             )
-            try:
-                code = proc.wait(timeout=self.timeout_minutes * 60)
-            except subprocess.TimeoutExpired:
-                self.timed_out = True
-                log.write(f"agent timed out after {self.timeout_minutes} minutes; terminating")
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
+
+            def reader() -> None:
                 try:
-                    code = proc.wait(timeout=30)
-                except subprocess.TimeoutExpired:
+                    stream = proc.stdout
+                    if stream is not None:
+                        for line in stream:
+                            out_queue.put(line)
+                finally:
+                    out_queue.put(None)
+
+            thread = threading.Thread(target=reader, name="autopilot-agent-output", daemon=True)
+            thread.start()
+            reader_done = False
+
+            def drain() -> None:
+                nonlocal reader_done
+                while True:
+                    try:
+                        item = out_queue.get_nowait()
+                    except queue.Empty:
+                        return
+                    if item is None:
+                        reader_done = True
+                        continue
+                    log_fp.write(item)
+                    log_fp.flush()
+                    event = parser.feed(item)
+                    if event is not None:
+                        self._handle_agent_progress_event(event, notifier, job_id)
+
+            deadline = time.monotonic() + self.timeout_minutes * 60.0
+            last_job_progress = time.monotonic()
+            code: int | None = None
+            while code is None:
+                drain()
+                heartbeat_sent = False
+                if notifier is not None:
+                    try:
+                        heartbeat_sent = notifier.tick()
+                    except Exception:
+                        heartbeat_sent = False
+                now_mono = time.monotonic()
+                if job_id and (heartbeat_sent or now_mono - last_job_progress >= 2.0):
+                    self._record_job_progress(
+                        job_id,
+                        last_action=notifier.state.last_action if notifier is not None else None,
+                        step=parser.step or None,
+                        elapsed_seconds=notifier.state.elapsed_seconds if notifier is not None else None,
+                    )
+                    last_job_progress = now_mono
+                if not self.timed_out and now_mono >= deadline:
+                    self.timed_out = True
+                    log.write(f"agent timed out after {self.timeout_minutes} minutes; terminating")
                     with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    code = proc.wait()
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                    code = proc.returncode
+                    break
+                try:
+                    code = proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+            drain_deadline = time.monotonic() + 2.0
+            while not reader_done and time.monotonic() < drain_deadline:
+                drain()
+                if not reader_done:
+                    time.sleep(0.02)
+            drain()
         finally:
+            if proc is not None and proc.stdout is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
             log_fp.close()
         log.write(f"agent exit code: {code}")
         return code
@@ -754,37 +1141,87 @@ class LocalRunner:
 
     def worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
                  detach: bool = False, job_id: str | None = None,
-                 research: bool = False) -> TaskOutcome:
+                 research: bool = False, notify: str | None = None) -> TaskOutcome:
         """Run a task prompt in an isolated git worktree from origin/main."""
 
         if not instructions.strip():
             raise RunnerError("task prompt must not be empty")
+        notify_mode = self._resolve_notify_mode(notify)
         if detach and job_id is None:
-            return self._detach_worktree(instructions, issue=issue, force=force, research=research)
+            return self._detach_worktree(
+                instructions, issue=issue, force=force, research=research, notify=notify_mode
+            )
+        if job_id and notify is None:
+            try:
+                job_data = self.read_job(job_id)
+                if isinstance(job_data.get("notify"), str):
+                    notify_mode = self._resolve_notify_mode(job_data["notify"])
+            except RunnerError:
+                pass
         lock_mode = (
             f"worktree-issue-{issue}" if issue is not None
             else ("worktree-research" if research else "worktree")
         )
         with run_lock(self.lock_path, lock_mode):
-            return self._run_worktree(instructions, issue=issue, force=force, research=research, job_id=job_id)
+            return self._run_worktree(
+                instructions,
+                issue=issue,
+                force=force,
+                research=research,
+                job_id=job_id,
+                notify=notify_mode,
+            )
 
     def _run_worktree(self, instructions: str, *, issue: int | None = None, force: bool = False,
-                      research: bool = False, job_id: str | None = None) -> TaskOutcome:
+                      research: bool = False, job_id: str | None = None,
+                      notify: str | None = None) -> TaskOutcome:
         mode = (
             f"worktree-issue-{issue}" if issue is not None
             else ("worktree-research" if research else "worktree")
         )
+        notify_mode = self._resolve_notify_mode(notify)
         log = self._open_log(mode)
         if job_id:
-            self._update_job(job_id, status="running", pid=os.getpid(), started_at=utc_now(), run_log=str(log.path))
+            existing_job: dict[str, Any] = {}
+            try:
+                existing_job = self.read_job(job_id)
+            except RunnerError:
+                pass
+            start_updates: dict[str, Any] = {
+                "status": "running",
+                "pid": os.getpid(),
+                "run_log": str(log.path),
+            }
+            if not existing_job.get("started_at"):
+                start_updates["started_at"] = utc_now()
+            if not isinstance(existing_job.get("started_ts"), (int, float)):
+                start_updates["started_ts"] = time.time()
+            self._update_job(job_id, **start_updates)
         outcome = TaskOutcome(status="failed", log=str(log.path))
+        self._last_agent_error = None
+        self._recent_agent_lines = collections.deque(maxlen=5)
         previous_active = self._active_root
         previous_worktree = self.isolated_worktree
         previous_branch = self.branch
         claimed = False
         opened_pr = False
         keep_worktree = False
+        notifier: JobNotifier | None = None
         try:
+            try:
+                notifier = self._build_notifier(notify_mode, instructions, job_id=job_id)
+                notifier.phase("queued")
+            except Exception as exc:
+                self._info(f"telegram notifications disabled: {type(exc).__name__}")
+                notifier = None
+            if job_id:
+                current_job: dict[str, Any] = {}
+                try:
+                    current_job = self.read_job(job_id)
+                except RunnerError:
+                    pass
+                if current_job.get("phase") != "queued":
+                    self._record_job_phase(job_id, "queued", status="running", elapsed=0.0)
             self._info("checking repository state")
             self.ensure_git_repo()
             if self._working_tree_dirty():
@@ -823,6 +1260,12 @@ class LocalRunner:
                 slug = (slugify(instructions)[:40].strip("-") or "task")
                 branch_prefix = f"{self.branch_prefix}task-{slug}-{date_part}"
 
+            if notifier is not None and title:
+                try:
+                    notifier.set_title(title)
+                except Exception:
+                    pass
+
             if issue is not None and not self.dry_run:
                 self._gh("issue", "edit", str(issue), "--add-label", self.wip_label)
                 claimed = True
@@ -833,6 +1276,13 @@ class LocalRunner:
 
             branch_name, worktree_path = self.create_worktree(branch_prefix)
             self._info(f"created isolated worktree {worktree_path} on branch {branch_name}")
+            self._notify_phase(
+                notifier,
+                job_id,
+                "worktree_created",
+                action=f"branch {branch_name}",
+                detail=f"branch {branch_name}",
+            )
 
             values: dict[str, str] = {
                 "repo": str(worktree_path),
@@ -859,7 +1309,14 @@ class LocalRunner:
 
             prompt = self.render_prompt(template, **values)
             self.reset_result()
-            code = self.run_agent(prompt, log)
+            self._notify_phase(
+                notifier,
+                job_id,
+                "agent_running",
+                status="running" if job_id else None,
+                action="agent started",
+            )
+            code = self.run_agent(prompt, log, notifier=notifier, job_id=job_id)
             if code != 0:
                 reason = "timed out" if self.timed_out else f"failed with exit code {code}"
                 message = f"agent {reason}; keeping worktree {worktree_path} and branch {branch_name} for inspection"
@@ -881,6 +1338,12 @@ class LocalRunner:
                         ),
                     )
             else:
+                self._notify_phase(
+                    notifier,
+                    job_id,
+                    "agent_finished",
+                    status="running" if job_id else None,
+                )
                 mode_note = f"issue #{issue}" if issue is not None else "isolated worktree"
                 extra_body = f"Closes #{issue}." if issue is not None else ""
                 url = self.finalize(mode_note, default_title=default_title, extra_body=extra_body)
@@ -955,8 +1418,43 @@ class LocalRunner:
             if claimed and not self.dry_run and not opened_pr:
                 with contextlib.suppress(RunnerError):
                     self._gh("issue", "edit", str(issue), "--remove-label", self.wip_label)
+            final_phase = self._phase_for_outcome(outcome)
+            if notifier is not None:
+                try:
+                    if outcome.status in ("failed", "timeout"):
+                        error_text = outcome.message or ""
+                        if self._last_agent_error:
+                            error_text = (
+                                f"{error_text}: {self._last_agent_error}"
+                                if error_text
+                                else self._last_agent_error
+                            )
+                        tail_lines = list(log.recent)[-2:] + list(self._recent_agent_lines)
+                        safe_tail = safe_log_tail(
+                            tail_lines,
+                            limit=3,
+                            max_length=160,
+                            secrets=getattr(notifier, "secrets", ()),
+                        )
+                        notifier.finish(final_phase, error=error_text, log_lines=safe_tail)
+                    else:
+                        notifier.finish(
+                            final_phase,
+                            summary=outcome.message,
+                            url=outcome.url,
+                        )
+                except Exception as exc:
+                    self._info(f"telegram notification error: {type(exc).__name__}")
             log.close()
+            self.log = None
             if job_id:
+                now_ts = time.time()
+                final_job: dict[str, Any] = {}
+                try:
+                    final_job = self.read_job(job_id)
+                except RunnerError:
+                    pass
+                elapsed_value = self._job_elapsed(final_job, now_ts)
                 self._update_job(
                     job_id,
                     status=outcome.status,
@@ -966,11 +1464,27 @@ class LocalRunner:
                     worktree=outcome.worktree,
                     run_log=outcome.log,
                     finished_at=utc_now(),
+                    phase=final_phase,
+                    phase_started_at=utc_now(),
+                    updated_at=utc_now(),
+                    elapsed_seconds=round(elapsed_value, 1),
+                    notify_finalized=notifier is not None,
+                )
+                self._append_job_event(
+                    job_id,
+                    {
+                        "phase": final_phase,
+                        "status": outcome.status,
+                        "elapsed_seconds": round(elapsed_value, 1),
+                        "url": outcome.url,
+                        "detail": outcome.message,
+                    },
                 )
         return outcome
 
     def _detach_worktree(self, instructions: str, *, issue: int | None = None,
-                         force: bool = False, research: bool = False) -> TaskOutcome:
+                         force: bool = False, research: bool = False,
+                         notify: str = "progress") -> TaskOutcome:
         slug = (slugify(instructions)[:24].strip("-") or "task")
         job_id = f"{stamp()}-{slug}"
         base = job_id
@@ -979,17 +1493,29 @@ class LocalRunner:
             job_id = f"{base}-{counter}"
             counter += 1
         job_log = self.job_dir / f"{job_id}.log"
+        events_path = self._events_path(job_id)
+        now_iso = utc_now()
         self.job_dir.mkdir(parents=True, exist_ok=True)
         self._write_job(job_id, {
             "job_id": job_id,
             "kind": "worktree",
             "status": "queued",
-            "created_at": utc_now(),
+            "phase": "queued",
+            "phase_started_at": now_iso,
+            "updated_at": now_iso,
+            "elapsed_seconds": 0.0,
+            "notify": notify,
+            "events_file": str(events_path),
+            "created_at": now_iso,
             "created_ts": time.time(),
             "repo": str(self.repo),
             "instructions": instructions[:200],
             "log": str(job_log),
         })
+        self._append_job_event(
+            job_id,
+            {"phase": "queued", "status": "queued", "elapsed_seconds": 0.0, "detail": "background job queued"},
+        )
         argv = [
             sys.executable, "-m", "autopilot_lane.local_runner",
             "--repo", str(self.repo),
@@ -1008,6 +1534,7 @@ class LocalRunner:
             argv.append("--force")
         if research:
             argv.append("--research")
+        argv += ["--notify", notify]
         argv.append(instructions)
         env = os.environ.copy()
         src_dir = str(Path(__file__).resolve().parents[1])
@@ -1026,7 +1553,7 @@ class LocalRunner:
                 )
         except OSError as exc:
             message = f"could not start background job: {exc}"
-            self._update_job(job_id, status="failed", message=message, finished_at=utc_now())
+            self._mark_job_failed(job_id, message)
             return TaskOutcome(status="failed", job_id=job_id, message=message, log=str(job_log))
         return TaskOutcome(
             status="detached",
@@ -1037,24 +1564,36 @@ class LocalRunner:
 
     def dispatch(self, instructions: str, *, route: str | None = None, title: str | None = None,
                  research: bool = False, detach: bool = False, issue: int | None = None,
-                 force: bool = False) -> TaskOutcome:
+                 force: bool = False, notify: str | None = None) -> TaskOutcome:
         """Route a formal task: local isolated worktree or auto-created GitHub issue."""
 
         if not instructions.strip():
             raise RunnerError("task prompt must not be empty")
         selected = (route or self.dispatch_route or "local").strip().lower()
+        notify_mode = self._resolve_notify_mode(notify)
         if selected in ("local", "worktree", "isolated"):
-            return self.worktree(instructions, issue=issue, force=force, detach=detach, research=research)
+            return self.worktree(
+                instructions,
+                issue=issue,
+                force=force,
+                detach=detach,
+                research=research,
+                notify=notify_mode,
+            )
         if selected in ("queue", "github", "github-local", "local-queue"):
             if issue is not None:
                 raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
-            return self._dispatch_issue(instructions, route="queue", title=title, research=research)
+            return self._dispatch_issue(
+                instructions, route="queue", title=title, research=research, notify=notify_mode
+            )
         if selected in ("cloud", "repo-assist"):
             if issue is not None:
                 raise RunnerError("--issue cannot be combined with the GitHub issue-creation routes")
             if research:
                 raise RunnerError("research tasks belong to the local queue route (use --route queue)")
-            return self._dispatch_issue(instructions, route="cloud", title=title, research=False)
+            return self._dispatch_issue(
+                instructions, route="cloud", title=title, research=False, notify=notify_mode
+            )
         raise RunnerError(f"unknown dispatch route: {selected} (use local, queue, or cloud)")
 
     def _dispatch_title(self, instructions: str, explicit: str | None) -> str:
@@ -1066,10 +1605,11 @@ class LocalRunner:
         return first or f"Autopilot task {today()}"
 
     def _dispatch_issue(self, instructions: str, *, route: str, title: str | None,
-                        research: bool) -> TaskOutcome:
+                        research: bool, notify: str | None = None) -> TaskOutcome:
         if not self.auto_issue:
             raise RunnerError("automatic GitHub issue creation is disabled (dispatch.auto_issue=false)")
         self.ensure_git_repo()
+        notify_mode = self._resolve_notify_mode(notify)
         body = self.render_prompt(
             "dispatch_issue.md",
             route=route,
@@ -1100,6 +1640,12 @@ class LocalRunner:
                 raise RunnerError(f"created issue {url} but could not apply labels: {exc}") from exc
         message = f"created issue #{number} with labels {', '.join(labels)}"
         self._info(message)
+        if notify_mode != "off":
+            try:
+                notifier = self._build_notifier(notify_mode, issue_title)
+                notifier.finish("issue_created", summary=message, url=url)
+            except Exception as exc:
+                self._info(f"telegram notification error: {type(exc).__name__}")
         return TaskOutcome(status="issue-created", url=url, issue_number=number, message=message)
 
     # -- background job status -------------------------------------------
@@ -1160,17 +1706,45 @@ class LocalRunner:
                 current = self.read_job(job_id)
                 if current.get("status") in ("queued", "running"):
                     current["status"] = "failed"
+                    current["phase"] = "failed"
+                    current["phase_started_at"] = utc_now()
+                    current["updated_at"] = utc_now()
                     current.setdefault("message", "job process is not running")
                     current["finished_at"] = current.get("finished_at") or utc_now()
+                    current["elapsed_seconds"] = round(self._job_elapsed(current), 1)
                     self._write_job(job_id, current)
+                    self._append_job_event(
+                        job_id,
+                        {
+                            "phase": "failed",
+                            "status": "failed",
+                            "elapsed_seconds": current["elapsed_seconds"],
+                            "detail": current.get("message", ""),
+                        },
+                    )
                 return current
         elif status == "queued" and not isinstance(pid, int):
             created_ts = data.get("created_ts")
             if isinstance(created_ts, (int, float)) and time.time() - created_ts > 30:
                 data["status"] = "failed"
+                data["phase"] = "failed"
+                data["phase_started_at"] = utc_now()
+                data["updated_at"] = utc_now()
                 data.setdefault("message", "job did not start (queued timeout)")
                 data["finished_at"] = data.get("finished_at") or utc_now()
+                data["elapsed_seconds"] = round(self._job_elapsed(data), 1)
                 self._write_job(job_id, data)
+                self._append_job_event(
+                    job_id,
+                    {
+                        "phase": "failed",
+                        "status": "failed",
+                        "elapsed_seconds": data["elapsed_seconds"],
+                        "detail": data.get("message", ""),
+                    },
+                )
+        if data.get("status") in ("queued", "running"):
+            data["elapsed_seconds"] = round(self._job_elapsed(data), 1)
         return data
 
     def _issue_view(self, issue_number: int) -> dict[str, Any]:
@@ -1294,6 +1868,12 @@ def build_parser() -> argparse.ArgumentParser:
     worktree.add_argument("--force", action="store_true", help="allow issues without the approved label")
     worktree.add_argument("--research", action="store_true", help="run the research prompt template")
     worktree.add_argument("--detach", action="store_true", help="run in the background and return a job id")
+    worktree.add_argument(
+        "--notify",
+        choices=list(NOTIFY_MODES),
+        default=None,
+        help="Telegram progress notifications: off, quiet, progress (default), or verbose",
+    )
     worktree.add_argument("--job-id", default=None, help=argparse.SUPPRESS)
     dispatch = sub.add_parser("dispatch", help="route a formal task (local isolated worktree or GitHub issue)")
     dispatch.add_argument("instructions")
@@ -1306,6 +1886,12 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument("--detach", action="store_true", help="run a local worktree task in the background")
     dispatch.add_argument("--issue", type=int, default=None, help="attach a GitHub issue for the local route")
     dispatch.add_argument("--force", action="store_true", help="allow issues without the approved label")
+    dispatch.add_argument(
+        "--notify",
+        choices=list(NOTIFY_MODES),
+        default=None,
+        help="Telegram progress notifications: off, quiet, progress (default), or verbose",
+    )
     job = sub.add_parser("job", help="show status of a detached background job")
     job.add_argument("job_id")
     job.add_argument("--json", action="store_true", dest="as_json", help="print the raw job JSON")
@@ -1344,7 +1930,19 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
         if args.command == "worktree" and args.job_id:
-            runner._update_job(args.job_id, status="running", pid=os.getpid(), started_at=utc_now())
+            job_data: dict[str, Any] = {}
+            try:
+                job_data = runner.read_job(args.job_id)
+            except RunnerError:
+                pass
+            updates: dict[str, Any] = {
+                "status": "running",
+                "pid": os.getpid(),
+                "started_at": job_data.get("started_at") or utc_now(),
+            }
+            if not isinstance(job_data.get("started_ts"), (int, float)):
+                updates["started_ts"] = time.time()
+            runner._update_job(args.job_id, **updates)
         if args.command == "cycle":
             url = runner.cycle()
             print(f"result: {url or 'no PR'}")
@@ -1365,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
                 detach=args.detach,
                 job_id=args.job_id,
                 research=args.research,
+                notify=args.notify,
             )
             _print_outcome(outcome)
         elif args.command == "dispatch":
@@ -1376,6 +1975,7 @@ def main(argv: list[str] | None = None) -> int:
                 detach=args.detach,
                 issue=args.issue,
                 force=args.force,
+                notify=args.notify,
             )
             _print_outcome(outcome)
         elif args.command == "job":
@@ -1385,6 +1985,14 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"job: {data.get('job_id', args.job_id)}")
                 print(f"status: {data.get('status', 'unknown')}")
+                if data.get("phase"):
+                    print(f"phase: {data['phase']} ({phase_label(data['phase'])})")
+                if data.get("elapsed_seconds") is not None:
+                    print(f"elapsed: {format_elapsed(data.get('elapsed_seconds'))}")
+                if data.get("last_action"):
+                    print(f"last action: {data['last_action']}")
+                if data.get("notify"):
+                    print(f"notify: {data['notify']}")
                 if data.get("url"):
                     print(f"result: {data['url']}")
                 if data.get("message"):
@@ -1393,6 +2001,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"log: {data['log']}")
                 if data.get("run_log"):
                     print(f"run log: {data['run_log']}")
+                if data.get("events_file"):
+                    print(f"events: {data['events_file']}")
         elif args.command == "queue":
             urls = runner.queue()
             print(f"result: {', '.join(urls) if urls else 'none'}")
@@ -1406,12 +2016,7 @@ def main(argv: list[str] | None = None) -> int:
             and getattr(args, "job_id", None)
         ):
             with contextlib.suppress(Exception):
-                runner._update_job(
-                    args.job_id,
-                    status="failed",
-                    message=str(exc),
-                    finished_at=utc_now(),
-                )
+                runner._mark_job_failed(args.job_id, str(exc))
         print(f"autopilot-local: error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

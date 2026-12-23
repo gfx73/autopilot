@@ -129,8 +129,15 @@ defaults live in `src/autopilot_lane/config.py`.
     "worktree_ttl_hours": 72,            // stale worktrees pruned on next run (0 disables)
     "auto_issue": true                   // allow dispatcher to create GitHub issues
   },
-  "telegram": { "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
-                "scheduled_timeout_minutes": 180 },
+  "telegram": {
+    "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
+    "scheduled_timeout_minutes": 180,
+    "notifications": "progress",       // off | quiet | progress | verbose
+    "heartbeat_seconds": 45,           // progress/verbose heartbeat cadence
+    "verbose_update_seconds": 10,      // verbose tool-update rate limit
+    "token_file": "~/.config/opencode/telegram-bot-token",     // path override
+    "chat_id_file": "~/.config/opencode/telegram-user-id"      // path override
+  },
   "docs": {
     "read": ["AGENTS.md", "docs/VISION.md", "docs/ROADMAP.md",
              "docs/ARCHITECTURE.md", "docs/AUTOPILOT.md",
@@ -176,7 +183,7 @@ the config, framework version, and layout:
 | `UPSTREAM_LABEL` | `labels.upstream` |
 | `BRANCH_LOCAL_PREFIX`, `BRANCH_CLOUD_PREFIX` | `branches.*` |
 | `DISPATCH_COMMAND`, `DISPATCH_INTENT_PREFIX`, `DISPATCH_DEFAULT_ROUTE`, `DISPATCH_WORKTREE_ROOT`, `DISPATCH_AUTO_ISSUE` | `dispatch.*` |
-| `TELEGRAM_PROJECTS_ROOT`, `TELEGRAM_LOCALE`, `TELEGRAM_TASK_LIMIT`, `TELEGRAM_SCHEDULED_TIMEOUT_MINUTES` | `telegram.*` |
+| `TELEGRAM_PROJECTS_ROOT`, `TELEGRAM_LOCALE`, `TELEGRAM_TASK_LIMIT`, `TELEGRAM_SCHEDULED_TIMEOUT_MINUTES`, `TELEGRAM_NOTIFICATIONS` | `telegram.*` |
 
 Unknown `{{UPPER_CASE}}` placeholders are a hard error. Lowercase placeholders
 (`{{repo}}`, `{{branch}}`, `{{date}}`, `{{issue_number}}`, `{{issue_title}}`,
@@ -312,7 +319,19 @@ fresh-process sync automatically.
   commit/push/draft-PR pipeline there, and removes it on success/no-op (keeping
   it on failure/timeout for inspection). The main checkout is never touched, so
   interactive sessions cannot block it with uncommitted changes. Detached jobs
-  store status/log files under `dispatch.job_root` and are queried with `job`.
+  store status/progress/log files under `dispatch.job_root` (`<id>.json`,
+  optional `<id>.events.jsonl`) and are queried with `job`.
+- `worktree`/`dispatch` accept `--notify off|quiet|progress|verbose` (default
+  `telegram.notifications`, default `progress`). Local jobs get one editable
+  Telegram message: `src/autopilot_lane/notifications.py` parses safe progress
+  from `opencode run --format json` (tool names plus basename/first simple
+  command token only; reasoning/text are never included), records phases and
+  elapsed time in job state, sends throttled phase/heartbeat edits, and finishes
+  with the PR URL or a concise error summary + sanitized log lines. Credentials
+  come from `AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` (or
+  `TELEGRAM_BOT_TOKEN`/`TELEGRAM_ALLOWED_USER_ID`) or the private files under
+  `~/.config/opencode/` (paths overridable via `telegram.token_file` /
+  `telegram.chat_id_file`); missing credentials or network errors only warn.
 - `scripts/autopilot-local` at the project root resolves the vendored
   `autopilot/src` (or `src/` in the framework repo) and forwards all arguments.
 
@@ -347,6 +366,12 @@ In `gfx73/autopilot`:
   failure handling, unapproved rejection, queue, doctor, lock behavior,
   isolated worktree success/no-op/blocked/failure/timeout/dirty checkout,
   detach jobs, dispatch routes and auto-created issues).
+- `test_notifications.py` — offline tests for notification mode/config/CLI
+  parsing, sanitization/truncation, safe OpenCode JSON event parsing, fake
+  Telegram send/edit transport with retry/error handling, credential
+  resolution and missing-credential fallback, quiet/progress/verbose modes,
+  heartbeat throttling, final PR URL/failure summaries, and detached job
+  phase/events state.
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
 - `test_text.py` — `slugify`/`word_count`.

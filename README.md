@@ -41,6 +41,7 @@ templates/
 src/autopilot_lane/        stdlib-only Python package
   config.py                config loading/validation + {{PLACEHOLDER}} rendering
   local_runner.py          local lane runner (lock, branches, opencode, draft PR)
+  notifications.py         Telegram progress messages + safe JSON event parsing
   sync.py                  sync / check / update CLI
 tests/                     unittest suite (stdlib only, no network)
 docs/                      framework docs + the framework's own overlay docs
@@ -88,7 +89,9 @@ scripts/autopilot-local research "Question?"
 scripts/autopilot-local prompt "Implement ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --detach "..."   # background job + `job <id>`
+scripts/autopilot-local worktree --notify quiet "..."  # Telegram progress mode
 scripts/autopilot-local dispatch "..."            # Telegram-first dispatcher (local/queue/cloud)
+scripts/autopilot-local dispatch --notify verbose "..."  # detailed progress updates
 scripts/autopilot-local queue
 
 # cloud lane (after workflow template changes upstream)
@@ -98,6 +101,14 @@ gh aw compile repo-assist
 ## Development (this repository)
 
 Python 3.11+, standard library only; shell scripts are POSIX `sh`.
+
+Local worktree/dispatch jobs keep one editable Telegram progress message per
+job (`--notify off|quiet|progress|verbose`, default config
+`telegram.notifications: progress`), with phase changes, throttled heartbeats,
+and a final PR link or failure summary; credentials come from
+`AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` or the private
+files under `~/.config/opencode/` and are never logged. See
+[`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-progress-notifications).
 
 ```bash
 scripts/autopilot sync
