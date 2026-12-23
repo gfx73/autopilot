@@ -154,16 +154,17 @@ scripts/autopilot-local prompt "Implement the feature described in ..."
 scripts/autopilot-local worktree "Implement ..."   # isolated worktree from origin/main
 scripts/autopilot-local worktree --issue 12 "..."  # optional issue claim/Closes
 scripts/autopilot-local worktree --detach "..."    # background job, prints job id
-scripts/autopilot-local worktree --notify compact "..."   # one edited Telegram status card
+scripts/autopilot-local worktree --notify compact "..."   # text blocks + final only
+scripts/autopilot-local worktree --notify slim "..."      # final result only
 scripts/autopilot-local worktree --notify off "..."       # silence Telegram for this job
-scripts/autopilot-local job <job-id>               # show job status/phase/progress/result
+scripts/autopilot-local job <job-id>               # show job status/phase/progress/session/report/result
 scripts/autopilot-local dispatch "..."             # default local worktree route
-scripts/autopilot-local dispatch --notify compact "..."   # one edited Telegram status card
+scripts/autopilot-local dispatch --notify compact "..."   # text blocks + final only
 scripts/autopilot-local dispatch --route queue "..."  # auto-created issue: approved+local
 scripts/autopilot-local dispatch --route cloud "..."  # auto-created issue: approved
 scripts/autopilot-local queue              # one approved+local issue, if any
 # options: --repo PATH --model MODEL --agent NAME --timeout-minutes N
-#          --notify {messages,compact,off} (worktree/dispatch; default messages)
+#          --notify {full,compact,slim,off} (worktree/dispatch; default full)
 #          --opencode-bin PATH --gh-bin PATH --dry-run
 ```
 
@@ -173,17 +174,32 @@ settings, Telegram notification mode/credentials paths) come from
 
 Runner behaviour: exclusive lock at `.autopilot/lock` (stale PIDs reclaimed);
 clean-worktree check for checkout-in-place modes; `git fetch origin main`;
-fresh `local/*` branch from `origin/main`; headless `opencode run --standalone
---auto --format json --model <model> --agent <agent> <prompt>` with `PWD`
-pinned to the active repository/worktree (OpenCode V2 resolves the project
-from `$PWD`), stdin `/dev/null`, Console API-key env vars removed so the local
-subscription login is used, timeout killed via process group; logs under
-`.autopilot/logs/`; commit as `Autopilot Local` if needed; push; draft PR via
-`gh` labelled `local` with title prefix `[local] `. The agent writes
+fresh `local/*` branch from `origin/main`; headless agent execution through the
+local **OpenCode v2 server API + SSE event stream** (session created in the
+active worktree directory, agent/model selected, prompt sent, events streamed
+until idle; `permission.asked` is auto-approved with `once` for a deterministic
+headless equivalent of `--auto`, and timeouts interrupt the session cleanly).
+The server endpoint/credentials are discovered from the registered service
+file (`$XDG_STATE_HOME/opencode/service.json`, else
+`~/.local/state/opencode/service.json`, else legacy
+`~/.config/opencode/service.json`) with env/config overrides
+(`opencode.url`, `opencode.password_file`, `opencode.service_file`,
+`AUTOPILOT_OPENCODE_URL`/`OPENCODE_API_URL`,
+`AUTOPILOT_OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD`); secrets are never
+printed. `opencode.transport` (`auto` default, `server`, `cli`) controls
+fallback: when the server route is unavailable in `auto` mode the runner falls
+back to the documented CLI path `opencode run --standalone --auto --format json
+--model <model> --agent <agent> <prompt>` with `PWD` pinned to the active
+repository/worktree, stdin `/dev/null`, Console API-key env vars removed, and
+timeout killed via process group. Logs (including raw server events) live
+under `.autopilot/logs/`; commit as `Autopilot Local` if needed; push; draft PR
+via `gh` labelled `local` with title prefix `[local] `. The agent writes
 `.autopilot/result.json` (`{"status":"changed|noop|blocked","title":"...",
 "summary":"..."}`); no repository changes means no PR and the branch is cleaned
 up; on agent failure the branch stays checked out for inspection. The agent
-never pushes/creates PRs itself.
+never pushes/creates PRs itself. The OpenCode `session_id` is stored in job
+JSON (`session_id`), shown by `job <id>` and included in the per-job report so
+the owner can reopen the same session later.
 
 Modes:
 
@@ -195,7 +211,7 @@ Modes:
 | `prompt "..."` | `local/task-slug-YYYYMMDD` | `local_task.md` | arbitrary long task |
 | `worktree "..."` | `local/task-slug-YYYYMMDD` (or `issue-N-...` with `--issue`) | `local_task.md` / `local_issue.md` / `local_research.md` | isolated linked worktree from fresh `origin/main` under `.autopilot/worktrees/`; main checkout untouched; cleans up on success/no-op, keeps worktree+branch on failure/timeout |
 | `dispatch "..."` | per route | `local_task.md` (local) or `dispatch_issue.md` (issue) | `--route local` (default) runs `worktree`; `--route queue` creates a GitHub issue with `approved`+`local` (+`research`); `--route cloud` creates an issue with `approved` only; `--detach` for local background jobs |
-| `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, phase/elapsed/last action, notify mode, PR/issue URL, message, logs; `--json` for raw) |
+| `job <id>` | — | — | reads `.autopilot/jobs/<id>.json` (status, phase/elapsed/last action, notify mode, session id, report path, PR/issue URL, message, logs; `--json` for raw) |
 | `queue` | per issue | — | oldest open issue with `approved` + `local` and no `local-wip`; skips if lock held |
 | `doctor` | — | — | repo, clean tree, framework/config, opencode, gh auth, prompts |
 
@@ -215,15 +231,19 @@ Isolated worktree and dispatch behaviour:
 - `--detach` starts the same isolated run as a background process with a job
   id; status/progress/log files live under `dispatch.job_root` (default
   `.autopilot/jobs/`): `<id>.json` (structured phases, elapsed, last safe
-  action, notify mode, PR URL, message, logs), optional `<id>.events.jsonl`
-  (phase transition events with timestamps/elapsed). Poll with
-  `scripts/autopilot-local job <id>` (or `--json`) to get `status`, `phase`,
-  `elapsed_seconds`, `last_action`, `notify`, `url`, `message`, `log`,
-  `run_log`, `events_file`; no Telegram token is exposed to repo scripts.
-- `--notify {messages,compact,off}` on `worktree`/`dispatch` selects
+  action, notify mode, `session_id`, `report` path, PR URL, message, logs),
+  optional `<id>.events.jsonl` (phase transition events with
+  timestamps/elapsed) and `<id>.md` (concise human-readable report: phase
+  timeline, tool/command summary, tests/checks observed, changed files,
+  branch/worktree, PR URL, session id, raw log paths; local/gitignored). Poll
+  with `scripts/autopilot-local job <id>` (or `--json`) to get `status`,
+  `phase`, `elapsed_seconds`, `last_action`, `notify`, `session_id`, `report`,
+  `url`, `message`, `log`, `run_log`, `events_file`; no Telegram token is
+  exposed to repo scripts.
+- `--notify {full,compact,slim,off}` on `worktree`/`dispatch` selects
   Telegram notifications for that job (persisted as `notify` in job state;
-  default `telegram.notifications`, default `messages`). See
-  [Telegram notifications](#telegram-notifications-chat-style-live-feed).
+  default `telegram.notifications`, default `full`). See
+  [Telegram notifications (live streaming)](#telegram-notifications-live-streaming).
 - `dispatch` is the dispatcher entry point for interactive sessions; the
   generated orchestrator agent is instructed to keep the shared checkout
   read-only and call this command for formal tasks. Automatic issue creation
@@ -345,36 +365,72 @@ Telegram-first dispatch (no manual GitHub issues/labels):
   generated agents still cannot run `git push`/`gh pr create`, and the shared
   checkout stays clean because worktree tasks never touch it.
 
-### Telegram notifications (chat-style live feed)
+### Telegram notifications (live streaming)
 
 Dispatched local jobs (`worktree`/`dispatch`, with or without `--detach`) can
-report to Telegram. The default `messages` mode feels like the interactive
-OpenCode Telegram bot chat: each update arrives promptly as its own new
-Telegram message (never edits in place). Select the behaviour with `--notify`
-(or config `telegram.notifications`, default `messages`):
+report to Telegram. Live progress comes from the OpenCode v2 server event
+stream (the same source the interactive Telegram bot uses), so reasoning and
+assistant text blocks stream like the bot chat: a message is sent once when a
+block starts and edited in place on a progressive throttle (1s base, 2s after
+1 minute, 5s after 5 minutes, 10s after 15 minutes), with a final flush when
+the block ends. Modes are presets of feature flags selected with `--notify`
+(or config `telegram.notifications`, default `full`):
 
 | Mode | Behaviour |
 |---|---|
-| `messages` | default: chat-style live feed — concise start/phase status messages, each assistant `text` block, each compact tool-call line, an idle heartbeat only after `telegram.heartbeat_seconds` (default 45s) without messages (`⏳ still working… <elapsed>`), and a separate final result message with the draft PR link or a concise failure summary + sanitized log lines; never edits, no duplicate identical consecutive messages, no double final |
-| `compact` | one edited status/progress message per job (title, phase, elapsed, latest safe activity) plus a separate final result message (the final is never edited into the status card) |
+| `full` | default: live reasoning blocks (expandable HTML quote), live assistant text blocks, grouped compact tool-call blocks (consecutive calls in one editable message, one line per call), and the single final result message |
+| `compact` | live assistant text blocks only (no reasoning, no tool-call blocks) + the final result; optional silent `⏳ still working…` heartbeat only after `telegram.heartbeat_seconds` (default 45s) of silence |
+| `slim` | only the single final result message (agent final answer/summary, PR/status link or error) |
 | `off` | no Telegram messages (silent/kill switch; job state/logs still record phases) |
 
-Live events are parsed from `opencode run --format json` as they arrive (the
-runner drains the event stream every ~0.2s; no batching timers
-delay events). Assistant `text` blocks are sanitized/redacted and capped to a
-Telegram-safe length; `tool_use` events become compact human-readable lines
-such as `📖 read AGENTS.md`, `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`,
-`🔎 grep <pattern> <path>`, `📝 write path (+N lines)`, `🤖 task: <description>`
-or a safe fallback `🔧 <tool> <target>` (fields truncated to ~128 chars; edit /
-write line counts are computed from metadata patches/content only). Reasoning /
-chain-of-thought events, file contents, patches/diffs, tool outputs, raw JSON
-inputs, provider metadata and prompts are never sent. Job JSON keeps a safe
-compact `last_action` (e.g. `tool: edit foo.py` or concise text). Messages are
-sanitized (control characters removed, tokens/secrets redacted, truncated to
-Telegram's limit); API/rate-limit errors are handled gracefully and never fail
-the job.
+Notifications and silence: every intermediate/new message and every edit is
+sent with `disable_notification: true`; only the single final result message
+per job notifies normally. Failures, timeouts, blocked and noop outcomes are
+final and notify. The agent's final assistant text, if streamed in `full` or
+`compact`, stays silent; the runner's final result message is the one
+notifying message (status, elapsed, job id, summary, PR URL/error, log tail).
+In `slim` it is the only message and includes the useful final answer/summary
+plus the PR/status link or error. No double finals or double notifications.
 
-Credentials resolve from the environment first
+Streaming mechanics and safety:
+
+- Per-job serialized Telegram operation queue keeps sends/edits ordered; one
+  active reasoning or text block at a time (start → throttled edits → final
+  flush → next block). Consecutive tool calls are grouped into one editable
+  message; an intervening text/reasoning block closes the group.
+- Reasoning is sanitized (it may contain code/secrets) and rendered as
+  `<blockquote expandable>…</blockquote>` with HTML escaping, bounded and
+  tail-windowed to stay under Telegram's 4096-character limit. Text/tool
+  messages are sanitized/redacted/truncated safely under the same limit.
+- Tool events become compact human-readable lines such as `📖 read AGENTS.md`,
+  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`, `🔎 grep <pattern> <path>`,
+  `📝 write path (+N lines)`, `🤖 task: <description>` or a safe fallback
+  `🔧 <tool> <target>` (fields truncated to ~128 chars; edit/write line counts
+  come from metadata patches/content only). File contents, patches/diffs, tool
+  outputs, raw JSON inputs, provider metadata and prompts are never sent.
+- Synthetic/ignored text parts are dropped; delta and final-snapshot updates
+  are deduplicated; stream reconnects continue without duplicating blocks.
+- The v2 server events raw log is written to the local run log under
+  `.autopilot/logs/`; job JSON keeps a safe compact `last_action`, `step`,
+  `session_id`, and `report` path. Telegram API/rate-limit errors (429
+  `retry_after` retried) are handled gracefully and never fail the job.
+
+OpenCode v2 server discovery/configuration: `opencode.transport` (`auto`
+default, `server`, `cli`), env overrides `AUTOPILOT_OPENCODE_URL` /
+`OPENCODE_API_URL`, `AUTOPILOT_OPENCODE_USERNAME` / `OPENCODE_SERVER_USERNAME`,
+`AUTOPILOT_OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD`, project config
+`opencode.{url,username,password_file,service_file}`, or the registered service
+file (`$XDG_STATE_HOME/opencode/service.json` →
+`~/.local/state/opencode/service.json` → legacy
+`~/.config/opencode/service.json`; fields `url`, `password`, optional
+`version`/`pid`). Credentials and passwords are never printed or stored in
+job JSON/logs. In `auto` mode an unavailable server falls back to the legacy
+CLI streaming path (`opencode run --format json`; no reasoning deltas there);
+`server` mode fails instead of falling back. Headless auto-approval replies
+`once` to `permission.asked` for the job session (equivalent to `--auto`,
+without widening explicitly denied rules).
+
+Telegram credentials resolve from the environment first
 (`AUTOPILOT_TELEGRAM_BOT_TOKEN`, `AUTOPILOT_TELEGRAM_CHAT_ID`; also accepts
 `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`), then the private files used
 by setup (`~/.config/opencode/telegram-bot-token`,
@@ -383,8 +439,8 @@ by setup (`~/.config/opencode/telegram-bot-token`,
 printed, stored in job JSON, or logged. If credentials are missing or the
 network fails, notifications are skipped with a one-line warning and the job
 continues normally. In chat, the generated orchestrator translates owner
-wording: default is the chat-style `messages` feed, «тихо»/compact →
-`--notify compact`, and silence/«выключи» → `--notify off`.
+wording: default is `full`, «тихо»/compact → `--notify compact`, «только
+финал»/slim → `--notify slim`, and silence/«выключи» → `--notify off`.
 
 ## Setting up a new project
 

@@ -30,7 +30,7 @@
     "auto_issue": true
   },
   "telegram": {
-    "notifications": "messages"
+    "notifications": "full"
   },
   "docs": {
     "read": [

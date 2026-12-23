@@ -4,15 +4,15 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from autopilot_lane import notifications as notif
 from autopilot_lane.config import ConfigError, load_config, template_variables
-from autopilot_lane.local_runner import LocalRunner, build_parser, main
+from autopilot_lane.local_runner import LocalRunner, RunnerError, build_parser, main
 from autopilot_lane.notifications import (
     DEFAULT_NOTIFY_MODE,
     NOTIFY_MODES,
@@ -23,10 +23,14 @@ from autopilot_lane.notifications import (
     JobNotifier,
     NotifyConfigError,
     ProgressState,
+    SerializedOperationQueue,
+    edit_throttle_seconds,
     format_elapsed,
     format_final_message,
     format_phase_message,
     format_progress_message,
+    format_reasoning_html,
+    format_tool_group,
     format_tool_info,
     normalize_notify_mode,
     phase_label,
@@ -169,26 +173,36 @@ class FakeResponse:
 
 class RecordingTransport:
     def __init__(self, *, fail_send: bool = False, fail_edit: bool = False) -> None:
-        self.sent: list[str] = []
-        self.edits: list[tuple[int, str]] = []
+        self.sent: list[dict] = []
+        self.edits: list[dict] = []
         self.fail_send = fail_send
         self.fail_edit = fail_edit
 
-    def send_message(self, text: str) -> int | None:
+    def send_message(self, text: str, *, disable_notification: bool = False, parse_mode=None) -> int | None:
         if self.fail_send:
             return None
-        self.sent.append(text)
-        return 100 + len(self.sent)
+        message_id = 100 + len(self.sent) + 1
+        self.sent.append({
+            "id": message_id,
+            "text": text,
+            "disable_notification": disable_notification,
+            "parse_mode": parse_mode,
+        })
+        return message_id
 
-    def edit_message(self, message_id: int, text: str) -> bool:
+    def edit_message(self, message_id: int, text: str, *, parse_mode=None) -> bool:
         if self.fail_edit:
             return False
-        self.edits.append((message_id, text))
+        self.edits.append({"message_id": message_id, "text": text, "parse_mode": parse_mode})
         return True
 
     @property
     def texts(self) -> list[str]:
-        return self.sent + [text for _mid, text in self.edits]
+        return [item["text"] for item in self.sent] + [item["text"] for item in self.edits]
+
+    @property
+    def join_all(self) -> str:
+        return "\n".join(self.texts)
 
 
 class SanitizeAndFormatTests(unittest.TestCase):
@@ -225,6 +239,52 @@ class SanitizeAndFormatTests(unittest.TestCase):
         self.assertEqual(phase_label("agent_running"), "Agent working")
         self.assertEqual(phase_label("custom_phase"), "Custom phase")
 
+    def test_progressive_throttle_schedule(self) -> None:
+        self.assertEqual(edit_throttle_seconds(0), 1.0)
+        self.assertEqual(edit_throttle_seconds(59.9), 1.0)
+        self.assertEqual(edit_throttle_seconds(60), 2.0)
+        self.assertEqual(edit_throttle_seconds(299), 2.0)
+        self.assertEqual(edit_throttle_seconds(300), 5.0)
+        self.assertEqual(edit_throttle_seconds(899), 5.0)
+        self.assertEqual(edit_throttle_seconds(900), 10.0)
+        self.assertEqual(edit_throttle_seconds(7200), 10.0)
+
+    def test_reasoning_html_expandable_escaping_and_windowing(self) -> None:
+        rendered = format_reasoning_html(
+            "check 1 < 2 & <script>alert(1)</script> token=SECRET_KV",
+            secrets=("SECRET_VALUE",),
+        )
+        self.assertTrue(rendered.startswith("<blockquote expandable>"))
+        self.assertTrue(rendered.endswith("</blockquote>"))
+        self.assertIn("&lt;script&gt;", rendered)
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&amp;", rendered)
+        self.assertIn("token=[redacted]", rendered)
+        self.assertNotIn("SECRET_KV", rendered)
+        self.assertEqual(format_reasoning_html("  \n "), "")
+
+        long_text = "HEAD_MARKER " + ("x" * 6000) + " TAIL_MARKER"
+        bounded = format_reasoning_html(long_text, max_length=300)
+        self.assertLessEqual(len(bounded), 300)
+        self.assertTrue(bounded.startswith("<blockquote expandable>"))
+        self.assertTrue(bounded.endswith("</blockquote>"))
+        self.assertIn("TAIL_MARKER", bounded)
+        self.assertIn("…", bounded)
+        self.assertNotIn("HEAD_MARKER", bounded)
+
+        escaped = format_reasoning_html("<" * 2000, max_length=200, secrets=("secret",))
+        self.assertLessEqual(len(escaped), 200)
+        self.assertTrue(escaped.endswith("</blockquote>"))
+
+    def test_tool_group_bounds_and_formatting(self) -> None:
+        group = format_tool_group(["📖 read a.py", "✏️ edit b.py (+1 -0)", "🖥 shell: pytest"])
+        self.assertEqual(group, "📖 read a.py\n✏️ edit b.py (+1 -0)\n🖥 shell: pytest")
+        long_group = format_tool_group([f"📖 read file{i}.py" for i in range(300)], max_length=200)
+        self.assertLessEqual(len(long_group), 200)
+        self.assertIn("file299.py", long_group)
+        self.assertTrue(long_group.startswith("…\n"))
+        self.assertEqual(format_tool_group([]), "")
+
     def test_compact_card_and_message_formatters(self) -> None:
         state = ProgressState(
             title="Implement widget",
@@ -242,7 +302,6 @@ class SanitizeAndFormatTests(unittest.TestCase):
         self.assertIn("1m 05s", card)
         self.assertIn("job-1", card)
         self.assertIn("📖 read widget.py", card)
-        self.assertNotIn("tool: read widget.py", card)
 
         phase_text = format_phase_message(state, detail="branch local/x")
         self.assertEqual(phase_text, "🤖 Agent working — branch local/x")
@@ -252,7 +311,8 @@ class SanitizeAndFormatTests(unittest.TestCase):
         failed = ProgressState(
             title="Implement widget",
             phase="failed",
-            mode="messages",
+            mode="full",
+            job_id="job-2",
             elapsed_seconds=10,
             error="agent failed with exit code 3",
             log_lines=["simulated failure " + "z" * 300, "token=supersecret"],
@@ -261,9 +321,10 @@ class SanitizeAndFormatTests(unittest.TestCase):
         final_text = format_final_message(failed)
         self.assertIn("Failed", final_text)
         self.assertIn("10s", final_text)
+        self.assertIn("🆔 job-2", final_text)
         self.assertIn("simulated failure", final_text)
         self.assertIn("Log tail:", final_text)
-        self.assertNotIn("supersecret=", final_text)
+        self.assertNotIn("supersecret", final_text)
         self.assertIn("[redacted]", final_text)
         truncated = format_final_message(failed, max_length=160)
         self.assertLessEqual(len(truncated), 160)
@@ -272,17 +333,21 @@ class SanitizeAndFormatTests(unittest.TestCase):
         success = ProgressState(
             title="Task",
             phase="pr_opened",
-            mode="messages",
+            mode="slim",
             elapsed_seconds=5,
             summary="Done",
+            answer="Full final answer",
             url="https://example.test/pull/99",
             finished=True,
         )
-        final_success = format_final_message(success)
-        self.assertIn("Draft PR opened", final_success)
-        self.assertIn("https://example.test/pull/99", final_success)
-        self.assertIn("Done", final_success)
-        self.assertIn("5s", final_success)
+        slim_final = format_final_message(success, include_answer=True)
+        self.assertIn("Draft PR opened", slim_final)
+        self.assertIn("https://example.test/pull/99", slim_final)
+        self.assertIn("Done", slim_final)
+        self.assertIn("Full final answer", slim_final)
+        self.assertIn("5s", slim_final)
+        plain_final = format_final_message(success)
+        self.assertNotIn("Full final answer", plain_final)
 
     def test_text_event_parsing_sanitizes_redacts_and_caps(self) -> None:
         parser = AgentOutputParser(secrets=("chat-id-secret",))
@@ -298,13 +363,16 @@ class SanitizeAndFormatTests(unittest.TestCase):
         self.assertIn("[redacted]", event["text"])
         self.assertTrue(event["action"].startswith("text:"))
         self.assertIsNone(parser.feed(json.dumps({"type": "text", "part": {"text": "   "}})))
+        self.assertIsNone(parser.feed(json.dumps({
+            "type": "text", "part": {"type": "text", "text": "synthetic", "synthetic": True},
+        })))
 
         long_event = parser.feed(json.dumps({"type": "text", "part": {"text": "x" * 6000}}))
         self.assertIsNotNone(long_event)
         self.assertLessEqual(len(long_event["text"]), TEXT_EVENT_MAX_LENGTH)
         self.assertTrue(long_event["text"].endswith("…"))
 
-    def test_reasoning_and_step_finish_are_ignored(self) -> None:
+    def test_reasoning_and_step_finish_are_ignored_by_cli_parser(self) -> None:
         parser = AgentOutputParser()
         self.assertIsNone(parser.feed(json.dumps({
             "type": "reasoning",
@@ -489,7 +557,7 @@ class CredentialsAndTransportTests(unittest.TestCase):
                 )
             )
 
-    def test_http_transport_send_edit_retry_and_errors(self) -> None:
+    def test_http_transport_send_edit_flags_retry_and_errors(self) -> None:
         calls: list[dict] = []
         responses: list[object] = []
         sleeps: list[float] = []
@@ -516,16 +584,37 @@ class CredentialsAndTransportTests(unittest.TestCase):
         )
         self.assertNotIn("SECRET_TOKEN", repr(transport))
 
+        # Interim messages are silent.
         responses.append(FakeResponse(json.dumps({"ok": True, "result": {"message_id": 77}}).encode()))
-        self.assertEqual(transport.send_message("hello"), 77)
+        self.assertEqual(transport.send_message("hello", disable_notification=True), 77)
         self.assertIn("/bot123456:SECRET_TOKEN_abcdefghijklmnop/sendMessage", calls[0]["url"])
         self.assertEqual(calls[0]["payload"]["chat_id"], "987654321")
         self.assertEqual(calls[0]["payload"]["text"], "hello")
+        self.assertIs(calls[0]["payload"].get("disable_notification"), True)
+        self.assertNotIn("parse_mode", calls[0]["payload"])
+
+        # Final message notifies normally (flag absent/false).
+        responses.append(FakeResponse(json.dumps({"ok": True, "result": {"message_id": 78}}).encode()))
+        self.assertEqual(transport.send_message("done", disable_notification=False), 78)
+        self.assertFalse(calls[1]["payload"].get("disable_notification", False))
+
+        # Reasoning HTML uses parse_mode=HTML.
+        responses.append(FakeResponse(json.dumps({"ok": True, "result": {"message_id": 79}}).encode()))
+        self.assertEqual(
+            transport.send_message("<blockquote expandable>x</blockquote>", disable_notification=True, parse_mode="HTML"),
+            79,
+        )
+        self.assertEqual(calls[2]["payload"]["parse_mode"], "HTML")
 
         responses.append(FakeResponse(json.dumps({"ok": True, "result": {"message_id": 77}}).encode()))
         self.assertTrue(transport.edit_message(77, "updated"))
-        self.assertIn("/editMessageText", calls[1]["url"])
-        self.assertEqual(calls[1]["payload"]["message_id"], 77)
+        self.assertIn("/editMessageText", calls[3]["url"])
+        self.assertEqual(calls[3]["payload"]["message_id"], 77)
+        self.assertNotIn("disable_notification", calls[3]["payload"])
+
+        responses.append(FakeResponse(json.dumps({"ok": True, "result": {"message_id": 77}}).encode()))
+        self.assertTrue(transport.edit_message(77, "<blockquote expandable>y</blockquote>", parse_mode="HTML"))
+        self.assertEqual(calls[4]["payload"]["parse_mode"], "HTML")
 
         # "message is not modified" is a successful no-op edit (normal and HTTP 400).
         responses.append(FakeResponse(json.dumps({
@@ -558,13 +647,13 @@ class CredentialsAndTransportTests(unittest.TestCase):
         )
         responses.append(too_many)
         responses.append(FakeResponse(json.dumps({"ok": True, "result": {"message_id": 88}}).encode()))
-        self.assertEqual(transport.send_message("retry"), 88)
+        self.assertEqual(transport.send_message("retry", disable_notification=True), 88)
         self.assertEqual(sleeps, [1.0])
         self.assertEqual(warnings, [])
 
         # Network errors warn safely without leaking token/chat id.
         responses.append(urllib.error.URLError("failed for https://api.telegram.org/bot123456:SECRET_TOKEN_abcdefghijklmnop"))
-        self.assertIsNone(transport.send_message("broken"))
+        self.assertIsNone(transport.send_message("broken", disable_notification=True))
         self.assertTrue(warnings)
         for warning in warnings:
             self.assertNotIn("SECRET_TOKEN", warning)
@@ -573,174 +662,160 @@ class CredentialsAndTransportTests(unittest.TestCase):
 
 
 class JobNotifierTests(unittest.TestCase):
-    def test_default_mode_is_messages_and_legacy_modes_rejected(self) -> None:
-        self.assertEqual(NOTIFY_MODES, ("messages", "compact", "off"))
-        self.assertEqual(DEFAULT_NOTIFY_MODE, "messages")
-        self.assertEqual(JobNotifier().mode, "messages")
-        self.assertEqual(normalize_notify_mode(None), "messages")
-        self.assertEqual(normalize_notify_mode("MESSAGES"), "messages")
+    def test_default_mode_full_and_legacy_modes_rejected(self) -> None:
+        self.assertEqual(NOTIFY_MODES, ("full", "compact", "slim", "off"))
+        self.assertEqual(DEFAULT_NOTIFY_MODE, "full")
+        self.assertEqual(JobNotifier().mode, "full")
+        self.assertEqual(normalize_notify_mode(None), "full")
+        self.assertEqual(normalize_notify_mode("FULL"), "full")
         self.assertEqual(normalize_notify_mode("compact"), "compact")
+        self.assertEqual(normalize_notify_mode("SLIM"), "slim")
         self.assertEqual(normalize_notify_mode("OFF"), "off")
-        for legacy in ("quiet", "progress", "verbose", "loud"):
+        for legacy in ("messages", "quiet", "progress", "verbose", "loud"):
             with self.assertRaises(NotifyConfigError):
                 normalize_notify_mode(legacy)
 
-    def test_off_mode_and_missing_transport_do_nothing(self) -> None:
+    def test_full_mode_streams_reasoning_text_tools_and_one_notifying_final(self) -> None:
         transport = RecordingTransport()
-        off = JobNotifier(mode="off", transport=transport, title="Task", clock=lambda: 0.0)
-        self.assertFalse(off.phase("queued", now=0))
-        self.assertFalse(off.tool_event("📖 read AGENTS.md", now=1))
-        self.assertFalse(off.text_event("hello", now=2))
-        self.assertFalse(off.tick(now=100))
-        self.assertFalse(off.finish("pr_opened", url="https://example.test/pull/1", now=5))
+        notifier = JobNotifier(
+            mode="full",
+            transport=transport,
+            job_id="job-full",
+            title="Full mode task",
+            clock=lambda: 0.0,
+            secrets=("SECRET_VALUE",),
+        )
+        # Phases never send intermediate chat messages.
+        self.assertFalse(notifier.phase("queued", now=0))
+        self.assertFalse(notifier.phase("agent_running", now=0))
         self.assertEqual(transport.texts, [])
 
-        disabled = JobNotifier(mode="messages", transport=None, title="Task", clock=lambda: 0.0)
-        self.assertFalse(disabled.phase("queued", now=0))
-        self.assertFalse(disabled.tool_event("📖 read AGENTS.md", now=1))
-        self.assertFalse(disabled.text_event("hello", now=2))
-        self.assertFalse(disabled.finish("failed", error="boom", now=3))
-        self.assertEqual(disabled.state.phase, "failed")
+        # Active reasoning block: send once (HTML, silent), throttled edits, final flush.
+        self.assertFalse(notifier.start_block("reasoning", "r1", now=0))
+        self.assertEqual(transport.texts, [])
+        self.assertTrue(notifier.update_block(
+            "reasoning", "r1", delta="Thinking <1 & 2> token=SECRET_VALUE", now=0.1,
+        ))
+        self.assertEqual(len(transport.sent), 1)
+        first = transport.sent[0]
+        self.assertEqual(first["parse_mode"], "HTML")
+        self.assertTrue(first["disable_notification"])
+        self.assertIn("<blockquote expandable>", first["text"])
+        self.assertIn("&lt;1 &amp; 2&gt;", first["text"])
+        self.assertIn("token=[redacted]", first["text"])
+        self.assertNotIn("SECRET_VALUE", first["text"])
+        reasoning_id = first["id"]
 
-    def test_messages_mode_sends_separate_new_messages_promptly(self) -> None:
-        transport = RecordingTransport()
-        notifier = JobNotifier(
-            mode="messages",
-            transport=transport,
-            job_id="job-msg",
-            title="Messages task",
-            clock=lambda: 0.0,
-            heartbeat_seconds=45,
-            secrets=("SECRET_CHAT",),
-        )
-        self.assertTrue(notifier.phase("queued", now=0))
-        self.assertTrue(notifier.phase("worktree_created", action="branch local/x", now=1))
-        self.assertTrue(notifier.phase("agent_running", now=2))
+        self.assertFalse(notifier.update_block("reasoning", "r1", delta=" more", now=0.5))
+        self.assertEqual(len(transport.edits), 0)
+        self.assertTrue(notifier.update_block("reasoning", "r1", delta="!", now=1.1))
+        self.assertEqual(transport.edits[-1]["message_id"], reasoning_id)
+        self.assertEqual(transport.edits[-1]["parse_mode"], "HTML")
+        self.assertIn("more!", transport.edits[-1]["text"])
+        # End flushes final content immediately even inside the throttle window.
+        self.assertTrue(notifier.end_block("reasoning", "r1", text="Thinking final", now=1.2))
+        self.assertEqual(transport.edits[-1]["message_id"], reasoning_id)
+        self.assertIn("Thinking final", transport.edits[-1]["text"])
+        self.assertEqual(len(transport.sent), 1)
+
+        # Assistant text block: plain text message, edited in place, final flush.
+        notifier.start_block("text", "t1", now=2)
+        self.assertTrue(notifier.update_block("text", "t1", delta="Hello", now=2.0))
+        self.assertEqual(len(transport.sent), 2)
+        text_send = transport.sent[1]
+        self.assertIsNone(text_send["parse_mode"])
+        self.assertTrue(text_send["disable_notification"])
+        self.assertEqual(text_send["text"], "Hello")
+        self.assertTrue(notifier.end_block("text", "t1", text="Hello world", now=2.1))
+        self.assertEqual(transport.edits[-1]["message_id"], text_send["id"])
+        self.assertEqual(transport.edits[-1]["text"], "Hello world")
+
+        # Consecutive tool calls group into one editable editable message.
+        self.assertTrue(notifier.tool_event("📖 read a.py", action="tool: read a.py", call_id="c1", now=3))
         self.assertEqual(len(transport.sent), 3)
-        self.assertEqual(transport.edits, [])
-        self.assertEqual(transport.sent[0], "🛠 Messages task\n⏳ Queued")
-        self.assertIn("Worktree ready", transport.sent[1])
-        self.assertIn("branch local/x", transport.sent[1])
-        self.assertEqual(transport.sent[2], "🤖 Agent working")
-        # message_id tracks the most recently sent message (never reused for edits).
-        self.assertEqual(notifier.message_id, 103)
-
-        # Tool/text events are sent immediately, without waiting for any timer.
+        tool_send = transport.sent[2]
+        self.assertTrue(tool_send["disable_notification"])
+        self.assertEqual(tool_send["text"], "📖 read a.py")
+        self.assertFalse(notifier.tool_event("✏️ edit b.py (+1 -0)", action="tool: edit b.py", call_id="c2", now=3.1))
+        self.assertEqual(len(transport.edits), 3)  # no new edit yet
         self.assertTrue(notifier.tool_event(
-            "📖 read AGENTS.md",
-            action="tool: read AGENTS.md",
-            step=1,
-            now=2,
+            "✏️ edit b.py (+2 -1)", action="tool: edit b.py", call_id="c2", now=4.2,
         ))
-        self.assertEqual(transport.sent[-1], "📖 read AGENTS.md")
-        self.assertEqual(notifier.state.last_action, "tool: read AGENTS.md")
+        grouped = transport.edits[-1]
+        self.assertEqual(grouped["message_id"], tool_send["id"])
+        self.assertIn("📖 read a.py", grouped["text"])
+        self.assertIn("✏️ edit b.py (+2 -1)", grouped["text"])
+        self.assertEqual(len(transport.sent), 3)
 
-        self.assertTrue(notifier.text_event(
-            "Checking tests token=SECRET_CHAT",
-            action="text: Checking tests",
-            now=2,
+        # Final: one notifying message; open blocks/groups are flushed silently first.
+        self.assertTrue(notifier.finish(
+            "pr_opened",
+            summary="Opened draft PR",
+            url="https://example.test/pull/99",
+            now=10,
         ))
-        self.assertIn("Checking tests", transport.sent[-1])
-        self.assertNotIn("SECRET_CHAT", transport.sent[-1])
-        self.assertIn("[redacted]", transport.sent[-1])
-        # Duplicate identical consecutive messages are suppressed.
-        sent_before = len(transport.sent)
-        self.assertFalse(notifier.text_event("Checking tests token=SECRET_CHAT", now=2))
-        self.assertEqual(len(transport.sent), sent_before)
+        final_send = transport.sent[-1]
+        self.assertFalse(final_send["disable_notification"])
+        self.assertIn("Draft PR opened", final_send["text"])
+        self.assertIn("https://example.test/pull/99", final_send["text"])
+        self.assertIn("Opened draft PR", final_send["text"])
+        self.assertIn("job-full", final_send["text"])
+        self.assertTrue(all(item["disable_notification"] for item in transport.sent[:-1]))
+        # No double final and no operations after finish.
+        self.assertFalse(notifier.finish("pr_opened", summary="again", now=11))
+        self.assertFalse(notifier.phase("agent_finished", now=12))
+        self.assertFalse(notifier.text_event("late", now=13))
+        self.assertFalse(notifier.tool_event("📖 read late.py", call_id="c3", now=14))
+        self.assertEqual(sum(1 for item in transport.sent if not item["disable_notification"]), 1)
 
-        # Phase status messages never duplicate raw `tool: ...` actions.
-        self.assertTrue(notifier.phase("agent_finished", now=3))
-        self.assertEqual(transport.sent[-1], "✅ Agent finished")
-        self.assertNotIn("tool: read", transport.sent[-1])
-
-        # Idle heartbeat only after heartbeat_seconds without a message.
-        self.assertFalse(notifier.tick(now=10))
-        self.assertFalse(notifier.tick(now=47))
-        self.assertTrue(notifier.tick(now=48))
-        self.assertIn("⏳ still working…", transport.sent[-1])
-        self.assertIn("48s", transport.sent[-1])
-        self.assertFalse(notifier.tick(now=49))
-
-        self.assertTrue(
-            notifier.finish(
-                "pr_opened",
-                summary="Opened draft PR",
-                url="https://example.test/pull/99",
-                now=80,
-            )
-        )
-        final_text = transport.sent[-1]
-        self.assertIn("Draft PR opened", final_text)
-        self.assertIn("https://example.test/pull/99", final_text)
-        self.assertIn("Opened draft PR", final_text)
-        self.assertIn("1m 20s", final_text)
-        # No double final and never edits in messages mode.
-        self.assertFalse(
-            notifier.finish(
-                "pr_opened",
-                summary="Opened draft PR",
-                url="https://example.test/pull/99",
-                now=81,
-            )
-        )
-        self.assertFalse(notifier.phase("agent_finished", now=82))
-        self.assertEqual(transport.edits, [])
-        self.assertEqual(notifier.message_id, 100 + len(transport.sent))
-
-    def test_messages_mode_idle_heartbeat_resets_on_events(self) -> None:
+    def test_long_elapsed_uses_progressive_throttle(self) -> None:
+        now = [0.0]
         transport = RecordingTransport()
         notifier = JobNotifier(
-            mode="messages",
+            mode="full",
             transport=transport,
-            title="Heartbeat task",
-            clock=lambda: 0.0,
-            heartbeat_seconds=45,
+            title="Throttle task",
+            clock=lambda: now[0],
         )
-        self.assertTrue(notifier.phase("queued", now=0))
-        self.assertTrue(notifier.tool_event("📖 read a.py", now=40))
-        self.assertFalse(notifier.tick(now=50))
-        self.assertFalse(notifier.tick(now=84))
-        self.assertTrue(notifier.tick(now=85))
-        self.assertIn("⏳ still working… 1m 25s", transport.sent[-1])
-        self.assertFalse(notifier.tick(now=86))
+        notifier.phase("queued", now=0)
+        notifier.start_block("text", "t1", now=0)
+        self.assertTrue(notifier.update_block("text", "t1", delta="a", now=0))
+        self.assertEqual(len(transport.sent), 1)
+        now[0] = 60.0
+        self.assertTrue(notifier.update_block("text", "t1", delta="b", now=60.0))
+        self.assertEqual(len(transport.edits), 1)
+        # At 61s elapsed the interval is 2s, so an update 1s later is throttled.
+        now[0] = 61.0
+        self.assertFalse(notifier.update_block("text", "t1", delta="c", now=61.0))
+        self.assertEqual(len(transport.edits), 1)
+        now[0] = 62.0
+        self.assertTrue(notifier.update_block("text", "t1", delta="d", now=62.0))
+        self.assertEqual(len(transport.edits), 2)
+        self.assertIn("abcd", transport.edits[-1]["text"])
 
-    def test_messages_mode_transport_errors_warn_without_secrets_or_edits(self) -> None:
-        warnings: list[str] = []
+    def test_one_active_block_at_a_time(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(mode="full", transport=transport, title="Blocks", clock=lambda: 0.0)
+        notifier.start_block("text", "t1", now=0)
+        notifier.update_block("text", "t1", delta="first", now=0)
+        first_id = transport.sent[0]["id"]
+        # Starting a reasoning block flushes/ends the previous text block first.
+        notifier.start_block("reasoning", "r1", now=1)
+        self.assertTrue(notifier.update_block("reasoning", "r1", delta="second", now=1))
+        second = transport.sent[-1]
+        self.assertNotEqual(second["id"], first_id)
+        self.assertEqual(second["parse_mode"], "HTML")
+        # The preempted text block can still end; it updates its original message.
+        self.assertTrue(notifier.end_block("text", "t1", text="first final", now=2))
+        self.assertEqual(transport.edits[-1]["message_id"], first_id)
+        self.assertEqual(transport.edits[-1]["text"], "first final")
+        # Updates for the explicitly ended text block are ignored (dedup).
+        self.assertFalse(notifier.update_block("text", "t1", delta="late", now=3))
+        self.assertFalse(notifier.end_block("text", "t1", text="late", now=3))
+        self.assertTrue(notifier.end_block("reasoning", "r1", text="second final", now=3))
+        self.assertFalse(notifier.update_block("reasoning", "r1", delta="late", now=4))
 
-        class BrokenTransport:
-            def __init__(self) -> None:
-                self.sends = 0
-                self.edits = 0
-
-            def send_message(self, text: str) -> int | None:
-                self.sends += 1
-                if self.sends == 1:
-                    return None
-                raise RuntimeError("network failed token=SECRET_TOKEN_VALUE")
-
-            def edit_message(self, message_id: int, text: str) -> bool:
-                self.edits += 1
-                raise AssertionError("edit_message must not be called in messages mode")
-
-        transport = BrokenTransport()
-        notifier = JobNotifier(
-            mode="messages",
-            transport=transport,
-            title="Broken messages",
-            clock=lambda: 0.0,
-            secrets=("SECRET_TOKEN_VALUE",),
-            warn=warnings.append,
-        )
-        self.assertFalse(notifier.phase("queued", now=0))
-        self.assertFalse(notifier.tool_event("📖 read a.py", now=1))
-        self.assertFalse(notifier.finish("failed", error="boom", now=5))
-        self.assertEqual(transport.sends, 3)
-        self.assertEqual(transport.edits, 0)
-        self.assertIn("telegram send failed", "\n".join(warnings))
-        for warning in warnings:
-            self.assertNotIn("SECRET_TOKEN_VALUE", warning)
-
-    def test_compact_mode_edits_one_card_and_sends_separate_final(self) -> None:
+    def test_compact_mode_streams_text_only_and_silent_heartbeat(self) -> None:
         transport = RecordingTransport()
         notifier = JobNotifier(
             mode="compact",
@@ -750,124 +825,337 @@ class JobNotifierTests(unittest.TestCase):
             clock=lambda: 0.0,
             heartbeat_seconds=45,
         )
-        self.assertTrue(notifier.phase("queued", now=0))
+        notifier.phase("queued", now=0)
+        self.assertEqual(transport.texts, [])
+        self.assertFalse(notifier.start_block("reasoning", "r1", now=0))
+        self.assertFalse(notifier.update_block("reasoning", "r1", delta="secret thinking", now=1))
+        self.assertFalse(notifier.end_block("reasoning", "r1", text="secret thinking", now=2))
+        self.assertFalse(notifier.tool_event("📖 read a.py", action="tool: read a.py", call_id="c1", now=2))
+        self.assertEqual(transport.texts, [])
+        self.assertEqual(notifier.state.last_action, "tool: read a.py")
+
+        notifier.start_block("text", "t1", now=3)
+        self.assertTrue(notifier.update_block("text", "t1", delta="Hel", now=3))
         self.assertEqual(len(transport.sent), 1)
-        self.assertIn("Compact task", transport.sent[0])
-        self.assertIn("Queued", transport.sent[0])
-        self.assertIn("compact-1", transport.sent[0])
-        card_id = notifier.message_id
-        self.assertEqual(card_id, 101)
+        self.assertTrue(transport.sent[0]["disable_notification"])
+        self.assertEqual(transport.sent[0]["parse_mode"], None)
+        self.assertTrue(notifier.update_block("text", "t1", delta="lo", now=4.2))
+        self.assertEqual(transport.edits[-1]["text"], "Hello")
+        self.assertTrue(notifier.end_block("text", "t1", text="Hello!", now=4.3))
+        self.assertEqual(transport.edits[-1]["text"], "Hello!")
 
-        self.assertTrue(notifier.phase("agent_running", now=5))
-        self.assertIn("Agent working", transport.edits[-1][1])
-        self.assertEqual(transport.edits[-1][0], card_id)
+        # Silent heartbeat after heartbeat_seconds of silence (not while a block is active).
+        self.assertFalse(notifier.tick(now=10))
+        self.assertFalse(notifier.tick(now=46))
+        self.assertTrue(notifier.tick(now=50))
+        heartbeat = transport.sent[-1]
+        self.assertIn("⏳ still working…", heartbeat["text"])
+        self.assertTrue(heartbeat["disable_notification"])
+        self.assertFalse(notifier.tick(now=51))
 
-        self.assertTrue(notifier.tool_event(
-            "✏️ edit src/foo.py (+2 -1)",
-            action="tool: edit foo.py",
-            step=1,
-            now=6,
+        self.assertTrue(notifier.finish(
+            "pr_opened",
+            summary="Opened draft PR",
+            url="https://example.test/pull/99",
+            now=60,
         ))
-        self.assertIn("✏️ edit src/foo.py (+2 -1)", transport.edits[-1][1])
-        self.assertIn("6s", transport.edits[-1][1])
-        self.assertEqual(transport.edits[-1][0], card_id)
-        edits_before = len(transport.edits)
-        self.assertFalse(notifier.tool_event(
-            "✏️ edit src/foo.py (+2 -1)",
-            action="tool: edit foo.py",
-            step=1,
-            now=6,
-        ))
-        self.assertEqual(len(transport.edits), edits_before)
+        final = transport.sent[-1]
+        self.assertFalse(final["disable_notification"])
+        self.assertIn("Draft PR opened", final["text"])
+        self.assertIn("https://example.test/pull/99", final["text"])
+        self.assertIn("compact-1", final["text"])
+        all_text = transport.join_all
+        self.assertNotIn("secret thinking", all_text)
+        self.assertNotIn("📖 read a.py", all_text)
+        self.assertEqual(sum(1 for item in transport.sent if not item["disable_notification"]), 1)
 
-        self.assertTrue(notifier.text_event("Checking tests", action="text: Checking tests", now=7))
-        self.assertIn("💬 Checking tests", transport.edits[-1][1])
-
-        # Idle heartbeat edits the same card after heartbeat_seconds.
-        self.assertFalse(notifier.tick(now=50))
-        self.assertTrue(notifier.tick(now=53))
-        self.assertIn("53s", transport.edits[-1][1])
-        self.assertEqual(transport.edits[-1][0], card_id)
-
-        edits_before_final = len(transport.edits)
-        self.assertTrue(
-            notifier.finish(
-                "pr_opened",
-                summary="Opened draft PR",
-                url="https://example.test/pull/99",
-                now=60,
-            )
-        )
-        # Final is a separate new message; the status card is not edited into it.
-        self.assertEqual(len(transport.sent), 2)
-        self.assertEqual(len(transport.edits), edits_before_final)
-        self.assertEqual(notifier.message_id, 102)
-        final_text = transport.sent[-1]
-        self.assertIn("Draft PR opened", final_text)
-        self.assertIn("https://example.test/pull/99", final_text)
-        self.assertIn("Opened draft PR", final_text)
-        self.assertIn("1m 00s", final_text)
-        self.assertTrue(all(mid == card_id for mid, _text in transport.edits))
-        self.assertFalse(
-            notifier.finish(
-                "pr_opened",
-                summary="Opened draft PR",
-                url="https://example.test/pull/99",
-                now=61,
-            )
-        )
-        self.assertEqual(len(transport.sent), 2)
-
-    def test_compact_mode_final_failure_includes_sanitized_error_and_log_tail(self) -> None:
+    def test_slim_mode_sends_only_one_notifying_final_with_answer(self) -> None:
         transport = RecordingTransport()
         notifier = JobNotifier(
-            mode="compact",
+            mode="slim",
             transport=transport,
-            title="Failing task",
+            job_id="slim-1",
+            title="Slim task",
             clock=lambda: 0.0,
-            secrets=("supersecret-token",),
         )
-        self.assertTrue(notifier.phase("agent_running", now=0))
-        self.assertTrue(
-            notifier.finish(
-                "failed",
-                error="agent failed with exit code 3: supersecret-token boom",
-                log_lines=[
-                    "simulated agent failure",
-                    "token=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
-                    "x" * 500,
-                ],
-                now=9,
-            )
-        )
-        self.assertEqual(len(transport.sent), 2)
-        self.assertEqual(transport.edits, [])
-        text = transport.sent[-1]
-        self.assertIn("Failed", text)
-        self.assertIn("agent failed with exit code 3", text)
-        self.assertIn("Log tail:", text)
-        self.assertIn("simulated agent failure", text)
-        self.assertNotIn("supersecret-token", text)
-        self.assertNotIn("123456789:", text)
-        self.assertIn("[redacted]", text)
+        notifier.phase("queued", now=0)
+        notifier.start_block("reasoning", "r1", now=1)
+        notifier.update_block("reasoning", "r1", delta="private thinking", now=1)
+        notifier.end_block("reasoning", "r1", text="private thinking", now=2)
+        notifier.tool_event("📖 read a.py", action="tool: read a.py", call_id="c1", now=3)
+        notifier.start_block("text", "t1", now=4)
+        notifier.update_block("text", "t1", delta="Final answer text", now=4)
+        notifier.end_block("text", "t1", text="Final answer text", now=5)
+        self.assertEqual(transport.texts, [])
 
-    def test_message_truncation_respects_configured_limit(self) -> None:
+        self.assertTrue(notifier.finish(
+            "pr_opened",
+            summary="Opened draft PR",
+            url="https://example.test/pull/99",
+            now=10,
+        ))
+        self.assertEqual(len(transport.sent), 1)
+        self.assertEqual(transport.edits, [])
+        final = transport.sent[0]
+        self.assertFalse(final["disable_notification"])
+        self.assertIn("Final answer text", final["text"])
+        self.assertIn("Opened draft PR", final["text"])
+        self.assertIn("https://example.test/pull/99", final["text"])
+        self.assertIn("slim-1", final["text"])
+        self.assertNotIn("private thinking", final["text"])
+        self.assertNotIn("read a.py", final["text"])
+        self.assertFalse(notifier.finish("pr_opened", summary="again", now=11))
+        self.assertEqual(len(transport.sent), 1)
+
+    def test_off_mode_and_missing_transport_send_nothing(self) -> None:
+        transport = RecordingTransport()
+        off = JobNotifier(mode="off", transport=transport, title="Task", clock=lambda: 0.0)
+        self.assertFalse(off.phase("queued", now=0))
+        self.assertFalse(off.start_block("reasoning", "r", now=1))
+        self.assertFalse(off.update_block("reasoning", "r", delta="x", now=1))
+        self.assertFalse(off.end_block("reasoning", "r", text="x", now=2))
+        self.assertFalse(off.tool_event("📖 read AGENTS.md", call_id="c1", now=1))
+        self.assertFalse(off.start_block("text", "t", now=1))
+        self.assertFalse(off.update_block("text", "t", delta="hello", now=2))
+        self.assertFalse(off.end_block("text", "t", text="hello", now=2))
+        self.assertFalse(off.tick(now=100))
+        self.assertFalse(off.finish("pr_opened", url="https://example.test/pull/1", now=5))
+        self.assertEqual(transport.texts, [])
+
+        disabled = JobNotifier(mode="full", transport=None, title="Task", clock=lambda: 0.0)
+        self.assertFalse(disabled.phase("queued", now=0))
+        self.assertFalse(disabled.start_block("reasoning", "r", now=0))
+        self.assertFalse(disabled.update_block("reasoning", "r", delta="x", now=1))
+        self.assertFalse(disabled.end_block("reasoning", "r", text="x", now=2))
+        self.assertFalse(disabled.tool_event("📖 read AGENTS.md", now=1))
+        self.assertFalse(disabled.text_event("hello", now=2))
+        self.assertFalse(disabled.finish("failed", error="boom", now=3))
+        self.assertEqual(disabled.state.phase, "failed")
+
+    def test_text_event_convenience_sends_single_silent_block(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(mode="full", transport=transport, title="Task", clock=lambda: 0.0)
+        self.assertTrue(notifier.text_event("Checking things", action="text: Checking things", now=0))
+        self.assertEqual(len(transport.sent), 1)
+        self.assertTrue(transport.sent[0]["disable_notification"])
+        self.assertIsNone(transport.sent[0]["parse_mode"])
+        self.assertEqual(transport.sent[0]["text"], "Checking things")
+        self.assertEqual(notifier.final_text, "Checking things")
+
+    def test_failed_send_and_edit_calls_are_throttled(self) -> None:
+        class SendFailTransport:
+            def __init__(self) -> None:
+                self.sends = 0
+
+            def send_message(self, text: str, *, disable_notification: bool = False, parse_mode=None) -> int | None:
+                self.sends += 1
+                return None
+
+            def edit_message(self, message_id: int, text: str, *, parse_mode=None) -> bool:
+                raise AssertionError("edit_message must not be called")
+
+        transport = SendFailTransport()
+        notifier = JobNotifier(mode="full", transport=transport, title="Send fail", clock=lambda: 0.0)
+        notifier.phase("queued", now=0)
+        notifier.start_block("text", "t1", now=0)
+        self.assertFalse(notifier.update_block("text", "t1", delta="a", now=0))
+        self.assertEqual(transport.sends, 1)
+        for moment in (0.1, 0.2, 0.3, 0.4, 0.5):
+            self.assertFalse(notifier.update_block("text", "t1", delta="x", now=moment))
+        self.assertEqual(transport.sends, 1)
+        self.assertFalse(notifier.update_block("text", "t1", delta="y", now=1.1))
+        self.assertEqual(transport.sends, 2)
+
+        class EditFailTransport:
+            def __init__(self) -> None:
+                self.sends = 0
+                self.edits = 0
+
+            def send_message(self, text: str, *, disable_notification: bool = False, parse_mode=None) -> int | None:
+                self.sends += 1
+                return 100
+
+            def edit_message(self, message_id: int, text: str, *, parse_mode=None) -> bool:
+                self.edits += 1
+                return False
+
+        edit_transport = EditFailTransport()
+        edit_notifier = JobNotifier(
+            mode="full", transport=edit_transport, title="Edit fail", clock=lambda: 0.0,
+        )
+        edit_notifier.phase("queued", now=0)
+        edit_notifier.start_block("text", "t1", now=0)
+        self.assertTrue(edit_notifier.update_block("text", "t1", delta="a", now=0))
+        self.assertEqual(edit_transport.edits, 0)
+        self.assertFalse(edit_notifier.update_block("text", "t1", delta="b", now=1.1))
+        self.assertEqual(edit_transport.edits, 1)
+        for moment in (1.2, 1.3, 1.4):
+            self.assertFalse(edit_notifier.update_block("text", "t1", delta="c", now=moment))
+        self.assertEqual(edit_transport.edits, 1)
+        self.assertFalse(edit_notifier.update_block("text", "t1", delta="d", now=2.2))
+        self.assertEqual(edit_transport.edits, 2)
+
+    def test_tool_event_pause_preserves_later_text_end_and_final_answer(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(mode="full", transport=transport, title="Paused", clock=lambda: 0.0)
+        notifier.start_block("text", "t1", now=0)
+        self.assertTrue(notifier.update_block("text", "t1", delta="Part", now=0))
+        text_message = transport.sent[0]
+        self.assertEqual(text_message["text"], "Part")
+        self.assertTrue(notifier.tool_event("📖 read a.py", call_id="c1", now=0.5))
+        # A late end for the preempted text block still updates its message and
+        # the final answer instead of being dropped.
+        self.assertTrue(notifier.end_block("text", "t1", text="Part final", now=1.0))
+        self.assertEqual(notifier.final_text, "Part final")
+        self.assertEqual(transport.edits[-1]["message_id"], text_message["id"])
+        self.assertEqual(transport.edits[-1]["text"], "Part final")
+        self.assertEqual(sum(1 for item in transport.sent if item["text"] == "Part"), 1)
+
+    def test_updates_after_finish_are_ignored_without_crashing(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(mode="full", transport=transport, title="Finished", clock=lambda: 0.0)
+        notifier.start_block("text", "t1", now=0)
+        notifier.update_block("text", "t1", delta="done", now=0)
+        self.assertTrue(notifier.finish("noop", now=1))
+        count = len(transport.texts)
+        self.assertFalse(notifier.update_block("text", None, delta="late", now=2))
+        self.assertFalse(notifier.update_block("text", "t1", delta="late", now=2))
+        self.assertFalse(notifier.start_block("text", "t2", now=2))
+        self.assertFalse(notifier.end_block("text", "t2", text="late", now=2))
+        self.assertFalse(notifier.end_block("text", None, text="late", now=2))
+        self.assertFalse(notifier.tool_event("📖 read a.py", call_id="c1", now=2))
+        self.assertFalse(notifier.tick(now=100))
+        self.assertEqual(len(transport.texts), count)
+
+    def test_tick_updates_elapsed_in_all_modes(self) -> None:
+        for mode in ("full", "compact", "slim", "off"):
+            notifier = JobNotifier(
+                mode=mode, transport=RecordingTransport(), title="Elapsed", clock=lambda: 0.0,
+            )
+            notifier.phase("queued", now=0)
+            notifier.tick(now=12)
+            self.assertAlmostEqual(notifier.state.elapsed_seconds, 12.0)
+            notifier.tick(now=25)
+            self.assertAlmostEqual(notifier.state.elapsed_seconds, 25.0)
+
+    def test_transport_errors_warn_safely_without_secrets(self) -> None:
+        warnings: list[str] = []
+
+        class BrokenTransport:
+            def __init__(self) -> None:
+                self.sends = 0
+                self.edits = 0
+
+            def send_message(self, text: str, *, disable_notification: bool = False, parse_mode=None) -> int | None:
+                self.sends += 1
+                if self.sends == 1:
+                    return 100
+                raise RuntimeError("network failed token=SECRET_TOKEN_VALUE")
+
+            def edit_message(self, message_id: int, text: str, *, parse_mode=None) -> bool:
+                self.edits += 1
+                raise RuntimeError("edit failed token=SECRET_TOKEN_VALUE")
+
+        transport = BrokenTransport()
+        notifier = JobNotifier(
+            mode="full",
+            transport=transport,
+            title="Broken task",
+            clock=lambda: 0.0,
+            secrets=("SECRET_TOKEN_VALUE",),
+            warn=warnings.append,
+        )
+        notifier.start_block("text", "t1", now=0)
+        self.assertTrue(notifier.update_block("text", "t1", delta="hello", now=0))
+        self.assertFalse(notifier.update_block("text", "t1", delta=" world", now=2))
+        self.assertFalse(notifier.finish("failed", error="boom token=SECRET_TOKEN_VALUE", now=5))
+        self.assertGreaterEqual(transport.sends, 2)
+        self.assertGreaterEqual(transport.edits, 1)
+        joined = "\n".join(warnings)
+        self.assertIn("telegram send failed", joined)
+        self.assertIn("telegram edit failed", joined)
+        for warning in warnings:
+            self.assertNotIn("SECRET_TOKEN_VALUE", warning)
+
+    def test_messages_never_exceed_limit_including_long_reasoning_and_text(self) -> None:
         transport = RecordingTransport()
         notifier = JobNotifier(
-            mode="messages",
+            mode="full",
+            transport=transport,
+            title="Long",
+            clock=lambda: 0.0,
+        )
+        notifier.start_block("reasoning", "r1", now=0)
+        notifier.update_block("reasoning", "r1", delta="HEAD " + ("r" * 9000) + " TAIL", now=0)
+        notifier.end_block("reasoning", "r1", now=1)
+        notifier.start_block("text", "t1", now=2)
+        notifier.update_block("text", "t1", delta="t" * 9000, now=2)
+        notifier.end_block("text", "t1", now=3)
+        for index in range(400):
+            notifier.tool_event(f"📖 read file{index}.py", call_id=f"c{index}", now=4 + index)
+        notifier.finish("failed", error="e" * 9000, log_lines=["l" * 900], now=500)
+        self.assertTrue(transport.texts)
+        for text in transport.texts:
+            self.assertLessEqual(len(text), 4096, text[:60])
+        reasoning_texts = [
+            item["text"] for item in transport.sent if item.get("parse_mode") == "HTML"
+        ]
+        self.assertTrue(reasoning_texts)
+        self.assertTrue(reasoning_texts[0].startswith("<blockquote expandable>"))
+        self.assertTrue(reasoning_texts[0].endswith("</blockquote>"))
+        self.assertEqual(sum(1 for item in transport.sent if not item["disable_notification"]), 1)
+
+    def test_small_max_length_truncates_safely(self) -> None:
+        transport = RecordingTransport()
+        notifier = JobNotifier(
+            mode="full",
             transport=transport,
             title="Long",
             clock=lambda: 0.0,
             max_length=120,
         )
-        notifier.phase("queued", now=0)
-        notifier.finish("failed", error="e" * 400, log_lines=["l" * 400], now=1)
-        self.assertTrue(all(len(text) <= 120 for text in transport.sent))
-        self.assertTrue(transport.sent[-1].endswith("…"))
+        notifier.start_block("reasoning", "r1", now=0)
+        notifier.update_block("reasoning", "r1", delta="r" * 400, now=0)
+        notifier.end_block("reasoning", "r1", now=1)
+        notifier.start_block("text", "t1", now=2)
+        notifier.update_block("text", "t1", delta="t" * 400, now=2)
+        notifier.finish("failed", error="e" * 400, log_lines=["l" * 400], now=3)
+        self.assertTrue(all(len(text) <= 120 for text in transport.texts))
+
+    def test_serialized_operation_queue_is_fifo_and_non_overlapping(self) -> None:
+        queue = SerializedOperationQueue()
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        results: list[int] = []
+
+        def make_op(index: int):
+            def operation() -> int:
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.001)
+                with lock:
+                    results.append(index)
+                    active -= 1
+                return index
+            return operation
+
+        threads = [
+            threading.Thread(target=lambda i=i: queue.run(make_op(i)))
+            for i in range(12)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(max_active, 1)
+        self.assertEqual(sorted(results), list(range(12)))
 
 
 class ConfigAndCliTests(unittest.TestCase):
-    def make_config(self, root: Path, telegram: dict | None = None) -> None:
+    def make_config(self, root: Path, telegram: dict | None = None, opencode: dict | None = None) -> None:
         cfg = {
             "version": 1,
             "project": {"name": "Demo", "slug": "demo"},
@@ -877,6 +1165,8 @@ class ConfigAndCliTests(unittest.TestCase):
         }
         if telegram is not None:
             cfg["telegram"] = telegram
+        if opencode is not None:
+            cfg["opencode"] = opencode
         (root / "autopilot.config.json").write_text(json.dumps(cfg), encoding="utf-8")
 
     def test_config_defaults_and_telegram_validation(self) -> None:
@@ -884,11 +1174,13 @@ class ConfigAndCliTests(unittest.TestCase):
             root = Path(tmp)
             self.make_config(root)
             cfg = load_config(root)
-            self.assertEqual(cfg["telegram"]["notifications"], "messages")
+            self.assertEqual(cfg["telegram"]["notifications"], "full")
             self.assertEqual(cfg["telegram"]["heartbeat_seconds"], 45)
             self.assertNotIn("verbose_update_seconds", cfg["telegram"])
             self.assertEqual(cfg["telegram"]["token_file"], "~/.config/opencode/telegram-bot-token")
             self.assertEqual(cfg["telegram"]["chat_id_file"], "~/.config/opencode/telegram-user-id")
+            self.assertEqual(cfg["opencode"]["transport"], "auto")
+            self.assertEqual(cfg["opencode"]["username"], "opencode")
 
             self.make_config(root, {
                 "notifications": "loud",
@@ -903,12 +1195,12 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertIn("telegram.heartbeat_seconds", message)
             self.assertIn("telegram.token_file", message)
             self.assertIn("telegram.chat_id_file", message)
-            self.assertIn("messages, compact, off", message)
+            self.assertIn("full, compact, slim, off", message)
 
     def test_config_rejects_legacy_modes_and_accepts_new_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for legacy in ("quiet", "progress", "verbose"):
+            for legacy in ("messages", "quiet", "progress", "verbose"):
                 self.make_config(root, {"notifications": legacy})
                 with self.assertRaises(ConfigError) as ctx:
                     load_config(root)
@@ -918,7 +1210,21 @@ class ConfigAndCliTests(unittest.TestCase):
                 cfg = load_config(root)
                 self.assertEqual(cfg["telegram"]["notifications"], mode)
 
-    def test_config_accepts_messages_notifications_and_env_export(self) -> None:
+    def test_opencode_config_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_config(root, opencode={"transport": "bogus", "username": "", "url": 123})
+            with self.assertRaises(ConfigError) as ctx:
+                load_config(root)
+            message = str(ctx.exception)
+            self.assertIn("opencode.transport", message)
+            self.assertIn("opencode.username", message)
+            self.assertIn("opencode.url", message)
+            for transport in ("auto", "server", "cli"):
+                self.make_config(root, opencode={"transport": transport, "url": "http://127.0.0.1:49374"})
+                self.assertEqual(load_config(root)["opencode"]["transport"], transport)
+
+    def test_config_accepts_full_notifications_and_env_export(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.make_config(root, {"notifications": "compact"})
@@ -930,11 +1236,24 @@ class ConfigAndCliTests(unittest.TestCase):
             self.make_config(root)
             cfg = load_config(root)
             variables = template_variables(cfg, root)
-            self.assertEqual(variables["TELEGRAM_NOTIFICATIONS"], "messages")
+            self.assertEqual(variables["TELEGRAM_NOTIFICATIONS"], "full")
+
+    def test_runner_notify_env_override_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_config(root, {"notifications": "full"})
+            self.assertEqual(LocalRunner(root).notify_mode, "full")
+            with mock.patch.dict(os.environ, {"AUTOPILOT_NOTIFY": "slim"}, clear=False):
+                self.assertEqual(LocalRunner(root).notify_mode, "slim")
+            with mock.patch.dict(os.environ, {"AUTOPILOT_NOTIFY": "messages"}, clear=False):
+                with self.assertRaises(RunnerError):
+                    LocalRunner(root)
+            with mock.patch.dict(os.environ, {"AUTOPILOT_NOTIFY": ""}, clear=False):
+                self.assertEqual(LocalRunner(root, notify="compact").notify_mode, "compact")
 
     def test_cli_notify_parsing(self) -> None:
         parser = build_parser()
-        for mode in ("messages", "compact", "off"):
+        for mode in ("full", "compact", "slim", "off"):
             args = parser.parse_args(["--repo", ".", "worktree", "--notify", mode, "Do the task"])
             self.assertEqual(args.command, "worktree")
             self.assertEqual(args.notify, mode)
@@ -944,7 +1263,7 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertEqual(dispatch_args.notify, mode)
         default_args = parser.parse_args(["--repo", ".", "worktree", "Do the task"])
         self.assertIsNone(default_args.notify)
-        for legacy in ("quiet", "progress", "verbose"):
+        for legacy in ("messages", "quiet", "progress", "verbose"):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     parser.parse_args(["--repo", ".", "worktree", "--notify", legacy, "Do the task"])
@@ -999,6 +1318,7 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
             "FAKE_GH_LOG": str(self.gh_log),
             "FAKE_OPENCODE_LOG": str(self.opencode_log),
             "HOME": str(self.home),
+            "AUTOPILOT_OPENCODE_TRANSPORT": "cli",
             "AUTOPILOT_TELEGRAM_BOT_TOKEN": "",
             "AUTOPILOT_TELEGRAM_CHAT_ID": "",
             "TELEGRAM_BOT_TOKEN": "",
@@ -1006,25 +1326,25 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
             **extra,
         }
 
-    def test_default_messages_mode_is_chat_style_live_feed(self) -> None:
+    def test_default_full_mode_streams_silently_and_notifies_final(self) -> None:
         transport = RecordingTransport()
         runner = self.make_runner(telegram_transport=transport)
-        self.assertEqual(runner.notify_mode, "messages")
+        self.assertEqual(runner.notify_mode, "full")
         with mock.patch.dict(os.environ, self.env(), clear=False):
             outcome = runner.worktree("Implement widget tests")
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(outcome.url, "https://example.test/pull/99")
-        self.assertEqual(transport.edits, [])
-        self.assertGreaterEqual(len(transport.sent), 8)
-        all_text = "\n".join(transport.sent)
-        self.assertIn("Implement widget tests", transport.sent[0])
-        self.assertIn("Queued", transport.sent[0])
+        all_text = transport.join_all
         self.assertIn("Inspecting widget files", all_text)
         self.assertIn("📖 read path/widget.py", all_text)
         self.assertIn("🖥 shell: pytest -k token=[redacted]", all_text)
         self.assertIn("✏️ edit path/widget.py (+2 -1)", all_text)
-        self.assertIn("Draft PR opened", transport.sent[-1])
-        self.assertIn("https://example.test/pull/99", transport.sent[-1])
+        final = transport.sent[-1]
+        self.assertIn("Draft PR opened", final["text"])
+        self.assertIn("https://example.test/pull/99", final["text"])
+        self.assertFalse(final["disable_notification"])
+        self.assertTrue(all(item["disable_notification"] for item in transport.sent[:-1]))
+        self.assertEqual(sum(1 for item in transport.sent if not item["disable_notification"]), 1)
         for secret in (
             "SECRET_REASONING_CHAIN_OF_THOUGHT",
             "SECRET_CMD_TOKEN",
@@ -1037,81 +1357,43 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
         self.assertEqual(outcome.branch is not None, True)
         self.assertFalse(Path(outcome.worktree).exists())
 
-    def test_explicit_messages_mode_sends_only_new_messages(self) -> None:
-        transport = RecordingTransport()
-        runner = self.make_runner(telegram_transport=transport)
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.worktree("Implement widget tests", notify="messages")
-        self.assertEqual(outcome.status, "changed")
-        self.assertEqual(transport.edits, [])
-        self.assertGreaterEqual(len(transport.sent), 8)
-        all_text = "\n".join(transport.sent)
-        self.assertIn("Inspecting widget files", all_text)
-        self.assertIn("Draft PR opened", transport.sent[-1])
-        self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", all_text)
-        self.assertNotIn("SECRET_CMD_TOKEN", all_text)
-
-    def test_compact_mode_edits_card_and_sends_separate_final(self) -> None:
+    def test_compact_mode_sends_text_blocks_and_final_only(self) -> None:
         transport = RecordingTransport()
         runner = self.make_runner(telegram_transport=transport)
         with mock.patch.dict(os.environ, self.env(), clear=False):
             outcome = runner.worktree("Implement widget tests", notify="compact")
         self.assertEqual(outcome.status, "changed")
-        self.assertEqual(len(transport.sent), 2)
-        self.assertGreaterEqual(len(transport.edits), 4)
-        card_id = 101
-        self.assertTrue(all(mid == card_id for mid, _text in transport.edits))
-        all_edits = "\n".join(text for _mid, text in transport.edits)
-        self.assertIn("Implement widget tests", transport.sent[0])
-        self.assertIn("Agent working", all_edits)
-        self.assertIn("✏️ edit path/widget.py (+2 -1)", all_edits)
-        self.assertIn("💬 Inspecting widget files", all_edits)
-        self.assertIn("Draft PR opened", transport.sent[-1])
-        self.assertIn("https://example.test/pull/99", transport.sent[-1])
-        all_text = "\n".join(transport.texts)
-        self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", all_text)
-        self.assertNotIn("SECRET_DIFF_LINE", all_text)
-        self.assertNotIn("SECRET_CMD_TOKEN", all_text)
+        final = transport.sent[-1]
+        self.assertFalse(final["disable_notification"])
+        self.assertIn("Draft PR opened", final["text"])
+        self.assertIn("https://example.test/pull/99", final["text"])
+        self.assertTrue(all(item["disable_notification"] for item in transport.sent[:-1]))
+        all_text = transport.join_all
+        self.assertIn("Inspecting widget files", all_text)
+        for hidden in (
+            "SECRET_REASONING_CHAIN_OF_THOUGHT",
+            "📖 read path/widget.py",
+            "🖥 shell: pytest",
+            "✏️ edit path/widget.py",
+            "SECRET_CMD_TOKEN",
+        ):
+            self.assertNotIn(hidden, all_text)
 
-    def test_dispatch_messages_reaches_notifier_and_detached_persists_notify(self) -> None:
+    def test_slim_mode_sends_only_final_message(self) -> None:
         transport = RecordingTransport()
         runner = self.make_runner(telegram_transport=transport)
         with mock.patch.dict(os.environ, self.env(), clear=False):
-            outcome = runner.dispatch("Implement widget tests", notify="messages")
+            outcome = runner.worktree("Implement widget tests", notify="slim")
         self.assertEqual(outcome.status, "changed")
+        self.assertEqual(len(transport.sent), 1)
         self.assertEqual(transport.edits, [])
-        self.assertGreaterEqual(len(transport.sent), 8)
-        self.assertIn("Draft PR opened", transport.sent[-1])
-
-        with mock.patch.dict(os.environ, self.env(), clear=False):
-            detached = runner.dispatch("Implement detached widget tests", detach=True, notify="compact")
-            self.assertEqual(detached.status, "detached")
-            job_id = detached.job_id
-            deadline = time.time() + 30
-            data = runner.job_status(job_id)
-            while data.get("status") in ("queued", "running") and time.time() < deadline:
-                time.sleep(0.1)
-                data = runner.job_status(job_id)
-        self.assertEqual(data.get("status"), "changed")
-        self.assertEqual(data.get("notify"), "compact")
-        self.assertEqual(data.get("last_action"), "tool: edit widget.py")
-
-    def test_failure_message_includes_concise_error_and_sanitized_log_tail(self) -> None:
-        transport = RecordingTransport()
-        runner = self.make_runner(telegram_transport=transport)
-        with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="fail"), clear=False):
-            outcome = runner.worktree("Failing task")
-        self.assertEqual(outcome.status, "failed")
-        self.assertEqual(transport.edits, [])
-        final_text = transport.sent[-1]
-        self.assertIn("Failed", final_text)
-        self.assertIn("failed with exit code 3", final_text)
-        self.assertIn("Log tail:", final_text)
-        self.assertIn("simulated agent failure", final_text)
-        all_text = "\n".join(transport.texts)
-        self.assertNotIn("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", all_text)
-        self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", all_text)
-        self.assertNotIn("SECRET_CMD_TOKEN", all_text)
+        final = transport.sent[0]
+        self.assertFalse(final["disable_notification"])
+        self.assertIn("Draft PR opened", final["text"])
+        self.assertIn("https://example.test/pull/99", final["text"])
+        self.assertIn("Inspecting widget files", final["text"])
+        self.assertNotIn("📖 read path/widget.py", final["text"])
+        self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", final["text"])
 
     def test_off_mode_sends_nothing(self) -> None:
         transport = RecordingTransport()
@@ -1120,6 +1402,24 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
             outcome = runner.worktree("Implement widget tests", notify="off")
         self.assertEqual(outcome.status, "changed")
         self.assertEqual(transport.texts, [])
+
+    def test_failure_message_includes_concise_error_and_sanitized_log_tail(self) -> None:
+        transport = RecordingTransport()
+        runner = self.make_runner(telegram_transport=transport)
+        with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="fail"), clear=False):
+            outcome = runner.worktree("Failing task")
+        self.assertEqual(outcome.status, "failed")
+        final = transport.sent[-1]
+        self.assertFalse(final["disable_notification"])
+        self.assertEqual(sum(1 for item in transport.sent if not item["disable_notification"]), 1)
+        self.assertIn("Failed", final["text"])
+        self.assertIn("failed with exit code 3", final["text"])
+        self.assertIn("Log tail:", final["text"])
+        self.assertIn("simulated agent failure", final["text"])
+        all_text = transport.join_all
+        self.assertNotIn("123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", all_text)
+        self.assertNotIn("SECRET_REASONING_CHAIN_OF_THOUGHT", all_text)
+        self.assertNotIn("SECRET_CMD_TOKEN", all_text)
 
     def test_missing_credentials_skip_notifications_without_network(self) -> None:
         runner = self.make_runner()
@@ -1131,20 +1431,21 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
         self.assertEqual(outcome.status, "changed")
         self.assertIn("telegram notifications skipped", stdout.getvalue())
 
-    def test_idle_heartbeat_while_agent_runs(self) -> None:
+    def test_compact_idle_heartbeat_is_silent_while_agent_runs(self) -> None:
         transport = RecordingTransport()
         runner = self.make_runner(telegram_transport=transport)
         runner.heartbeat_seconds = 0.05
         with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="slow"), clear=False):
-            outcome = runner.worktree("Slow task")
+            outcome = runner.worktree("Slow task", notify="compact")
         self.assertEqual(outcome.status, "changed")
         self.assertTrue(
-            any("⏳ still working…" in text for text in transport.sent),
+            any("⏳ still working…" in item["text"] for item in transport.sent),
             transport.sent,
         )
-        self.assertEqual(transport.edits, [])
+        self.assertTrue(all(item["disable_notification"] for item in transport.sent[:-1]))
+        self.assertFalse(transport.sent[-1]["disable_notification"])
 
-    def test_detached_job_persists_notify_and_phase_events(self) -> None:
+    def test_detached_job_persists_notify_phase_events_session_and_report(self) -> None:
         runner = self.make_runner()
         with mock.patch.dict(os.environ, self.env(), clear=False):
             outcome = runner.worktree("Implement widget tests", detach=True, notify="compact")
@@ -1159,8 +1460,21 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
         self.assertEqual(data.get("url"), "https://example.test/pull/99")
         self.assertEqual(data.get("notify"), "compact")
         self.assertEqual(data.get("phase"), "pr_opened")
+        self.assertEqual(data.get("session_id"), "s")
         self.assertIsInstance(data.get("elapsed_seconds"), (int, float))
         self.assertGreaterEqual(data.get("elapsed_seconds", -1), 0)
+        report_path = Path(data["report"])
+        self.assertTrue(report_path.is_file())
+        self.assertEqual(report_path.parent, runner.job_dir)
+        report = report_path.read_text(encoding="utf-8")
+        self.assertIn(f"# Autopilot job {job_id}", report)
+        self.assertIn("**Session:** s", report)
+        self.assertIn("📖 read path/widget.py", report)
+        self.assertIn("## Phase timeline", report)
+        self.assertIn("agent_running", report)
+        self.assertIn("https://example.test/pull/99", report)
+        self.assertIn("tests/test_widget_extra.py", report)
+        self.assertIn("pytest -k token=[redacted]", report)
         events_file = Path(data["events_file"])
         self.assertTrue(events_file.is_file())
         events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines()]
@@ -1186,8 +1500,10 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
         self.assertIn("notify: compact", job_output)
         self.assertIn("elapsed:", job_output)
         self.assertIn("last action: tool: edit widget.py", job_output)
+        self.assertIn("session: s", job_output)
+        self.assertIn(f"report: {report_path}", job_output)
 
-    def test_detached_failed_job_records_failed_phase(self) -> None:
+    def test_detached_failed_job_records_failed_phase_report(self) -> None:
         runner = self.make_runner()
         with mock.patch.dict(os.environ, self.env(FAKE_OPENCODE_MODE="fail"), clear=False):
             outcome = runner.worktree("Failing detached task", detach=True, notify="off")
@@ -1202,6 +1518,7 @@ class RunnerNotificationIntegrationTests(unittest.TestCase):
         self.assertEqual(data.get("phase"), "failed")
         self.assertEqual(data.get("notify"), "off")
         self.assertIn("failed with exit code 3", data.get("message", ""))
+        self.assertTrue(Path(data["report"]).is_file())
         events = [
             json.loads(line)
             for line in Path(data["events_file"]).read_text(encoding="utf-8").splitlines()

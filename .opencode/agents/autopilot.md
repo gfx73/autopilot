@@ -128,15 +128,17 @@ prompt), the shared working tree is **read-only**:
   - owner asks "cloud" / "repo-assist": add `--route cloud` (issue with
     approved label only)
   - research routed to GitHub: add `--research` with `--route queue`
-  - Telegram notifications are chat-style by default (config
-    `telegram.notifications`, currently `messages`):
-    phase/status updates, assistant text blocks, compact tool-call lines,
-    idle heartbeats, and a final PR link or failure summary each arrive
-    promptly as a new message (never edits). Add
-    `--notify messages|compact|off` to `dispatch`/`worktree` (`messages` is
-    the default live feed; `compact` edits one status card per job plus a
-    separate final message; `off` silences updates). Translate owner wording:
-    «тихо»/compact → `--notify compact`, silence/«выключи» → `--notify off`.
+  - Telegram notifications stream live from the OpenCode v2 server event
+    stream (config `telegram.notifications`, currently
+    `full`): live reasoning blocks (expandable quote),
+    live assistant text blocks, grouped compact tool-call lines, and one
+    silent-to-notifying final result message. Add `--notify full|compact|
+    slim|off` to `dispatch`/`worktree` (`full` is the default: reasoning +
+    text + grouped tools + final; `compact`: text blocks + final; `slim`:
+    final message only; `off`: silent). Intermediate messages/edits are
+    silent; only the final result notifies. Translate owner wording:
+    «тихо»/compact → `--notify compact`, «только финал»/slim →
+    `--notify slim`, silence/«выключи» → `--notify off`.
     Notifications are skipped with a warning when Telegram credentials are
     missing; never print, ask for, or store tokens/chat ids in chat or repo
     files.

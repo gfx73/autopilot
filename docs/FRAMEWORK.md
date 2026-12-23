@@ -136,10 +136,17 @@ defaults live in `src/autopilot_lane/config.py`.
   "telegram": {
     "projects_root": "~/opencode", "locale": "ru", "task_limit": 10,
     "scheduled_timeout_minutes": 180,
-    "notifications": "messages",       // messages | compact | off
-    "heartbeat_seconds": 45,           // idle heartbeat for messages/compact
+    "notifications": "full",           // full | compact | slim | off
+    "heartbeat_seconds": 45,           // silent heartbeat for compact
     "token_file": "~/.config/opencode/telegram-bot-token",     // path override
     "chat_id_file": "~/.config/opencode/telegram-user-id"      // path override
+  },
+  "opencode": {
+    "transport": "auto",               // auto (server then CLI fallback) | server | cli
+    "url": "http://127.0.0.1:49374",   // optional override; else service registry/env
+    "username": "opencode",
+    "password_file": "",               // optional private password file
+    "service_file": ""                 // optional override for service.json path
   },
   "docs": {
     "read": ["AGENTS.md", "docs/VISION.md", "docs/ROADMAP.md",
@@ -332,24 +339,43 @@ fresh-process sync automatically.
   interactive sessions cannot block it with uncommitted changes. Detached jobs
   store status/progress/log files under `dispatch.job_root` (`<id>.json`,
   optional `<id>.events.jsonl`) and are queried with `job`.
-- `worktree`/`dispatch` accept `--notify messages|compact|off` (default
-  `telegram.notifications`, default `messages`). Local jobs parse safe live
-  events from `opencode run --format json` as they arrive: assistant `text`
-  blocks (sanitized/redacted, capped) and compact `tool_use` lines (e.g.
-  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`) derived from safe input
-  fields and patch/content line counts only; reasoning/chain-of-thought, file
-  contents, patches/diffs, tool outputs, raw inputs and provider metadata are
-  never sent. Jobs record phases, elapsed time, and a compact safe
-  `last_action` in job state, and finish with the PR URL or a concise error
-  summary + sanitized log lines. `messages` sends phases, each assistant text
-  block, each compact tool line, idle heartbeats and the final result promptly
-  as separate new Telegram messages (never edits); `compact` edits one status
-  card per job (latest activity/elapsed) plus a separate final message; `off`
-  sends nothing. Credentials come from
-  `AUTOPILOT_TELEGRAM_BOT_TOKEN`/`AUTOPILOT_TELEGRAM_CHAT_ID` (or
-  `TELEGRAM_BOT_TOKEN`/`TELEGRAM_ALLOWED_USER_ID`) or the private files under
-  `~/.config/opencode/` (paths overridable via `telegram.token_file` /
-  `telegram.chat_id_file`); missing credentials or network errors only warn.
+- `worktree`/`dispatch` accept `--notify full|compact|slim|off` (default
+  `telegram.notifications`, default `full`). The default agent execution path
+  uses the local OpenCode v2 server API + SSE event stream
+  (`src/autopilot_lane/opencode_server.py`: stdlib HTTP/SSE client, service
+  registry discovery `$XDG_STATE_HOME/opencode/service.json` / `~/.local/state/
+  opencode/service.json` / legacy `~/.config/opencode/service.json` with
+  config/env overrides, session creation in the worktree directory with
+  agent/model, prompt submission, clean interrupt on timeout/abort,
+  `permission.asked` auto-reply `once` for headless `--auto` equivalence, and
+  raw event logging to the local run log). `V2EventTranslator` converts raw
+  events (and v1-style part snapshots) into safe internal events: assistant
+  text deltas/snapshots/end, reasoning deltas/snapshots/end, compact tool
+  calls from inputs/metadata only, steps, errors, idle. Synthetic text parts
+  are ignored and delta/snapshot repeats deduplicated. If the server route is
+  unavailable in `auto` transport mode, the runner falls back to
+  `opencode run --format json` (no reasoning deltas there).
+- `JobNotifier` streams modes as feature presets: `full` (reasoning HTML
+  `<blockquote expandable>` blocks + assistant text blocks + grouped compact
+  tool-call message + final), `compact` (text blocks + final, optional silent
+  heartbeat), `slim` (final message only with the agent's final answer/summary
+  and PR/status/error), `off` (silent). One active reasoning/text block is
+  streamed at a time (send on start, progressive throttled edits 1s/2s/5s/10s,
+  final flush on end); consecutive tool calls group into one editable message.
+  All intermediate sends/edits use `disable_notification: true`; only the
+  single final result message notifies. A per-job serialized operation queue
+  orders sends/edits; messages are sanitized/redacted/truncated under
+  Telegram's 4096 limit; tool lines are compact (e.g.
+  `✏️ edit src/foo.py (+12 -3)`, `🖥 shell: <cmd>`) with no contents, outputs,
+  patches, raw inputs or provider metadata. Jobs record phases, elapsed time,
+  a safe compact `last_action`, `session_id`, and a concise local report
+  `.autopilot/jobs/<id>.md` (phase timeline, tools/commands, tests observed,
+  changed files, branch/worktree, PR URL, session id, log paths). Telegram
+  credentials come from `AUTOPILOT_TELEGRAM_BOT_TOKEN`/
+  `AUTOPILOT_TELEGRAM_CHAT_ID` (or `TELEGRAM_BOT_TOKEN`/
+  `TELEGRAM_ALLOWED_USER_ID`) or private files under `~/.config/opencode/`
+  (paths overridable via `telegram.token_file`/`telegram.chat_id_file`);
+  missing credentials or network errors only warn.
 - `scripts/autopilot-local` at the project root resolves the vendored
   `autopilot/src` (or `src/` in the framework repo) and forwards all arguments.
 
@@ -388,15 +414,21 @@ In `gfx73/autopilot`:
   isolated worktree success/no-op/blocked/failure/timeout/dirty checkout,
   detach jobs, dispatch routes and auto-created issues).
 - `test_notifications.py` — offline tests for notification mode/config/CLI
-  parsing (default `messages`, legacy modes rejected), sanitization/truncation,
-  safe OpenCode JSON event parsing (assistant `text` events, ignored reasoning,
-  compact read/edit/shell/write/grep/task/unknown tool formatting with line
-  counts and no contents/outputs), fake Telegram send/edit transport with
-  retry/error handling, credential resolution and missing-credential fallback,
-  `messages` chat-style new-message delivery (phases, text blocks, tool lines,
-  finish, no edits, immediate delivery, idle heartbeat, no duplicates),
-  `compact` one-card editing plus separate final message, `off` silence, final
-  PR URL/failure summaries, and detached job phase/events/last_action state.
+  parsing (default `full`, legacy modes rejected), sanitization/truncation,
+  safe OpenCode CLI JSON event parsing (fallback), fake Telegram transport
+  with silent flags/retry/error handling, credential resolution and
+  missing-credential fallback, streaming notifier (block send + progressive
+  throttled edits + final flush, grouped tool message, one active block,
+  expandable reasoning HTML escaping/windowing, no message >4096, silent
+  interim ops vs notifying final, no double final), mode presets
+  (`full`/`compact`/`slim`/`off`), final PR URL/failure summaries, and
+  detached job phase/events/last_action/session/report state.
+- `test_opencode_server.py` — offline tests for server discovery/config
+  overrides and secret-safe repr, SSE parsing, HTTP client request shapes with
+  a fake urlopen, v2 event translation (text/reasoning deltas, synthetic text
+  ignored, tool compaction without content/output/patch leaks, delta vs
+  snapshot dedupe, ordering/completion, permission events, session filtering),
+  and `run_server_agent` completion/permission/timeout/abort behavior.
 - `test_telegram_setup.py` — secret handling and `.env` generation (no secrets
   echoed, mode 600, validation errors).
 - `test_text.py` — `slugify`/`word_count`.

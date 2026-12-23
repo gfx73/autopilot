@@ -99,6 +99,34 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
 - **Decision:** adopt static headers for all generated files; compile the
   upstream pin only in `autopilot.lock.json`.
 
+### H-005 — OpenCode v2 server SSE is the right live-progress source for local jobs
+- **Status:** validated
+- **Why it matters:** the interactive Telegram bot shows live reasoning and
+  streaming assistant text; `opencode run --format json` does not emit
+  reasoning deltas and only emits completed `text` at step end, so CLI
+  parsing cannot reproduce the bot chat experience.
+- **Hypothesis:** a small stdlib client for the local OpenCode v2 HTTP/SSE
+  API (service-registry discovery, `POST /api/session` in the worktree dir,
+  `POST /api/session/{id}/prompt`, `GET /api/event` SSE, `permission.asked`
+  auto-reply `once`) yields live `session.reasoning.delta` /
+  `session.text.delta` / `session.tool.*` / `session.execution.*` events and
+  can replace CLI parsing as the default progress source while keeping a CLI
+  fallback for environments without the server.
+- **Method:** inspected the installed bot's protocol reference and local
+  server OpenAPI schema; implemented `src/autopilot_lane/opencode_server.py`
+  with offline fake-server/fake-event tests; ran a live tiny synthetic probe
+  (temp directory, `build` agent, prompt `Think briefly, then reply with the
+  single word PONG. Do not use any tools.`) against OpenCode v2.2.5.
+- **Result:** validated (2026-12-23): the live SSE stream delivered
+  `server.connected`, `session.reasoning.started/delta/ended`,
+  `session.text.started/delta/ended`, `session.step.*`,
+  `session.execution.succeeded`; parser produced safe `reasoning_*`, `text_*`,
+  `idle` events and `final_text = "PONG"` with exit 0. Unit/integration tests
+  cover discovery, auth, session/prompt/interrupt/permission calls, event
+  translation/dedupe/redaction, timeout abort and runner job/report state.
+- **Decision:** adopt v2 server event streaming as the default live-progress
+  source; keep the documented CLI fallback (`opencode.transport=auto`).
+
 ## Active hypotheses
 
 (none beyond the above)

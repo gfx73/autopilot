@@ -1,42 +1,49 @@
-"""Telegram chat-style notifications and safe live event formatting (stdlib only).
+"""Telegram live-streaming notifications and safe event formatting (stdlib only).
 
-The local runner calls :class:`JobNotifier` to keep Telegram in sync with a
-dispatched job. Three modes exist:
+The local runner feeds live OpenCode v2 server events into :class:`JobNotifier`.
+Notification behaviour is a preset of feature flags selected by mode:
 
-* ``messages`` (default) — a chat-style live feed: phase/status updates,
-  assistant ``text`` blocks, compact tool-call lines, idle heartbeats and the
-  final result each arrive promptly as a new Telegram message (never edits).
-* ``compact`` — one edited status card per job (latest safe activity and
-  elapsed time) plus a separate final result message.
+* ``full`` (default) — live reasoning blocks (expandable HTML quote), live
+  assistant text blocks, grouped compact tool-call blocks, and the final
+  result.
+* ``compact`` — live assistant text blocks only (no reasoning, no tool
+  blocks); an optional silent ``still working`` heartbeat after a long silence
+  plus the final result.
+* ``slim`` — only the single final result message (with the agent's final
+  answer/summary, PR/status link or error).
 * ``off`` — no Telegram messages at all (silent/kill switch).
 
-Messages are sanitized and truncated before they are sent; tokens and chat IDs
-are resolved from the environment or private local files and are never printed
-or stored in job state.
+One active reasoning or text block is streamed at a time: the block message is
+sent when it starts (silent), edited in place on a progressive throttle (1s
+base, 2s after 1 minute, 5s after 5 minutes, 10s after 15 minutes), and its
+final content is flushed when the block ends. Consecutive tool calls are
+grouped into one editable message with one compact line per call. Every
+intermediate send and every edit is silent (``disable_notification: true``);
+only the single final result message per job notifies normally.
 
-OpenCode's ``run --format json`` stream is parsed by
-:class:`AgentOutputParser` into safe live events. Assistant ``text`` blocks are
-forwarded (sanitized, capped) as chat commentary; ``reasoning`` /
-chain-of-thought events are always ignored. ``tool_use`` events become compact
-human-readable lines (e.g. ``✏️ edit src/foo.py (+12 -3)``) derived from safe
-input fields and patch/content line counts only. File contents, patches/diffs,
-tool outputs, raw JSON inputs, provider metadata and prompts are never sent.
+Messages are sanitized (control characters removed, tokens/secrets redacted)
+and capped safely below Telegram's 4096-character limit; reasoning is rendered
+as ``<blockquote expandable>…</blockquote>`` with HTML escaping and bounded
+windowing. Tokens and chat IDs are never printed or stored in job state.
 """
 
 from __future__ import annotations
 
+import html as _html
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-NOTIFY_MODES = ("messages", "compact", "off")
-DEFAULT_NOTIFY_MODE = "messages"
+NOTIFY_MODES = ("full", "compact", "slim", "off")
+DEFAULT_NOTIFY_MODE = "full"
 DEFAULT_HEARTBEAT_SECONDS = 45.0
 DEFAULT_TOKEN_FILE = "~/.config/opencode/telegram-bot-token"
 DEFAULT_CHAT_ID_FILE = "~/.config/opencode/telegram-user-id"
@@ -45,6 +52,14 @@ TEXT_EVENT_MAX_LENGTH = TELEGRAM_MAX_TEXT - 200
 TOOL_FIELD_MAX = 128
 TOOL_LINE_MAX = 160
 MAX_LOG_LINES = 3
+
+# Progressive edit throttle: (elapsed_seconds_threshold, min_interval_seconds).
+THROTTLE_SCHEDULE: tuple[tuple[float, float], ...] = (
+    (60.0, 1.0),
+    (300.0, 2.0),
+    (900.0, 5.0),
+    (float("inf"), 10.0),
+)
 
 PHASE_LABELS: dict[str, str] = {
     "queued": "Queued",
@@ -80,7 +95,7 @@ class NotifyConfigError(ValueError):
 
 
 def normalize_notify_mode(value: Any, default: str = DEFAULT_NOTIFY_MODE) -> str:
-    """Return a validated notification mode (messages/compact/off)."""
+    """Return a validated notification mode (full/compact/slim/off)."""
 
     if value is None or (isinstance(value, str) and not value.strip()):
         return default
@@ -94,6 +109,23 @@ def normalize_notify_mode(value: Any, default: str = DEFAULT_NOTIFY_MODE) -> str
             f"unknown notify mode {value!r}; use one of {', '.join(NOTIFY_MODES)}"
         )
     return mode
+
+
+def edit_throttle_seconds(elapsed_seconds: Any) -> float:
+    """Progressive edit throttle like the interactive Telegram bot.
+
+    1s base interval, 2s after 1 minute, 5s after 5 minutes, 10s after 15
+    minutes of job elapsed time.
+    """
+
+    try:
+        elapsed = max(0.0, float(elapsed_seconds or 0.0))
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    for threshold, interval in THROTTLE_SCHEDULE:
+        if elapsed < threshold:
+            return interval
+    return THROTTLE_SCHEDULE[-1][1]
 
 
 # -- sanitization / formatting ----------------------------------------------
@@ -191,9 +223,88 @@ def phase_emoji(phase: Any) -> str:
     return PHASE_EMOJI.get(str(phase or ""), "•")
 
 
+def format_reasoning_html(
+    text: Any,
+    *,
+    max_length: int = TELEGRAM_MAX_TEXT,
+    secrets: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Render a reasoning block as a bounded expandable HTML quote.
+
+    The content is sanitized/redacted first, then HTML-escaped, then bounded
+    to fit Telegram's message limit. When the reasoning is longer than the
+    available budget, a tail window (with a leading ellipsis) is kept so live
+    streaming shows the latest thinking without ever exceeding the limit.
+    """
+
+    cleaned = sanitize_text(text, max_length=None, secrets=secrets)
+    if not cleaned:
+        return ""
+    prefix = "<blockquote expandable>"
+    suffix = "</blockquote>"
+    limit = max(int(max_length), len(prefix) + len(suffix) + 2)
+    budget = limit - len(prefix) - len(suffix)
+    escaped_full = _html.escape(cleaned, quote=False)
+    if len(escaped_full) <= budget:
+        return f"{prefix}{escaped_full}{suffix}"
+    ellipsis = "…"
+
+    def render_suffix(length: int) -> str:
+        if length >= len(cleaned):
+            return _html.escape(cleaned, quote=False)
+        if length <= 0:
+            return ellipsis
+        return ellipsis + _html.escape(cleaned[-length:], quote=False)
+
+    low, high = 0, min(len(cleaned), budget)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(render_suffix(mid)) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    escaped = render_suffix(low)
+    if len(escaped) > budget:
+        escaped = ellipsis if len(ellipsis) <= budget else ""
+    return f"{prefix}{escaped}{suffix}"
+
+
+def format_tool_group(
+    lines: list[str] | tuple[str, ...],
+    *,
+    max_length: int = TELEGRAM_MAX_TEXT,
+    secrets: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Join compact tool-call lines into one bounded editable message."""
+
+    cleaned: list[str] = []
+    for raw in lines:
+        line = sanitize_text(raw, max_length=TOOL_LINE_MAX, secrets=secrets)
+        if line:
+            cleaned.append(line)
+    if not cleaned:
+        return ""
+    text = "\n".join(cleaned)
+    if len(text) <= max_length:
+        return text
+    budget = max(0, max_length - 2)  # room for the leading "…\n"
+    kept: list[str] = []
+    total = 0
+    for line in reversed(cleaned):
+        add = len(line) + (1 if kept else 0)
+        if total + add > budget:
+            break
+        kept.append(line)
+        total += add
+    kept.reverse()
+    if not kept:
+        return sanitize_text(cleaned[-1], max_length=max_length, secrets=secrets)
+    return "…\n" + "\n".join(kept)
+
+
 @dataclass
 class ProgressState:
-    """Structured state rendered into status cards/chat messages."""
+    """Structured state rendered into status/final messages."""
 
     title: str
     phase: str = "queued"
@@ -204,6 +315,7 @@ class ProgressState:
     activity: str | None = None
     step: int | None = None
     summary: str | None = None
+    answer: str | None = None
     url: str | None = None
     error: str | None = None
     log_lines: list[str] = field(default_factory=list)
@@ -216,7 +328,7 @@ def format_progress_message(
     max_length: int = TELEGRAM_MAX_TEXT,
     secrets: tuple[str, ...] | list[str] = (),
 ) -> str:
-    """Format the compact editable status card for ``compact`` mode."""
+    """Format a compact status card (kept as a formatter helper)."""
 
     title = sanitize_text(state.title, max_length=80, secrets=secrets) or "Autopilot task"
     lines = [
@@ -244,7 +356,7 @@ def format_phase_message(
     max_length: int = TELEGRAM_MAX_TEXT,
     secrets: tuple[str, ...] | list[str] = (),
 ) -> str:
-    """Format a concise status message for ``messages`` mode."""
+    """Format a concise status message (kept as a formatter helper)."""
 
     emoji = phase_emoji(state.phase)
     label = phase_label(state.phase)
@@ -266,15 +378,27 @@ def format_final_message(
     *,
     max_length: int = TELEGRAM_MAX_TEXT,
     secrets: tuple[str, ...] | list[str] = (),
+    include_answer: bool = False,
 ) -> str:
-    """Format the separate final result message (outcome/PR/error/summary)."""
+    """Format the single final result message (outcome/job/PR/error/summary)."""
 
     lines = [
         f"{phase_emoji(state.phase)} {phase_label(state.phase)}",
         f"⏱ {format_elapsed(state.elapsed_seconds)}",
     ]
-    summary = sanitize_text(state.summary, max_length=400, secrets=secrets) if state.summary else ""
-    error = sanitize_text(state.error, max_length=300, secrets=secrets) if state.error else ""
+    if state.job_id:
+        job = sanitize_text(state.job_id, max_length=100, secrets=secrets)
+        if job:
+            lines.append(f"🆔 {job}")
+    summary = sanitize_text(state.summary, max_length=600, secrets=secrets) if state.summary else ""
+    error = sanitize_text(state.error, max_length=400, secrets=secrets) if state.error else ""
+    answer = (
+        sanitize_text(state.answer, max_length=900, secrets=secrets)
+        if include_answer and state.answer
+        else ""
+    )
+    if answer and answer != summary:
+        lines.append(f"💬 {answer}")
     if summary and summary != error:
         lines.append(f"📝 {summary}")
     if state.url:
@@ -493,36 +617,49 @@ class HttpTelegramTransport:
                 self._warn_safe(f"telegram request failed: {type(exc).__name__}")
                 return None
 
-    def send_message(self, text: str) -> int | None:
-        result = self._call(
-            "sendMessage",
-            {
-                "chat_id": self.chat_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            },
-        )
+    def send_message(
+        self,
+        text: str,
+        *,
+        disable_notification: bool = False,
+        parse_mode: str | None = None,
+    ) -> int | None:
+        payload: dict[str, Any] = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if disable_notification:
+            payload["disable_notification"] = True
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        result = self._call("sendMessage", payload)
         if isinstance(result, dict):
             message_id = result.get("message_id")
             if isinstance(message_id, int) and not isinstance(message_id, bool):
                 return message_id
         return None
 
-    def edit_message(self, message_id: int, text: str) -> bool:
-        result = self._call(
-            "editMessageText",
-            {
-                "chat_id": self.chat_id,
-                "message_id": int(message_id),
-                "text": text,
-                "disable_web_page_preview": True,
-            },
-            not_modified_ok=True,
-        )
+    def edit_message(
+        self,
+        message_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "chat_id": self.chat_id,
+            "message_id": int(message_id),
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        result = self._call("editMessageText", payload, not_modified_ok=True)
         return result is not None
 
 
-# -- OpenCode JSON output parsing ------------------------------------------
+# -- OpenCode JSON output parsing (CLI fallback) ----------------------------
 
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _FILE_TOOL_NAMES = ("read", "write", "edit", "patch", "apply_patch", "multiedit", "view")
@@ -569,6 +706,20 @@ def _diff_counts(metadata: Mapping[str, Any]) -> tuple[int, int] | None:
             diff = value
             break
     if not diff:
+        files = metadata.get("files")
+        if isinstance(files, list):
+            for item in files:
+                if not isinstance(item, dict):
+                    continue
+                additions = item.get("additions")
+                deletions = item.get("deletions")
+                if isinstance(additions, int) and isinstance(deletions, int):
+                    return max(0, additions), max(0, deletions)
+                patch = item.get("patch")
+                if isinstance(patch, str) and patch.strip():
+                    diff = patch
+                    break
+    if not diff:
         return None
     added = 0
     removed = 0
@@ -596,7 +747,7 @@ def _content_line_count(input_data: Mapping[str, Any], metadata: Mapping[str, An
 
 
 def format_tool_info(part: Any) -> str:
-    """Build a compact, chat-style line for a ``tool_use`` part.
+    """Build a compact, chat-style line for a tool part/call.
 
     Only safe, short input fields (short path, truncated command/pattern/
     description) and line counts derived from metadata patches/content are
@@ -709,7 +860,13 @@ def _text_event_action(text: str, max_length: int = 80) -> str:
 
 
 class AgentOutputParser:
-    """Parse OpenCode ``run --format json`` lines into safe live events."""
+    """Parse OpenCode ``run --format json`` lines into safe live events.
+
+    Used only by the documented CLI fallback when the OpenCode v2 server route
+    is unavailable. The CLI stream does not emit reasoning deltas; completed
+    assistant ``text`` blocks and compact ``tool_use`` lines are still
+    forwarded safely.
+    """
 
     def __init__(
         self,
@@ -719,6 +876,7 @@ class AgentOutputParser:
     ) -> None:
         self.step = 0
         self.last_error: str | None = None
+        self.session_id: str | None = None
         self.secrets = tuple(str(secret) for secret in secrets if secret)
         self.max_text_length = max(1, min(int(max_text_length), TELEGRAM_MAX_TEXT))
 
@@ -737,13 +895,20 @@ class AgentOutputParser:
             return None
         if not isinstance(data, dict):
             return None
+        session_id = data.get("sessionID")
+        if isinstance(session_id, str) and session_id and self.session_id is None:
+            self.session_id = session_id
         event_type = str(data.get("type") or "")
         if event_type == "reasoning" or event_type == "step_finish":
-            # Never expose chain-of-thought/reasoning or step-finish internals.
+            # The CLI does not stream reasoning; never expose chain-of-thought.
             return None
         if event_type == "text":
             part = data.get("part")
             raw_text = part.get("text") if isinstance(part, dict) else None
+            if isinstance(raw_text, str) and isinstance(part, dict) and (
+                part.get("synthetic") is True or part.get("ignored") is True
+            ):
+                return None
             if not isinstance(raw_text, str):
                 raw_text = data.get("text") if isinstance(data.get("text"), str) else ""
             cleaned = sanitize_text(
@@ -766,10 +931,17 @@ class AgentOutputParser:
             part = data.get("part")
             line_text = format_tool_info(part)
             action = safe_tool_action(part)
+            call_id = None
+            if isinstance(part, dict):
+                if isinstance(part.get("callID"), str):
+                    call_id = part["callID"]
+                elif isinstance(part.get("id"), str):
+                    call_id = part["id"]
             if not line_text and not action:
                 return None
             return {
                 "kind": "tool",
+                "call_id": call_id,
                 "line": line_text or action or "tool",
                 "action": action or line_text or "tool",
                 "step": self.step,
@@ -788,11 +960,33 @@ class AgentOutputParser:
         return None
 
 
-# -- Telegram notifier ------------------------------------------------------
+# -- serialized Telegram operation queue ------------------------------------
+
+
+class SerializedOperationQueue:
+    """Per-job FIFO operation queue: sends/edits run one at a time, in order."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._next_ticket = 0
+        self._serving = 0
+
+    def run(self, operation: Callable[[], Any]) -> Any:
+        with self._condition:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            while ticket != self._serving:
+                self._condition.wait()
+        try:
+            return operation()
+        finally:
+            with self._condition:
+                self._serving += 1
+                self._condition.notify_all()
 
 
 class JobNotifier:
-    """Send Telegram chat-style updates per configured mode."""
+    """Stream safe live events to Telegram per configured mode."""
 
     def __init__(
         self,
@@ -806,6 +1000,7 @@ class JobNotifier:
         max_length: int = TELEGRAM_MAX_TEXT,
         secrets: tuple[str, ...] | list[str] = (),
         warn: Callable[[str], None] | None = None,
+        throttle: Callable[[float], float] | None = None,
     ) -> None:
         try:
             self.mode = normalize_notify_mode(mode)
@@ -814,23 +1009,43 @@ class JobNotifier:
         self.transport = transport
         self.clock = clock or time.time
         self.heartbeat_seconds = max(0.001, float(heartbeat_seconds))
-        self.max_length = int(max_length)
+        self.max_length = max(64, int(max_length))
         self.secrets = tuple(str(secret) for secret in secrets if secret)
         self._warn = warn or (lambda _message: None)
         self._warned: set[str] = set()
+        self._throttle = throttle or edit_throttle_seconds
+        self._ops = SerializedOperationQueue()
         self.state = ProgressState(title=short_title(title), mode=self.mode, job_id=job_id)
         self.message_id: int | None = None
         self._started_at: float | None = None
         self._last_attempt_at: float | None = None
+        self._last_activity_at: float | None = None
         self._last_sent_text: str | None = None
-        self._last_sent_phase: str | None = None
-        self._last_sent_action: str | None = None
-        self._last_message_text: str | None = None
         self._final_sent = False
+        self._active_block: dict[str, Any] | None = None
+        self._paused_blocks: dict[str, dict[str, Any]] = {}
+        self._ended_blocks: set[str] = set()
+        self._tool_group: dict[str, Any] | None = None
+        self._block_seq = 0
+        self._final_text: str = ""
+
+    def add_secrets(self, secrets: tuple[str, ...] | list[str]) -> None:
+        """Register additional values to redact (e.g. server password)."""
+
+        current = list(self.secrets)
+        for secret in secrets or ():
+            text = str(secret or "")
+            if text and text not in current:
+                current.append(text)
+        self.secrets = tuple(current)
 
     @property
     def enabled(self) -> bool:
         return self.mode != "off" and self.transport is not None
+
+    @property
+    def final_text(self) -> str:
+        return self._final_text
 
     def set_title(self, title: Any) -> None:
         self.state.title = short_title(title)
@@ -840,6 +1055,11 @@ class JobNotifier:
             self.state.step = max(0, int(step))
         except (TypeError, ValueError):
             return
+
+    def set_final_answer(self, text: Any) -> None:
+        cleaned = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        if cleaned:
+            self._final_text = cleaned
 
     def _now(self, now: float | None) -> float:
         return float(self.clock() if now is None else now)
@@ -856,8 +1076,100 @@ class JobNotifier:
         self._warned.add(cleaned)
         self._warn(cleaned)
 
+    # -- transport primitives (always through the serialized queue) ------
+
+    def _transport_send(
+        self,
+        text: str,
+        now: float,
+        *,
+        parse_mode: str | None = None,
+        notify: bool = False,
+    ) -> bool:
+        if not self.enabled:
+            return False
+        if not text:
+            return False
+        if parse_mode is None:
+            text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        else:
+            text = text[: self.max_length]
+        if not text:
+            return False
+        self._last_attempt_at = now
+        self._last_activity_at = now
+
+        def operation() -> bool:
+            try:
+                message_id = self.transport.send_message(
+                    text,
+                    disable_notification=not notify,
+                    parse_mode=parse_mode,
+                )
+            except TypeError:
+                # Be tolerant of simple fake transports without keyword support.
+                try:
+                    message_id = self.transport.send_message(text)
+                except Exception as exc:
+                    self._warn_safe(f"telegram send failed: {type(exc).__name__}")
+                    return False
+            except Exception as exc:
+                self._warn_safe(f"telegram send failed: {type(exc).__name__}")
+                return False
+            if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+                self._warn_safe("telegram send failed")
+                return False
+            self.message_id = message_id
+            self._last_sent_text = text
+            return True
+
+        return bool(self._ops.run(operation))
+
+    def _transport_edit(
+        self,
+        message_id: int,
+        text: str,
+        now: float,
+        *,
+        parse_mode: str | None = None,
+    ) -> bool:
+        if not self.enabled or not text:
+            return False
+        if parse_mode is None:
+            text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        else:
+            text = text[: self.max_length]
+        if not text:
+            return False
+        self._last_attempt_at = now
+        self._last_activity_at = now
+
+        def operation() -> bool:
+            try:
+                edited = bool(
+                    self.transport.edit_message(message_id, text, parse_mode=parse_mode)
+                )
+            except TypeError:
+                try:
+                    edited = bool(self.transport.edit_message(message_id, text))
+                except Exception as exc:
+                    self._warn_safe(f"telegram edit failed: {type(exc).__name__}")
+                    return False
+            except Exception as exc:
+                self._warn_safe(f"telegram edit failed: {type(exc).__name__}")
+                return False
+            if not edited:
+                self._warn_safe("telegram edit failed")
+                return False
+            self._last_sent_text = text
+            return True
+
+        return bool(self._ops.run(operation))
+
+    # -- rendering -------------------------------------------------------
+
     def render(self) -> str:
-        """Render the current state into the compact status card."""
+        """Render the current state into a compact status card."""
 
         return format_progress_message(
             self.state,
@@ -870,69 +1182,163 @@ class JobNotifier:
             self.state,
             max_length=self.max_length,
             secrets=self.secrets,
+            include_answer=self.mode == "slim",
         )
 
-    def _send_new_message(self, text: str, now: float) -> bool:
-        """Send *text* as a brand-new Telegram message (never edits)."""
-
-        if not self.enabled:
-            return False
-        text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
-        if not text:
-            return False
-        if text == self._last_message_text:
-            return False
-        self._last_attempt_at = now
-        try:
-            message_id = self.transport.send_message(text)
-        except Exception as exc:
-            self._warn_safe(f"telegram send failed: {type(exc).__name__}")
-            return False
-        if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
-            self._warn_safe("telegram send failed")
-            return False
-        self.message_id = message_id
-        self._last_message_text = text
-        self._last_sent_text = text
-        self._last_sent_phase = self.state.phase
-        self._last_sent_action = self.state.last_action
-        return True
-
-    def _upsert_card(self, text: str, now: float) -> bool:
-        """Create or edit the single status card (``compact`` mode)."""
-
-        if not self.enabled:
-            return False
-        text = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
-        if not text:
-            return False
-        if text == self._last_sent_text:
-            return False
-        if self.message_id is None:
-            return self._send_new_message(text, now)
-        self._last_attempt_at = now
-        try:
-            edited = bool(self.transport.edit_message(self.message_id, text))
-        except Exception as exc:
-            self._warn_safe(f"telegram edit failed: {type(exc).__name__}")
-            return False
-        if not edited:
-            self._warn_safe("telegram edit failed")
-            return False
-        self._last_sent_text = text
-        self._last_message_text = text
-        self._last_sent_phase = self.state.phase
-        self._last_sent_action = self.state.last_action
-        return True
-
-    def _deliver_event(self, text: str, now: float) -> bool:
-        """Deliver a chat event per mode: new message or card edit."""
-
-        if self.mode == "messages":
-            return self._send_new_message(text, now)
+    def _can_stream_kind(self, kind: str) -> bool:
+        if self.mode == "full":
+            return kind in ("text", "reasoning")
         if self.mode == "compact":
-            return self._upsert_card(self.render(), now)
+            return kind == "text"
         return False
+
+    def _render_block(self, block: Mapping[str, Any]) -> tuple[str, str | None]:
+        text = str(block.get("text") or "")
+        if block.get("kind") == "reasoning":
+            rendered = format_reasoning_html(
+                text,
+                max_length=self.max_length,
+                secrets=self.secrets,
+            )
+            return rendered, "HTML"
+        rendered = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        return rendered, None
+
+    def _flush_block(self, block: dict[str, Any], now: float, *, force: bool) -> bool:
+        if not self._can_stream_kind(str(block.get("kind") or "")):
+            return False
+        if not self.enabled:
+            return False
+        rendered, parse_mode = self._render_block(block)
+        if not rendered:
+            return False
+        if rendered == block.get("sent_text"):
+            block["dirty"] = False
+            return False
+        message_id = block.get("message_id")
+        if message_id is None:
+            if block.get("last_edit_at") is not None and not force and not self._edit_allowed(block, now):
+                block["dirty"] = True
+                return False
+            sent = self._transport_send(rendered, now, parse_mode=parse_mode)
+            block["last_edit_at"] = now
+            if sent:
+                block["message_id"] = self.message_id
+                block["sent_text"] = rendered
+                block["dirty"] = False
+            else:
+                block["dirty"] = True
+            return sent
+        if not force and not self._edit_allowed(block, now):
+            block["dirty"] = True
+            return False
+        edited = self._transport_edit(int(message_id), rendered, now, parse_mode=parse_mode)
+        block["last_edit_at"] = now
+        if edited:
+            block["sent_text"] = rendered
+            block["dirty"] = False
+        else:
+            block["dirty"] = True
+        return edited
+
+    def _edit_allowed(self, block: Mapping[str, Any], now: float) -> bool:
+        last = block.get("last_edit_at")
+        if last is None:
+            return True
+        self._sync_elapsed(now)
+        interval = max(0.0, float(self._throttle(self.state.elapsed_seconds)))
+        return (now - float(last)) >= interval
+
+    def _remember_final_text(self, block: Mapping[str, Any]) -> None:
+        if block.get("kind") != "text":
+            return
+        text = str(block.get("text") or "")
+        if text.strip():
+            self._final_text = sanitize_text(
+                text, max_length=self.max_length, secrets=self.secrets
+            )
+
+    def _close_active_block(
+        self,
+        now: float,
+        *,
+        force: bool = True,
+        mark_ended: bool = True,
+    ) -> bool:
+        block = self._active_block
+        if block is None:
+            return False
+        self._active_block = None
+        block_id = str(block.get("id") or "")
+        changed = self._flush_block(block, now, force=force)
+        if mark_ended:
+            if block_id:
+                self._ended_blocks.add(block_id)
+            self._remember_final_text(block)
+        elif block_id:
+            # Paused by an interleaved block/tool call: keep it editable so a
+            # late delta/end for the same block is not dropped.
+            self._paused_blocks[block_id] = block
+        return changed
+
+    # -- tool group ------------------------------------------------------
+
+    def _flush_tool_group(self, group: dict[str, Any], now: float, *, force: bool) -> bool:
+        if self.mode != "full" or not self.enabled:
+            return False
+        rendered = format_tool_group(
+            list(group["entries"].values()),
+            max_length=self.max_length,
+            secrets=self.secrets,
+        )
+        if not rendered:
+            return False
+        if rendered == group.get("sent_text"):
+            group["dirty"] = False
+            return False
+        message_id = group.get("message_id")
+        if message_id is None:
+            last = group.get("last_edit_at")
+            if last is not None and not force:
+                self._sync_elapsed(now)
+                interval = max(0.0, float(self._throttle(self.state.elapsed_seconds)))
+                if (now - float(last)) < interval:
+                    group["dirty"] = True
+                    return False
+            sent = self._transport_send(rendered, now)
+            group["last_edit_at"] = now
+            if sent:
+                group["message_id"] = self.message_id
+                group["sent_text"] = rendered
+                group["dirty"] = False
+            else:
+                group["dirty"] = True
+            return sent
+        if not force:
+            last = group.get("last_edit_at")
+            if last is not None:
+                self._sync_elapsed(now)
+                interval = max(0.0, float(self._throttle(self.state.elapsed_seconds)))
+                if (now - float(last)) < interval:
+                    group["dirty"] = True
+                    return False
+        edited = self._transport_edit(int(message_id), rendered, now)
+        group["last_edit_at"] = now
+        if edited:
+            group["sent_text"] = rendered
+            group["dirty"] = False
+        else:
+            group["dirty"] = True
+        return edited
+
+    def _close_tool_group(self, now: float, *, force: bool = True) -> bool:
+        group = self._tool_group
+        self._tool_group = None
+        if group is None:
+            return False
+        return self._flush_tool_group(group, now, force=force)
+
+    # -- public event API ------------------------------------------------
 
     def phase(
         self,
@@ -946,7 +1352,7 @@ class JobNotifier:
         elapsed: float | None = None,
         now: float | None = None,
     ) -> bool:
-        """Record a phase transition and update Telegram per mode."""
+        """Record a phase transition. Phases never send intermediate messages."""
 
         now_value = self._now(now)
         if self._started_at is None:
@@ -965,48 +1371,203 @@ class JobNotifier:
             self.state.error = error
         if log_lines is not None:
             self.state.log_lines = list(log_lines)
-        if not self.enabled or self.state.finished:
-            return False
-        if self.mode == "messages":
-            detail = action if phase in ("worktree_created", "issue_created") else None
-            text = format_phase_message(
-                self.state,
-                detail=detail,
-                max_length=self.max_length,
-                secrets=self.secrets,
-            )
-            return self._send_new_message(text, now_value)
-        return self._upsert_card(self.render(), now_value)
+        return False
 
     def action(self, action: str, *, step: int | None = None, now: float | None = None) -> bool:
-        """Record the latest safe tool/step summary.
-
-        In ``compact`` mode the status card is updated in place; in
-        ``messages`` mode raw ``tool: ...`` actions are not sent (chat events
-        go through :meth:`tool_event` / :meth:`text_event`).
-        """
+        """Record the latest safe tool/step summary without sending anything."""
 
         now_value = self._now(now)
         self._sync_elapsed(now_value)
         self.state.last_action = sanitize_text(action, max_length=100, secrets=self.secrets)
         if step is not None:
             self.set_step(step)
-        if not self.enabled or self.state.finished:
-            return False
-        if self.mode == "compact":
-            return self._upsert_card(self.render(), now_value)
         return False
+
+    def start_block(self, kind: str, block_id: str | None = None, *, now: float | None = None) -> bool:
+        """Start one reasoning/text block (closing the previous active block)."""
+
+        now_value = self._now(now)
+        self._sync_elapsed(now_value)
+        if kind not in ("text", "reasoning"):
+            return False
+        if self.state.finished:
+            return False
+        if block_id is None:
+            self._block_seq += 1
+            block_id = f"{kind}-{self._block_seq}"
+        if block_id in self._ended_blocks:
+            return False
+        active = self._active_block
+        if active is not None and active.get("id") == block_id and active.get("kind") == kind:
+            return False
+        changed = False
+        if active is not None:
+            changed = self._close_active_block(now_value, force=True, mark_ended=False) or changed
+        if self._tool_group is not None:
+            changed = self._close_tool_group(now_value, force=True) or changed
+        if self.state.finished:
+            return changed
+        paused = self._paused_blocks.pop(block_id, None)
+        if paused is not None and paused.get("kind") == kind:
+            self._active_block = paused
+            return changed
+        self._active_block = {
+            "kind": kind,
+            "id": block_id,
+            "text": "",
+            "message_id": None,
+            "sent_text": None,
+            "last_edit_at": None,
+            "dirty": False,
+        }
+        return changed
+
+    def update_block(
+        self,
+        kind: str,
+        block_id: str | None,
+        *,
+        text: str | None = None,
+        delta: str | None = None,
+        snapshot: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Append a delta or replace content for the active block (throttled)."""
+
+        if kind not in ("text", "reasoning"):
+            return False
+        if self.state.finished:
+            return False
+        if block_id is None:
+            active = self._active_block
+            if active is None or active.get("kind") != kind:
+                self.start_block(kind, None, now=now)
+            active = self._active_block
+            if active is None:
+                return False
+            block_id = str(active.get("id"))
+        if block_id in self._ended_blocks:
+            return False
+        now_value = self._now(now)
+        self._sync_elapsed(now_value)
+        active = self._active_block
+        if (
+            active is None
+            or active.get("id") != block_id
+            or active.get("kind") != kind
+        ):
+            paused = self._paused_blocks.get(block_id)
+            if paused is not None and paused.get("kind") == kind:
+                if delta is not None and str(delta):
+                    paused["text"] = str(paused.get("text") or "") + str(delta)
+                if text is not None:
+                    paused["text"] = str(text)
+                if not paused.get("text"):
+                    return False
+                return self._flush_block(paused, now_value, force=False)
+            if active is not None and active.get("id") != block_id:
+                self._close_active_block(now_value, force=True, mark_ended=False)
+            if self._active_block is None or self._active_block.get("id") != block_id:
+                self.start_block(kind, block_id, now=now)
+            active = self._active_block
+            if active is None or active.get("id") != block_id or active.get("kind") != kind:
+                return False
+        if self.state.finished:
+            return False
+        if delta is not None and str(delta):
+            active["text"] = str(active.get("text") or "") + str(delta)
+        if text is not None:
+            active["text"] = str(text)
+        if not active.get("text"):
+            return False
+        return self._flush_block(active, now_value, force=False)
+
+    def end_block(
+        self,
+        kind: str,
+        block_id: str | None = None,
+        *,
+        text: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Finish the block, flushing its final content immediately."""
+
+        if kind not in ("text", "reasoning"):
+            return False
+        if self.state.finished:
+            return False
+        now_value = self._now(now)
+        self._sync_elapsed(now_value)
+        if block_id is not None and block_id in self._ended_blocks:
+            return False
+        if block_id is not None and block_id in self._paused_blocks:
+            paused = self._paused_blocks.get(block_id)
+            if paused is not None and paused.get("kind") == kind:
+                self._paused_blocks.pop(block_id, None)
+                if text is not None:
+                    paused["text"] = str(text)
+                if not paused.get("text"):
+                    self._ended_blocks.add(block_id)
+                    return False
+                changed = self._flush_block(paused, now_value, force=True)
+                self._remember_final_text(paused)
+                self._ended_blocks.add(block_id)
+                return changed
+        active = self._active_block
+        matching = (
+            active is not None
+            and (block_id is None or active.get("id") == block_id)
+            and active.get("kind") == kind
+        )
+        if not matching:
+            if block_id is None:
+                self._block_seq += 1
+                block_id = f"{kind}-{self._block_seq}"
+            if active is not None:
+                self._close_active_block(now_value, force=True, mark_ended=False)
+            if self._tool_group is not None:
+                self._close_tool_group(now_value, force=True)
+            block = {
+                "kind": kind,
+                "id": block_id,
+                "text": str(text or ""),
+                "message_id": None,
+                "sent_text": None,
+                "last_edit_at": None,
+                "dirty": False,
+            }
+            if not block["text"]:
+                if block_id:
+                    self._ended_blocks.add(block_id)
+                return False
+            changed = self._flush_block(block, now_value, force=True)
+            self._remember_final_text(block)
+            if block_id:
+                self._ended_blocks.add(block_id)
+            return changed
+        assert active is not None
+        if text is not None:
+            active["text"] = str(text)
+        changed = self._flush_block(active, now_value, force=True)
+        self._active_block = None
+        if block_id:
+            self._ended_blocks.add(block_id)
+        self._remember_final_text(active)
+        return changed
 
     def tool_event(
         self,
         line: str,
         *,
         action: str | None = None,
+        call_id: str | None = None,
         step: int | None = None,
         now: float | None = None,
     ) -> bool:
-        """Record and deliver a compact tool-call line immediately."""
+        """Record a compact tool-call line; full mode groups consecutive calls."""
 
+        if self.state.finished:
+            return False
         now_value = self._now(now)
         self._sync_elapsed(now_value)
         cleaned_line = sanitize_text(line, max_length=TOOL_LINE_MAX, secrets=self.secrets)
@@ -1019,61 +1580,62 @@ class JobNotifier:
             self.state.last_action = cleaned_line
         if step is not None:
             self.set_step(step)
-        if not self.enabled or self.state.finished:
+        if self.mode != "full" or not self.enabled:
             return False
-        if self.mode == "messages":
-            return self._send_new_message(cleaned_line, now_value)
-        return self._upsert_card(self.render(), now_value)
+        changed = False
+        if self._active_block is not None:
+            changed = self._close_active_block(now_value, force=True, mark_ended=False) or changed
+        group = self._tool_group
+        if group is None:
+            group = {
+                "entries": OrderedDict(),
+                "message_id": None,
+                "sent_text": None,
+                "last_edit_at": None,
+                "dirty": False,
+            }
+            self._tool_group = group
+        key = call_id if call_id else f"_{len(group['entries'])}"
+        group["entries"][key] = cleaned_line
+        changed = self._flush_tool_group(group, now_value, force=False) or changed
+        return changed
 
-    def text_event(
-        self,
-        text: str,
-        *,
-        action: str | None = None,
-        now: float | None = None,
-    ) -> bool:
-        """Record and deliver an assistant text block immediately."""
+    def text_event(self, text: str, *, action: str | None = None, now: float | None = None) -> bool:
+        """Deliver a completed assistant text block (CLI fallback / one-shot)."""
 
+        if self.state.finished:
+            return False
         now_value = self._now(now)
         self._sync_elapsed(now_value)
-        cleaned = sanitize_text(text, max_length=self.max_length, secrets=self.secrets)
+        raw = str(text or "")
+        cleaned = sanitize_text(raw, max_length=self.max_length, secrets=self.secrets)
         if not cleaned:
             return False
         self.state.activity = f"💬 {short_title(cleaned, max_length=120)}"
         safe_action = action or _text_event_action(cleaned)
         if safe_action:
             self.state.last_action = sanitize_text(safe_action, max_length=100, secrets=self.secrets)
-        if not self.enabled or self.state.finished:
-            return False
-        if self.mode == "messages":
-            return self._send_new_message(cleaned, now_value)
-        return self._upsert_card(self.render(), now_value)
+        self._block_seq += 1
+        return self.end_block("text", f"text-{self._block_seq}", text=cleaned, now=now_value)
 
     def tick(self, now: float | None = None) -> bool:
-        """Send an idle heartbeat / card refresh if one is due."""
+        """Update elapsed time; send a silent idle heartbeat in compact mode."""
 
         now_value = self._now(now)
-        if (
-            not self.enabled
-            or self.state.finished
-            or self._started_at is None
-            or self.mode not in ("messages", "compact")
-        ):
+        if self.state.finished:
             return False
         self._sync_elapsed(now_value)
-        since = (
-            float("inf")
-            if self._last_attempt_at is None
-            else now_value - self._last_attempt_at
-        )
-        if self.mode == "messages":
-            if since < self.heartbeat_seconds:
-                return False
-            text = f"⏳ still working… {format_elapsed(self.state.elapsed_seconds)}"
-            return self._send_new_message(text, now_value)
-        if since < self.heartbeat_seconds:
+        if not self.enabled or self.mode != "compact":
             return False
-        return self._upsert_card(self.render(), now_value)
+        if self._active_block is not None:
+            return False
+        reference = self._last_activity_at if self._last_activity_at is not None else self._started_at
+        if reference is None:
+            return False
+        if now_value - reference < self.heartbeat_seconds:
+            return False
+        text = f"⏳ still working… {format_elapsed(self.state.elapsed_seconds)}"
+        return self._transport_send(text, now_value)
 
     def finish(
         self,
@@ -1081,13 +1643,14 @@ class JobNotifier:
         *,
         action: str | None = None,
         summary: str | None = None,
+        answer: str | None = None,
         url: str | None = None,
         error: str | None = None,
         log_lines: list[str] | tuple[str, ...] | None = None,
         elapsed: float | None = None,
         now: float | None = None,
     ) -> bool:
-        """Send the separate final result message (PR URL or failure summary)."""
+        """Send the single final result message (normal notification)."""
 
         if self.state.finished or self._final_sent:
             return False
@@ -1097,22 +1660,33 @@ class JobNotifier:
         if self._started_at is None:
             self._started_at = now_value
         self._sync_elapsed(now_value)
+        # Flush any still-open blocks/tool group before the final message.
+        for paused in list(self._paused_blocks.values()):
+            self._flush_block(paused, now_value, force=True)
+        self._paused_blocks.clear()
+        if self._active_block is not None:
+            self._close_active_block(now_value, force=True)
+        if self._tool_group is not None:
+            self._close_tool_group(now_value, force=True)
         self.state.phase = str(phase)
-        self.state.finished = True
         if action is not None:
             self.state.last_action = sanitize_text(action, max_length=100, secrets=self.secrets)
         if summary is not None:
             self.state.summary = summary
+        if answer is not None:
+            self.set_final_answer(answer)
+        if self.mode == "slim" and self._final_text:
+            self.state.answer = self._final_text
         if url is not None:
             self.state.url = url
         if error is not None:
             self.state.error = error
         if log_lines is not None:
             self.state.log_lines = list(log_lines)
+        self.state.finished = True
         if not self.enabled:
+            self._final_sent = True
             return False
         self._final_sent = True
         final_text = self._render_final()
-        # Both messages and compact modes deliver the final result as a
-        # separate new message (never edited into the compact card).
-        return self._send_new_message(final_text, now_value)
+        return self._transport_send(final_text, now_value, notify=True)
