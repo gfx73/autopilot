@@ -19,6 +19,12 @@ shared across projects without one-off copies drifting apart.
    the upstream commit/version, a content hash of the vendored tree, and a hash
    of every generated file. `scripts/autopilot check` fails on any drift.
 
+## Sharing the cloud workflow
+
+The trade-offs between pinned generated templates (current), a public reusable
+workflow, and gh-aw package/import sharing are compared in
+[`docs/research/03-repo-assist-sharing-options.md`](research/03-repo-assist-sharing-options.md).
+
 ## Why vendoring instead of a git submodule
 
 - Cloud agents (Repo Assist in GitHub Actions) check out consumer
