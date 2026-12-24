@@ -4,9 +4,56 @@
     "labelling_after": null,
     "investigation_after": null
   },
-  "issues": [],
-  "fixes": [],
-  "checks": [],
+  "issues": [
+    {
+      "number": 1,
+      "state": "awaiting_approval",
+      "updated_at": "2026-12-24",
+      "note": "Evaluation note added in docs/research/03-repo-assist-sharing-options.md (draft PR branch repo-assist/docs-repo-assist-sharing-options); recommends keeping pinned-template sync."
+    }
+  ],
+  "fixes": [
+    {
+      "issue": 1,
+      "pr": null,
+      "branch": "repo-assist/docs-repo-assist-sharing-options",
+      "status": "open",
+      "updated_at": "2026-12-24",
+      "note": "Docs evaluation of workflow sharing options; draft PR opened for review."
+    }
+  ],
+  "checks": [
+    {
+      "area": "tests",
+      "checked_at": "2026-12-24",
+      "result": "Fixed 7 Linux failures (bare remote default branch, plutil dependency); 252 tests pass on Linux; draft PR branch repo-assist/test-portability-linux.",
+      "follow_up": null
+    },
+    {
+      "area": "dependencies",
+      "checked_at": "2026-12-24",
+      "result": "Python stdlib only; no third-party dependency manifest; workflow action pins are current (checkout v7.0.1, setup-node v7.2.0, gh-aw v1.5.4).",
+      "follow_up": null
+    },
+    {
+      "area": "ci",
+      "checked_at": "2026-12-24",
+      "result": "Self-hosted repo has version-bump and repo-assist workflows but no test CI workflow; CI drift-check template is separate local proposal #3.",
+      "follow_up": "Evaluate a test/check workflow only if the owner approves a template (issue #3 is local lane)."
+    },
+    {
+      "area": "docs",
+      "checked_at": "2026-12-24",
+      "result": "Added docs/research/03-repo-assist-sharing-options.md and linked it from docs/FRAMEWORK.md (draft PR branch repo-assist/docs-repo-assist-sharing-options).",
+      "follow_up": null
+    },
+    {
+      "area": "repo_assist_prs",
+      "checked_at": "2026-12-24",
+      "result": "No open Repo Assist PRs at run start; two draft PRs opened this run (docs evaluation, test portability).",
+      "follow_up": null
+    }
+  ],
   "completed_actions": [],
   "priorities": []
 }
