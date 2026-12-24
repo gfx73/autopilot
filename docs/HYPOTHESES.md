@@ -256,6 +256,42 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
 - **Decision:** adopt variant C (interactive `ask` orchestrator + strict
   `autopilot-worker`).
 
+### H-009 — The generic sessionUi bot fork stays syncable with upstream and has no runtime job/merge/ship traces
+- **Status:** validated (scope: current fork HEAD `v0.31.0-autopilot.8` and
+  current `upstream/main` `8425fb7`; future upstream changes may need recheck)
+- **Why it matters:** the fork adds generic session features to a fast-moving
+  upstream TypeScript bot; unreviewed drift or leftover old integration would
+  make upstream sync expensive and could reintroduce duplicate/racy Telegram
+  behavior.
+- **Hypothesis:** after removing the earlier Autopilot job/merge/ship layer
+  and keeping only generic `sessionUi`/browser/read-only/suppression/deletion
+  features, the fork has no runtime job/merge/ship traces, its checks pass, and
+  the current `upstream/main` merges without conflicts with the suite still
+  green.
+- **Method:** read-only `git log/diff` and grep audit of
+  `~/opencode/opencode-telegram-bot`; disposable clone checks
+  (`npm ci`, `typecheck`, `lint`, `build`, `npm test -- --reporter=dot`); a
+  disposable `git merge --no-commit --no-ff upstream/main` and re-run of the
+  same checks. Full report:
+  [`docs/research/02-telegram-bot-fork-audit.md`](research/02-telegram-bot-fork-audit.md).
+- **Result:** validated (2026-12-24). Fork HEAD `bea301d` vs `v0.31.0`:
+  120 files, +8,044/−798 (69 src files, 40 test files); no `src/autopilot/`,
+  no `/jobs`/`/job`/`/ship`/`/merge` definitions/routes, no `AUTOPILOT_*`
+  parsing in source; only legacy `showAutopilotJobs` settings migration and
+  historical docs/tags/branches remain. Fork HEAD checks pass: 247 test files,
+  4,026 passed, 7 skipped. It is 2 upstream commits behind `upstream/main`;
+  merging those into a disposable clone produced 0 conflicts and passed after
+  merge: 249 test files, 4,042 passed, 7 skipped. Findings: `docs/fork.md`
+  sync uses impossible `--ff-only`; README/`container-image.yml` have upstream
+  leftovers; deletion of current session does not restore selection on a
+  non-404 delete error; background-notice delivery lacks a post-fetch
+  noninteractive recheck on a cold metadata cache; read-only and deletion
+  features are optional product scope with large guard/diff surfaces.
+- **Decision:** keep generic metadata/suppression/browser core (consider
+  upstream PRs), fix the P1 bugs/docs, sync `upstream/main` via regular merge
+  and update the baseline pin; consider reverting or simplifying read-only and
+  deletion features if the owner does not require them.
+
 ## Active hypotheses
 
 (none beyond the above)

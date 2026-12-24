@@ -3,6 +3,43 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-24 — Issue #44: research audit of the opencode-telegram-bot fork
+
+- Read-only audit of fork `gfx73/opencode-telegram-bot` at `bea301d`
+  (`v0.31.0-autopilot.8`) vs upstream `v0.31.0` (`3841f74`) and
+  `upstream/main` (`8425fb7`) in the existing local clone; no bot repo changes,
+  no fetches/pushes. Report:
+  [`docs/research/02-telegram-bot-fork-audit.md`](research/02-telegram-bot-fork-audit.md),
+  hypothesis: `docs/HYPOTHESES.md` H-009.
+- Findings: net fork diff vs `v0.31.0` is 120 files (+8,044/−798; 25 added,
+  95 modified, 0 deleted) across `sessionUi` metadata/validation/cache,
+  V2 metadata/project-filter propagation, unified `/sessions`/`/recent`
+  browser/grouping/statuses, read-only missing-folder sessions,
+  noninteractive suppression, owner-confirmed session deletion, fork
+  release/CI/provenance, i18n and tests. All old Autopilot job/merge/ship
+  runtime code is gone (`daf6991` removed 106 files/+270/−16,267 and all
+  `src/autopilot/**`); only historical tags `.1`–`.7`, old `local/task-*`
+  branches, release-notes `.1`/`.2`, docs history, and a deliberate
+  `showAutopilotJobs` settings migration remain. Fork is 2 upstream commits
+  behind `upstream/main`; disposable merge had 0 conflicts and passed (249
+  tests/4,042 passed/7 skipped); fork HEAD passed 247/4,026/7 with
+  typecheck/lint/build clean.
+- Quality/risks called out for follow-up: deletion of the current session
+  clears/detaches before `session.delete` and on a non-404 failure only
+  restores the interaction snapshot; background-notice delivery does not
+  recheck `isSessionNonInteractive` after fetching metadata on a cold cache;
+  `docs/fork.md` says `git merge --ff-only upstream/main` (impossible for
+  diverged branches) and overstates minimal upstream impact; README keeps
+  upstream npm/ghcr instructions and `container-image.yml` is an unused
+  upstream leftover; formatting churn and rewrites in core upstream files
+  increase future sync conflict surface. Read-only and deletion are optional
+  product features (not required for runner/agent dispatch/merge), while
+  metadata propagation, noninteractive suppression and browser grouping are
+  good upstream PR candidates.
+- Verified: `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (docs-only change;
+  framework code untouched).
+
 ## 2026-12-24 — Issue #42: bot pin v0.31.0-autopilot.8, simplified architecture docs
 
 - Bumped the default Telegram bot pin to released tag
