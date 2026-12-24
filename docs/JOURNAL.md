@@ -3,6 +3,58 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-25 — Research survey: existing MCP servers and adjacent OSS tools
+
+- Surveyed off-the-shelf MCP servers and adjacent tools for the local-lane MCP
+  proposal (`docs/plans/2026-12-25-local-lane-mcp-server.md` in the main
+  checkout; not modified here). Report:
+  [`docs/research/2026-12-25-existing-mcp-worktree-orchestrators.md`](research/2026-12-25-existing-mcp-worktree-orchestrators.md);
+  hypothesis `docs/HYPOTHESES.md` H-010.
+- Method: primary sources only (GitHub REST API metadata, READMEs/source/docs
+  fetched via GitHub API, official OpenCode/MCP/Claude Code/Codex/Copilot/
+  OpenHands/Jules docs, Vibe Kanban shutdown notice, Conductor site), all
+  accessed 2026-12-25. No tools installed, no code changes, no repo settings
+  or external side effects. Star/fork/pushed counts are a snapshot; `pushed_at`
+  is not release quality.
+- Finding: the workflow pieces are commoditized — worktrees (Claude Code
+  `--worktree`, Codex worktrees, OpenCode host tools, `cyanheads/git-mcp-server`
+  249★ and many tiny worktree MCP servers), MCP coding-CLI dispatch
+  (`HarflowMCP`, `Agent-Harness`, `proxenos`, `agent-supervisor-mcp`),
+  label/issue → worktree → PR (`loope` 14★ label-only state/no DB;
+  `issue-runner` 0★ MCP + per-issue worktrees + AI-review merge gate; `ework`
+  29★ no-license multi-project web/daemon/OpenCode; MergeLoop build lane/MCP;
+  `TNwkrk/claude-codex-bridge` description matches but repo is empty), and
+  cloud issue→PR (Copilot cloud agent + GitHub MCP `assign_copilot_to_issue`,
+  Jules `jules` label, OpenHands resolver, Claude Code cloud/Actions, Codex
+  Cloud). Mature UI orchestrators (Vibe Kanban 29k★ sunsetting/community,
+  Paradev 17.7k★, OpenHands 96k★, Sculptor 289★, Claude Squad 9k★ AGPL,
+  Conductor closed, Terragon shutdown snapshot, cmux terminal-only) are not
+  local global-MCP/Telegram dispatchers. Named frameworks (`Agent-MCP`,
+  `mcp-agent`, Task Master, PAL/Zen, `AlaeddineMessadi/opencode-mcp`,
+  `reevesagents`) are adjacent building blocks, not the flow.
+- Novelty verdict: no surveyed tool combines (a) cwd-independent sticky project
+  resolution from one chat/registry with no silent guessing, (b) one global MCP
+  server preserving Autopilot runner guards (worker profile/task-mode, claim
+  labels, stacked bases, owner-confirmed merge), (c) blocking full-pipeline
+  `worktree` returning a structured result with no job store, and (d) global
+  single-install/no per-project vendoring. OpenCode docs confirm local MCP
+  servers default `cwd` to the workspace, run per-directory unless `pool:true`,
+  pooled connections have no roots, `_meta["ai.opencode/sessionID"]` is sent,
+  elicitation and per-tool permission rules exist, default execution timeout
+  is 12h (needs empirical probe on installed version). MCP 2025-11-25 Tasks
+  exist for async, but existing orchestrators use async run IDs/polling.
+- Recommendation: build the thin MCP adapter over `LocalRunner`; borrow from
+  `issue-runner` (MCP tool/approval/read-only worker sessions/AI-review merge
+  gate), `loope` (label state machine/parking/no DB), `ework` (multi-project
+  daemon/locks), `HarflowMCP`/`Agent-Harness` (publish/permission grants,
+  terminal-only approval/merge policy), `cyanheads/git-mcp-server` (roots/cwd
+  repo resolution + worktree tools), and `AlaeddineMessadi/opencode-mcp`
+  (OpenCode project/Jobs bridging). Follow-ups suggested: empirical OpenCode
+  stdio MCP probe (cwd/roots/sessionID/ask-deny/timeout/interrupt), sticky
+  project registry design, worktree-op reuse spike, label-state parity mapping.
+- Verified: docs-only change; `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+
 ## 2026-12-24 — Issue #44: research audit of the opencode-telegram-bot fork
 
 - Read-only audit of fork `gfx73/opencode-telegram-bot` at `bea301d`
