@@ -354,6 +354,71 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   timeout behavior without pooling across workspaces (proposal §12 open
   questions) before implementation.
 
+### H-011 — Mature >10★ MCP/component adoption does not replace the thin Autopilot local-lane adapter
+- **Status:** validated (research scope: GitHub API/release/docs snapshot
+  2026-12-25; no third-party tools installed or executed, no runtime probe)
+- **Why it matters:** before building the global local-lane MCP server over
+  `LocalRunner`, the owner asked whether it can be mostly composed from
+  maintained existing MCP servers/components with >10★ (strict floor) rather
+  than reimplementing pipeline pieces — without a meta-MCP proxy and without
+  losing runner guarantees.
+- **Hypothesis:** maintained >10★ adoptable options exist for the MCP protocol
+  layer (official Python SDK/FastMCP), worktree CLIs/MCP (worktrunk,
+  cyanheads git-mcp-server), OpenCode control (OpenCode itself, community
+  opencode-mcp), and GitHub primitives (`gh`, github-mcp-server), plus
+  alternative queue boards/trackers; but none provides the Autopilot
+  label-queue/worktree/headless-OpenCode/no-DB/owner-confirmed-merge contract,
+  and composing them as MCP-client proxy, library/CLI, or agent-side MCP adds
+  runtimes/foreign state/external dependencies rather than removing work.
+- **Method:** primary-source GitHub API metadata/releases/search, raw
+  README/docs/source inspection (`worktrunk`, `github-mcp-server`, `gh-mcp`,
+  MCP Python SDK/FastMCP, `opencode-mcp`, `loope`, `ework`, `mergeloop`,
+  `ccpm`, `clara`, `shift`, `spec-kitty`, `treehouse`/`wtp`/`git-wt`,
+  `beads`/`Backlog.md`, OpenCode/OpenCode SDK/community wrappers,
+  archived/stale candidates) and read-only review of `src/autopilot_lane/`
+  (`LocalRunner`, `opencode_server.py`, `config.py`), accessed 2026-12-25.
+  Full report:
+  [`docs/research/2026-12-25-adoptable-maintained-mcp-dependencies.md`](research/2026-12-25-adoptable-maintained-mcp-dependencies.md)
+  (follow-up to H-010; does not replace its broader survey).
+- **Result:** validated (2026-12-25). Mature >10★ coverage exists for:
+  worktrees (`worktrunk` 13,123★ active CLI; `cyanheads/git-mcp-server` 249★
+  MCP; other CLIs; archived git-worktree-runner/opencode-worktree excluded),
+  OpenCode control (OpenCode itself 235,996★ already required;
+  `AlaeddineMessadi/opencode-mcp` 179★ Node≥22 duplicate with its own job
+  store), MCP protocol (official `modelcontextprotocol/python-sdk` 25,244★
+  MIT v2.4.1, Python≥3.11 but a large dependency tree incl. pydantic/starlette/
+  uvicorn/httpx2/pyjwt/opentelemetry/jsonschema; `PrefectHQ/fastmcp` 29,111★ overkill),
+  and GitHub primitives (`gh` 47,777★ already used; `github-mcp-server`
+  35,520★ MIT v2.4.2; `shuymn/gh-mcp` 55★ auth wrapper). No mature >10★
+  drop-in queue component fits GitHub-labels/no-DB state: `loope` 14★ MIT
+  (Claude-only single-repo daemon, no MCP/merge, last push 2026-08-23),
+  `ework` 29★ (**no license**), `mergeloop` 11★ early GitHub App auto-merge
+  MCP, while `ccpm` 8,521★ (agent skill), `clara` 1,393★ (own `.clara/` MCP
+  board), `beads` 29,838★/`Backlog.md` 7,888★ (own trackers),
+  `shift` 1,418★ (new harness/SQLite/UI), `spec-kitty` 1,796★ (RC workflow)
+  replace state/workflow instead of providing a component. Merge gating has
+  mature primitives (`gh`/GitHub checks + OpenCode native ask) but no
+  adoptable owner-confirm gate; project registry/`list_projects`/state/logs
+  have no needed component; archived >10★ or stale candidates excluded.
+  Minimal dependency set: keep existing OpenCode + `gh` + `git`; add zero new
+  third-party runtime deps by default (optional official `mcp` SDK for
+  protocol layer if stdlib-only rule relaxed; optional read-only
+  `github-mcp-server` via `gh mcp` for agent chat only). Remaining
+  scope WE write is ~1,200–2,200 production LOC + ~600–1,200 test LOC
+  (stdio MCP JSON-RPC server ~250–450 LOC; resolver ~150–300; global config
+  ~100–200; LocalRunner adapter ~150–300; `session_move` ~40–80; global
+  CLI/install/profiles ~150–300; global queue ~100–200 + tests/docs),
+  reusing 6,459 LOC existing core. Pattern (a) MCP-client proxy rejected
+  (meta-MCP, duplicate auth/runtime/state, loses runner guarantees);
+  pattern (b) over existing deps chosen; pattern (c) optional read-only
+  GitHub MCP only.
+- **Decision:** build the thin stdlib MCP adapter/global install/resolver
+  over existing OpenCode + `gh` + `git`; do not adopt foreign queue/board/
+  worktree/orchestrator or MCP-bridge dependencies; optional official MCP
+  Python SDK only if owner accepts its dependency weight, never vendored;
+  optional read-only GitHub MCP in interactive agent config only; run the
+  proposal §12 OpenCode probe before implementation.
+
 ## Active hypotheses
 
 (none beyond the above)

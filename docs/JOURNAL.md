@@ -3,6 +3,56 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-25 — Research: adoptable maintained >10★ MCP components for the local-lane MCP server
+
+- Researched whether the planned global local-lane MCP server
+  (`docs/plans/2026-12-25-local-lane-mcp-server.md` in the main checkout; not
+  modified here) can be built mostly on top of maintained components with
+  **>10 GitHub stars**, under the owner's no-meta-MCP and composition
+  constraints. Report:
+  [`docs/research/2026-12-25-adoptable-maintained-mcp-dependencies.md`](research/2026-12-25-adoptable-maintained-mcp-dependencies.md);
+  hypothesis `docs/HYPOTHESES.md` H-011 (follow-up to H-010, which is not
+  rewritten).
+- Method: primary sources only — GitHub REST metadata/releases/search, raw
+  README/docs/source via GitHub API for shortlisted and missed candidates
+  (`worktrunk` 13,123★, `github-mcp-server` 35,520★/`gh-mcp` 55★, official
+  MCP Python SDK 25,244★/FastMCP 29,111★, `opencode-mcp` 179★/`nosolosoft`
+  16★, `loope` 14★, `ework` 29★, `mergeloop` 11★, `ccpm` 8,521★, `clara`
+  1,393★, `shift` 1,418★, `spec-kitty` 1,796★, `treehouse`/`wtp`/`git-wt`,
+  `beads` 29,838★/`Backlog.md` 7,888★, OpenCode 235,996★, `gh` 47,777★,
+  archived/stale >10★ repos), plus read-only review of
+  `src/autopilot_lane/` (`LocalRunner`, `opencode_server.py`, `config.py`),
+  all accessed 2026-12-25. No tools installed/executed, no runtime probe, no
+  external side effects. Stars/push dates are an API snapshot.
+- Finding: mature >10★ options exist for worktrees (worktrunk / cyanheads
+  git-mcp-server), OpenCode control (OpenCode itself; opencode-mcp is a
+  duplicate Node bridge with its own job store), MCP protocol (official
+  `modelcontextprotocol/python-sdk`, large dependency tree; FastMCP overkill),
+  and GitHub primitives (`gh` already used; github-mcp-server official).
+  **No** mature >10★ drop-in covers the label-queue → worktree → headless
+  OpenCode → draft PR → owner-confirmed-merge contract with GitHub labels as
+  the only state: `loope` is Claude-only/single-repo/no-MCP, `ework` has no
+  license, `mergeloop` is an early GitHub-App auto-merge service, and
+  `ccpm`/`clara`/`beads`/`Backlog.md`/`shift`/`spec-kitty` replace the
+  workflow/state/UI. Project registry/`list_projects`/runner state need no
+  component; merge gating keeps runner logic.
+- Composition verdict: pattern (a) MCP-client proxy rejected (meta-MCP,
+  duplicate auth/runtimes/state, loses runner guarantees); pattern (b) over
+  already-required OpenCode + `gh` + `git` chosen; pattern (c) optional
+  read-only GitHub MCP (`gh mcp --read-only`) in interactive agent config
+  only, never in the headless worker.
+- Recommendation: keep OpenCode + `gh` + `git`; add zero new third-party
+  runtime deps by default (optional official `mcp` SDK if owner relaxes the
+  stdlib-only rule, isolated global install, never vendored). Remaining
+  scope: ~1,200–2,200 production LOC + ~600–1,200 test LOC (stdio MCP
+  server, resolver/aliases/registry, global config/profiles/CLI, LocalRunner
+  adapter, `session_move` method, global queue scanner) over the existing
+  6,459 LOC core; run the proposal §12 OpenCode probe first.
+- Verified: docs-only change; `scripts/autopilot check` passed (self-hosted
+  v0.5.11, 19/19 generated files up to date);
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` passed (252 tests,
+  OK). Report is untracked in the worktree until committed.
+
 ## 2026-12-25 — Revision: MCP survey aligned with owner-clarified local-lane goal
 
 - Revised
