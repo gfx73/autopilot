@@ -256,6 +256,7 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn("--route cloud", agent)
         self.assertIn("worktree", agent)
         self.assertNotIn("/ship", agent)
+        self.assertIn("no native `/merge` command", agent)
         self.assertNotIn("--detach", agent)
         self.assertNotIn("--notify", agent)
         self.assertNotIn("{{PROTECTED_PATHS_ASK}}", agent)
@@ -311,6 +312,9 @@ class VendorAndSyncTests(SyncTestBase):
         self.assertIn(f"BOT_REF='{DEFAULT_TELEGRAM_BOT_REF}'", setup_bot)
         self.assertIn("PROJECTS_ROOT='~/opencode'", setup_bot)
         for removed in (
+            "AUTOPILOT_PROJECT_ROOTS",
+            "AUTOPILOT_POLL_MS",
+            "AUTOPILOT_STATE_PRUNE_DAYS",
             "AUTOPILOT_NOTIFY_MODE",
             "AUTOPILOT_HEARTBEAT_SECONDS",
             "AUTOPILOT_JOB_CATCHUP_MINUTES",
@@ -498,6 +502,9 @@ class VendorAndSyncTests(SyncTestBase):
         setup_bot = (self.consumer / "scripts" / "setup-telegram-bot.sh").read_text(encoding="utf-8")
         self.assertIn("BOT_REPO='example/fork-bot'", setup_bot)
         self.assertIn("BOT_REF='v0.31.2-autopilot.7'", setup_bot)
+        self.assertNotIn("AUTOPILOT_PROJECT_ROOTS", setup_bot)
+        self.assertNotIn("AUTOPILOT_POLL_MS", setup_bot)
+        self.assertNotIn("AUTOPILOT_STATE_PRUNE_DAYS", setup_bot)
         self.assertNotIn("AUTOPILOT_NOTIFY_MODE", setup_bot)
         self.assertNotIn("AUTOPILOT_HEARTBEAT_SECONDS", setup_bot)
         self.assertIsNone(re.search(r"(?<!\$)\{\{[A-Za-z_][A-Za-z0-9_]*\}\}", setup_bot))
@@ -732,6 +739,7 @@ class AgentProfileTests(SyncTestBase):
             "AUTOPILOT_TASK_MODE",
             "scripts/autopilot-local dispatch",
             "scripts/autopilot-local merge",
+            "no native `/merge` command",
             "--route cloud",
             "worktree",
         ):

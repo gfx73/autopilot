@@ -34,7 +34,7 @@ DEFAULT_LAYOUT: dict[str, str] = {
 }
 
 DEFAULT_TELEGRAM_BOT_REPO = "gfx73/opencode-telegram-bot"
-DEFAULT_TELEGRAM_BOT_REF = "v0.31.0-autopilot.3"
+DEFAULT_TELEGRAM_BOT_REF = "v0.31.0-autopilot.8"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,

@@ -200,8 +200,8 @@ actions. Do not force-push or reset/discard the owner's work unintentionally.
   main checkout state.
 - Owner-requested merge (interactive only): when the owner explicitly asks in
   this chat to merge a specific PR (for example «мержи PR #16» in natural
-  language, or the Telegram bot's native `/merge 16` command with inline
-  confirmation, which invokes the same runner merge directly), prefer
+  language; the Telegram bot fork has no native `/merge` command, so such
+  requests simply reach you as chat), prefer
   `scripts/autopilot-local merge <PR number|URL|branch>` (add `--squash` or
   `--no-wait` only if the owner asks). The command refuses fork, closed,
   already-merged, or non-default-base PRs unless `--base` is explicitly given,

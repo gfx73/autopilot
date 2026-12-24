@@ -219,9 +219,9 @@ class TelegramSetupTests(unittest.TestCase):
         self.assertIn(f"PROJECT_FOLDERS_INCLUDE={self.home}/opencode\n", content)
         self.assertIn("TASK_LIMIT=10\n", content)
         self.assertIn("SCHEDULED_TASK_EXECUTION_TIMEOUT_MINUTES=180\n", content)
-        self.assertIn(f"AUTOPILOT_PROJECT_ROOTS={self.home}/opencode\n", content)
-        self.assertIn("AUTOPILOT_POLL_MS=1000\n", content)
-        self.assertIn("AUTOPILOT_STATE_PRUNE_DAYS=14\n", content)
+        self.assertNotIn("AUTOPILOT_PROJECT_ROOTS", content)
+        self.assertNotIn("AUTOPILOT_POLL_MS", content)
+        self.assertNotIn("AUTOPILOT_STATE_PRUNE_DAYS", content)
         for removed in (
             "AUTOPILOT_NOTIFY_MODE",
             "AUTOPILOT_HEARTBEAT_SECONDS",
@@ -629,6 +629,9 @@ class TemplateRenderingTests(unittest.TestCase):
         self.assertIn("BOT_REF='v0.31.2-autopilot.7'", script)
         self.assertIn("PROJECTS_ROOT='~/opencode'", script)
         for removed in (
+            "AUTOPILOT_PROJECT_ROOTS",
+            "AUTOPILOT_POLL_MS",
+            "AUTOPILOT_STATE_PRUNE_DAYS",
             "AUTOPILOT_NOTIFY_MODE",
             "AUTOPILOT_HEARTBEAT_SECONDS",
             "AUTOPILOT_JOB_CATCHUP_MINUTES",

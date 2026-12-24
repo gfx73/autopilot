@@ -3,6 +3,39 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-24 — Issue #42: bot pin v0.31.0-autopilot.8, simplified architecture docs
+
+- Bumped the default Telegram bot pin to released tag
+  `v0.31.0-autopilot.8` in `src/autopilot_lane/config.py`
+  (`DEFAULT_TELEGRAM_BOT_REF`), `autopilot.config.json`, and synced generated
+  `scripts/setup-telegram-bot.sh`; updated current docs/examples (`AGENTS.md`,
+  `README.md`, `docs/AUTOPILOT.md`, `docs/FRAMEWORK.md`). Removed stale
+  `AUTOPILOT_PROJECT_ROOTS`/`AUTOPILOT_POLL_MS`/`AUTOPILOT_STATE_PRUNE_DAYS`
+  lines from the setup env template (the bot no longer parses `AUTOPILOT_*`
+  job config).
+- Documented the final simplified architecture from framework PRs #39/#41
+  and bot PRs #8/#9/#10/#11/#12 (releases through `v0.31.0-autopilot.8`):
+  the Python runner is the single local executor (isolated worktree + GitHub
+  issue queue, dispatch default queue, owner-confirmed merge as runner
+  command/agent tool; no detach/jobs/cycle/legacy modes); the Telegram bot
+  fork is a generic OpenCode client consuming optional generic `sessionUi`
+  metadata (origin/interactive/tags), grouping task sessions under origin
+  chats in unified `/sessions`/`/recent`, showing read-only missing-folder
+  sessions with blocked continuation, suppressing permission/question/background
+  noise for `sessionUi.interactive === false`, keeping generic owner-confirmed
+  session deletion, and removing `/jobs`, `/job`, `/ship`, `/merge` commands,
+  Autopilot job monitoring/journal/config, and `AUTOPILOT_*` job env. Removed
+  stale native `/merge` claims from current docs/agent prompts; Telegram owner
+  merges are described as natural-language requests to the interactive agent
+  (permission-ask/runner safety), and setup/migration verification uses
+  `/status`, `/sessions`, `/recent`, `/messages`, `/settings`.
+- Tests: extended setup/config sync assertions that removed `AUTOPILOT_*` job
+  env keys are not written/rendered; added an agent prompt assertion that the
+  bot has no native `/merge` command; kept central pin assertions green.
+  Verified: `scripts/autopilot sync`, `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v` (252 tests OK).
+  No manual edits to `.github/workflows/`, VISION/ROADMAP, or vendored files.
+
 ## 2026-12-24 — Issue #40: worktree+queue single local executor, legacy modes/jobs removed
 
 - Removed legacy local runner modes and background job machinery: deleted
