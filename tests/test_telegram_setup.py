@@ -1,4 +1,5 @@
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -26,6 +27,16 @@ FAKE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 def write_executable(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
+
+
+def assert_valid_plist(test: unittest.TestCase, path: Path) -> dict:
+    try:
+        with path.open("rb") as fh:
+            data = plistlib.load(fh)
+    except Exception as exc:  # noqa: BLE001 - surface the parse error in the assertion
+        test.fail(f"invalid plist {path}: {exc}")
+    test.assertIsInstance(data, dict)
+    return data
 
 
 class TelegramSetupTests(unittest.TestCase):
@@ -123,6 +134,20 @@ class TelegramSetupTests(unittest.TestCase):
             "#!/bin/sh\n"
             'printf \'launchctl %s\\n\' "$*" >> "${FAKE_LOG:-/dev/null}"\n'
             "exit 0\n",
+        )
+        # Cross-platform stand-in for macOS plutil used by install-launchd.sh;
+        # validates the rendered plist with the stdlib parser.
+        write_executable(
+            self.fake_bin / "plutil",
+            "#!/usr/bin/env python3\n"
+            "import plistlib, sys\n"
+            "path = sys.argv[-1]\n"
+            "try:\n"
+            "    with open(path, 'rb') as fh:\n"
+            "        plistlib.load(fh)\n"
+            "except Exception as exc:\n"
+            "    print(f'{path}: {exc}', file=sys.stderr)\n"
+            "    sys.exit(1)\n",
         )
 
     def tearDown(self) -> None:
@@ -522,8 +547,7 @@ class TelegramSetupTests(unittest.TestCase):
             f"<string>{custom_home}/bin/opencode-telegram-autopilot</string>",
             content,
         )
-        lint = subprocess.run(["/usr/bin/plutil", "-lint", str(plist)], text=True, capture_output=True, check=False)
-        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+        assert_valid_plist(self, plist)
 
     def _copy_repo_tooling(self) -> Path:
         repo = self.home / "temp-repo"
@@ -568,8 +592,7 @@ class TelegramSetupTests(unittest.TestCase):
         self.assertIn(f"<string>{self.home}/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot</string>", content)
         self.assertIn("<string>start</string>", content)
         self.assertIn(f"<string>{LABEL}</string>", content)
-        lint = subprocess.run(["/usr/bin/plutil", "-lint", str(plist)], text=True, capture_output=True, check=False)
-        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+        assert_valid_plist(self, plist)
         calls = self.log_text()
         self.assertIn("launchctl bootout gui/", calls)
         self.assertIn(f"launchctl bootstrap gui/", calls)
@@ -595,8 +618,7 @@ class TelegramSetupTests(unittest.TestCase):
         plist = self._find_plist()
         content = plist.read_text(encoding="utf-8")
         self.assertIn(f"<string>{self.home}/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot</string>", content)
-        lint = subprocess.run(["/usr/bin/plutil", "-lint", str(plist)], text=True, capture_output=True, check=False)
-        self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+        assert_valid_plist(self, plist)
         calls = self.log_text()
         self.assertIn("launchctl bootstrap gui/", calls)
         self.assertIn(LABEL, calls)
@@ -652,8 +674,7 @@ class TemplateRenderingTests(unittest.TestCase):
             self.assertIn(f"<string>{tmp_home}/.local/share/autopilot/opencode-telegram-bot/bin/opencode-telegram-autopilot</string>", rendered)
             self.assertIn("<string>start</string>", rendered)
             self.assertIn(f"<string>{LABEL}</string>", rendered)
-            lint = subprocess.run(["/usr/bin/plutil", "-lint", str(plist_path)], text=True, capture_output=True, check=False)
-            self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+            assert_valid_plist(self, plist_path)
 
 
 if __name__ == "__main__":

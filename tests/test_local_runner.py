@@ -239,7 +239,7 @@ class LocalRunnerTestBase(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.remote = self.root / "remote.git"
         self.repo = self.root / "repo"
-        subprocess.run(["git", "init", "--bare", "-q", str(self.remote)], check=True)
+        subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(self.remote)], check=True)
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
         (self.repo / ".gitignore").write_text(".autopilot/\n__pycache__/\n", encoding="utf-8")
         (self.repo / "AGENTS.md").write_text("# test\n", encoding="utf-8")
