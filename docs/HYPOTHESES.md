@@ -292,23 +292,30 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   and update the baseline pin; consider reverting or simplifying read-only and
   deletion features if the owner does not require them.
 
-### H-010 — Existing MCP/OSS tools cover the local-lane pieces but not the proposed global sticky-project MCP flow
-- **Status:** validated (survey scope: 2026-12-25; stars/activity are a GitHub
-  API snapshot, no tools installed or benchmarked)
-- **Why it matters:** the proposal proposes a global local-lane MCP server over
-  `LocalRunner` with project resolution, an issue-label queue, blocking
-  worktree execution, and owner-confirmed merge; before building it we need to
-  know whether this already exists off the shelf.
+### H-010 — Existing MCP/OSS tools cover the local-lane pieces but not the proposed global MCP adapter over LocalRunner
+- **Status:** validated (survey scope: 2026-12-25, revised 2026-12-25 per owner
+  clarification; stars/activity are a GitHub API snapshot, no tools installed or
+  benchmarked)
+- **Why it matters:** the proposal is a single globally installed local-lane MCP
+  server over `LocalRunner`, available in any project session (default project
+  = session workspace/cwd; explicit project argument/alias to switch), with an
+  issue-label queue, blocking worktree execution, and owner-confirmed merge;
+  before building it we need to know whether this already exists off the shelf.
 - **Hypothesis:** git worktree isolation, headless coding-agent dispatch,
-  issue-label → worktree → PR automation, MCP wrappers, permission/publish
-  grants, and merge gating all exist in existing OSS/hosted tools, but no
-  single surveyed tool provides cwd-independent sticky project resolution over
-  one global MCP server plus a blocking full-pipeline `worktree` call and the
-  Autopilot runner safety contract.
+  issue-label → worktree → PR automation, per-session/per-call project selection
+  (session workspace/cwd + explicit project path/alias), MCP wrappers,
+  permission/publish grants, and merge gating all exist in existing OSS/hosted
+  tools, but no single surveyed tool provides one globally installed MCP
+  adapter over the Autopilot `LocalRunner` (worker profile/task mode, claim
+  labels, stacked bases, owner-confirmed merge) with a blocking full-pipeline
+  `worktree` call returning a structured result, no job store, and no
+  per-project vendoring.
 - **Method:** primary-source survey (GitHub REST metadata + READMEs/source/docs
   fetched via GitHub API; official OpenCode/MCP/Claude Code/OpenAI Codex/GitHub
   Copilot/OpenHands/Jules docs; Vibe Kanban shutdown notice; Conductor site)
-  on 2026-12-25. Full report:
+  on 2026-12-25; report revised 2026-12-25 per owner clarification of the
+  proposal goal (no new web research; survey facts/sources/star counts/access
+  dates preserved). Full report:
   [`docs/research/2026-12-25-existing-mcp-worktree-orchestrators.md`](research/2026-12-25-existing-mcp-worktree-orchestrators.md).
 - **Result:** validated (survey, 2026-12-25). Commoditized: worktrees (Claude
   Code `--worktree`, Codex worktrees, OpenCode host tools; `cyanheads/git-mcp-server`
@@ -319,24 +326,33 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   no-license multi-project web/daemon/OpenCode; MergeLoop build lane + MCP),
   and cloud issue→PR (GitHub Copilot cloud agent via issue assign and GitHub
   MCP `assign_copilot_to_issue`, Jules `jules` label, OpenHands resolver,
-  Claude Code cloud/Actions, Codex Cloud). No surveyed tool covers: sticky
-  cwd-independent project resolver from one chat, one global MCP server over
-  the Autopilot runner's worker/task-mode/owner-merge guarantees, blocking
-  full-pipeline MCP execution with no job store (existing tools use async
-  run IDs/Tasks/polling; MCP 2025-11-25 Tasks exist), or single-install/no
-  vendoring. Closest description-matching repo
+  Claude Code cloud/Actions, Codex Cloud). Project selection itself is
+  standard/non-novel: session workspace/cwd default + explicit project
+  path/alias override, with a `projects_root` registry only for `list_projects()`
+  and alias hints (no silent guessing); comparable to `cyanheads/git-mcp-server`
+  (`path` arg → session dir → roots → launch dir) and OpenCode per-directory
+  local MCP servers. No surveyed tool covers: one global MCP adapter over the
+  Autopilot runner's worker/task-mode/claim-label/stacked-base/owner-merge
+  guarantees, blocking full-pipeline MCP execution with no job store (existing
+  tools use async run IDs/Tasks/polling; MCP 2025-11-25 Tasks exist), or
+  single-install/no vendoring. Closest description-matching repo
   `TNwkrk/claude-codex-bridge` is empty; `shivrajansingh/opencode-mcp-server`
   is unverified (Glama listing, GitHub API 404). OpenCode docs confirm local
-  MCP servers default `cwd` to the workspace, run per-directory unless
-  `pool: true`, pooled connections have no roots, tool calls carry
+  MCP servers default `cwd` to the workspace and run per-directory unless
+  `pool: true` (so do not pool across workspaces when relying on cwd/roots;
+  pooled connections have no roots), tool calls carry
   `_meta["ai.opencode/sessionID"]`, elicitation forms and per-tool permission
   rules exist, and default execution timeout is 12h (version-dependent).
 - **Decision:** build the thin MCP adapter over `LocalRunner` (no wholesale
-  adoption, no job store); borrow patterns from `issue-runner`, `loope`,
-  `ework`, `HarflowMCP`/`Agent-Harness`, `cyanheads/git-mcp-server`, and
-  `AlaeddineMessadi/opencode-mcp`; first run an empirical OpenCode probe for
-  cwd/roots/sessionID/permission/timeout behavior (proposal §12 open questions)
-  before implementation.
+  adoption, no job store); select the project from the session workspace/cwd by
+  default with explicit project argument/alias switching in the current
+  session and clear errors for missing/unconfigured/ambiguous projects
+  (`projects_root` only for `list_projects()`/aliases); borrow patterns from
+  `issue-runner`, `loope`, `ework`, `HarflowMCP`/`Agent-Harness`,
+  `cyanheads/git-mcp-server`, and `AlaeddineMessadi/opencode-mcp`; first run an
+  empirical OpenCode probe for per-workspace cwd/roots/sessionID/permission/
+  timeout behavior without pooling across workspaces (proposal §12 open
+  questions) before implementation.
 
 ## Active hypotheses
 

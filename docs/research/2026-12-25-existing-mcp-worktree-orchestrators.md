@@ -5,8 +5,18 @@
   `local/research-survey-existing-mcp-servers-and-adjacent-open-so-20261225`)
 - **Proposal reviewed:** `docs/plans/2026-12-25-local-lane-mcp-server.md`
   (owner proposal in the main checkout; not present in this worktree).
-- **Status:** survey complete; documentation/research only, no code changes, no
-  tool installation, no external side effects.
+- **Status:** survey complete; revised 2026-12-25 per owner clarification;
+  documentation/research only, no code changes, no tool installation, no
+  external side effects.
+- **Revision note (2026-12-25, owner clarification):** the owner clarified the
+  proposal goal in `docs/plans/2026-12-25-local-lane-mcp-server.md`: the flow
+  should simply be available in any project session (default target project =
+  the session workspace/cwd; switching happens only by explicit owner
+  instruction/project argument; the `projects_root` registry is only for
+  `list_projects()` and alias resolution/hints). It is **not** a
+  cwd-independent global chat, automatic cross-repo routing, or a global sticky
+  project resolver. This revision corrects novelty/verdict wording accordingly;
+  all survey facts, sources, star counts and access dates are unchanged.
 - **Hypothesis:** `docs/HYPOTHESES.md` **H-010**.
 
 ## Question
@@ -20,8 +30,9 @@ shelf? Survey existing MCP servers and adjacent open-source tools for:
    worktrees and open draft PRs;
 3. issue-queue driven automation (`approved` issue → claim → worktree → PR)
    exposed over MCP or a global daemon;
-4. project resolution / multi-repo orchestration from one global chat
-   (cwd-independent, sticky project);
+4. project selection for a global MCP server (per-session workspace/cwd
+   default, explicit project override, optional registry for listing/aliases)
+   and multi-repo orchestration;
 5. blocking task execution over MCP with permission gating and merge gating.
 
 For each relevant tool: repo URL, maturity/stars/activity, what it does,
@@ -55,16 +66,21 @@ scratch.
 | 1 | Worktree lifecycle / isolated task branch | Claude Code `--worktree`, Codex worktrees, OpenCode worktree tools, Vibe Kanban/Paradev/Sculptor, many worktree MCP servers, `cyanheads/git-mcp-server` |
 | 2 | Dispatch headless agent → worktree → draft PR | HarflowMCP, Agent-Harness, Vestigial `proxenos`/agent-supervisor, issue-runner, Vibe Kanban, Sculptor, cloud agents |
 | 3 | Issue-queue driven automation (`label → claim → worktree → PR`) via MCP/global daemon | `loope`, `issue-runner`, `ework`, MergeLoop build lane, OpenHands resolver, Copilot/Jules/Claude Code/GitHub Actions |
-| 4 | Project resolution/multi-repo from one global chat (cwd-independent, sticky) | partial only: OpenCode multi-directory server, MCP Roots, `cyanheads` roots fallback, Vibe Kanban MCP context, Paradev/taba UIs |
+| 4 | Project selection per session (workspace/cwd default + explicit project override) and multi-repo listing/orchestration | standard/non-novel: OpenCode per-directory local MCP `cwd` + MCP Roots, `cyanheads` resolution precedence, `AlaeddineMessadi/opencode-mcp` `directory` arg, Vibe Kanban cwd context, Paradev/taba/ework multi-project UIs |
 | 5 | Blocking MCP execution + permission gating + merge gating | MCP protocol supports long calls/Tasks/elicitation; issue-runner, MergeLoop, Agent-Harness, Harflow, OpenCode permissions; no single tool combines all as proposed |
 
 **Bottom line:** Every individual capability exists in open-source projects or
-hosted products, and several projects combine most of 1+2+3 or 1+2+5. No
-surveyed tool implements the full proposal — especially sticky cwd-independent
-project resolution over a single global MCP server, the single blocking
-`worktree` call for the whole pipeline, and the specific Autopilot runner
-safeguards plus owner-confirmed merge. The proposal is mostly a novel
-integration around commoditized parts, not a novel workflow category.
+hosted products, and several projects combine most of 1+2+3 or 1+2+5. Project
+selection itself is standard: defaulting to the session workspace/cwd and
+allowing an explicit project path/alias (with a registry only for
+`list_projects()`/aliases) follows the same per-session pattern as OpenCode
+per-directory local MCP servers and `cyanheads/git-mcp-server`'s resolution
+precedence. No surveyed tool implements the full proposal — especially a single
+global MCP adapter over the Autopilot `LocalRunner` preserving its worker/task-
+mode/label/stacked-base/owner-confirmed-merge guards, the single blocking
+`worktree` call for the whole pipeline, and single global installation with no
+per-project vendoring. The proposal is mostly a novel integration around
+commoditized parts, not a novel workflow category.
 
 ---
 
@@ -83,10 +99,13 @@ integration around commoditized parts, not a novel workflow category.
   Repository-scoped tools resolve `path` argument → `git_set_working_dir`
   session repo → MCP client `roots` (when unique) → stdio launch directory.
 - **Overlap:** directly covers proposal feature 1 and shows a practical,
-  standards-based (MCP `roots`) project resolution pattern.
+  standards-based (MCP `roots`) project resolution pattern: `path` argument →
+  persisted session working dir → unique MCP root → launch directory. The
+  proposal's session-cwd default + explicit project argument mirrors this
+  standard precedence (with `projects_root` used only for listing/aliases).
 - **Shortfalls:** no agent dispatch, headless sessions, GitHub issues/claims,
-  PR creation, merge gating, or project registry/sticky chat context. It is a
-  tool surface, not an Autopilot workflow.
+  PR creation, merge gating, or multi-project registry/`list_projects` beyond
+  resolving one repo at a time. It is a tool surface, not an Autopilot workflow.
 
 ### Official reference `mcp-server-git` (`modelcontextprotocol/servers/src/git`)
 
@@ -100,7 +119,8 @@ integration around commoditized parts, not a novel workflow category.
   path handling around `--repository`/worktree roots.
 - **Overlap:** basic git and branch operations only.
 - **Shortfalls:** no worktree lifecycle tool in the README; no agent dispatch,
-  issues, PRs, or project resolution. Not a fit for feature 1 beyond branches.
+  issues, PRs, or project selection/registry. Not a fit for feature 1 beyond
+  branches.
 
 ### `joaopaulopresa/worktree-mcp`
 
@@ -189,9 +209,9 @@ it.
   permission/publish grants, durable task recovery, progress). Closest thing to
   a generic "dispatch coding tasks over MCP with approval gating" found.
 - **Shortfalls:** no GitHub issue queue/claim labels, no built-in draft-PR
-  workflow, no project registry/sticky multi-project chat resolution, no merge
-  action at all (publish only grants agent commands). Pre-release, 0★, no
-  independent adoption evidence.
+  workflow, no multi-project registry/`list_projects` or per-session project
+  switching, no merge action at all (publish only grants agent commands).
+  Pre-release, 0★, no independent adoption evidence.
 
 ### `vutl/Agent-Harness` (`ah`) — multi-agent task pipeline with MCP surface (very early)
 
@@ -212,8 +232,9 @@ it.
   PR/CI, merge policy, approval separation); `ah orchestrate` adds
   graph/DAG/write-set/lease governance.
 - **Shortfalls:** single project per run (`cd your-repo`), no GitHub issue
-  queue, no project registry/multi-repo chat, no draft-PR-specific behavior
-  documented, MCP API is async run-id based not blocking, 0★ and brand new.
+  queue, no multi-project registry/`list_projects`, no draft-PR-specific
+  behavior documented, MCP API is async run-id based not blocking, 0★ and
+  brand new.
 
 ### `ironheart122/proxenos`
 
@@ -229,7 +250,8 @@ it.
 - **Overlap:** features 1, 2, 5 (worktree isolation, dispatch contract,
   verification, permission boundaries).
 - **Shortfalls:** no GitHub issue queue, PR creation, merge gating, or
-  multi-project/global chat. Codex-only workers; very small project.
+  multi-project registry/per-session project selection. Codex-only workers;
+  very small project.
 
 ### `zriyox/agent-supervisor-mcp` (formerly codex-supervisor-mcp)
 
@@ -243,7 +265,8 @@ it.
 - **Overlap:** features 1, 2, 5 (isolation, acceptance checks, landing gate,
   async polling), useful contract ideas.
 - **Shortfalls:** no GitHub issue/PR automation or merge, no project
-  registry/multi-repo chat, no blocking full pipeline; tiny.
+  registry/session-scoped multi-project selection, no blocking full pipeline;
+  tiny.
 
 ### `bestony/herdr-dispatch`
 
@@ -254,7 +277,7 @@ it.
   (codex/opencode/antigravity), supervised on a timer until verified/pushed/PR.
 - **Overlap:** features 1 + 2 (worktree lanes, push/PR after verification).
 - **Shortfalls:** plugin for Claude Code only, no MCP surface, no GitHub issue
-  queue, global daemon, or project resolution; small.
+  queue, global daemon, or project selection/registry; small.
 
 ### `EschatiaLabs/reevesagents`
 
@@ -287,7 +310,8 @@ it.
 - **Shortfalls:** README explicitly warns independent sessions do not isolate
   filesystem changes ("Use separate project directories or Git worktrees");
   no worktree lifecycle, GitHub issue queue, PR creation, or merge gating; no
-  sticky chat project resolver. Not a drop-in for the local lane.
+  `list_projects` registry or session-context project switching beyond the
+  explicit `directory` argument. Not a drop-in for the local lane.
 
 ### Worktree/orchestrator MCP servers that could not be verified
 
@@ -332,10 +356,11 @@ hosted agents do too.
   agent, PR, label claim, failure parking, no job store). Strong evidence that
   label-driven stateless queue + worktree + PR is already off the shelf.
 - **Shortfalls:** no MCP server; Claude Code only (not OpenCode); each daemon
-  targets one repo (`repoPath`/`repoSlug`), so no per-chat sticky project
-  resolver or single MCP over many projects; no merge automation/merge gating;
-  custom label state machine (`ai-*`) not GitHub `approved`/`local`; last push
-  2026-08-23 (less active than newer entrants).
+  targets one repo via explicit `repoPath`/`repoSlug`, so not one global MCP
+  server over many projects (no session-cwd project selection or
+  `list_projects` registry); no merge automation/merge gating; custom label
+  state machine (`ai-*`) not GitHub `approved`/`local`; last push 2026-08-23
+  (less active than newer entrants).
 
 ### `iamnotdou/issue-runner` — MCP server + per-issue worktrees + AI review gate
 
@@ -359,10 +384,10 @@ hosted agents do too.
 - **Overlap:** features 1, 2, 3 (MCP-driven issue queue/worktree/PR), 5
   (destructive merge tool + AI review gate + read-only worker sessions).
 - **Shortfalls:** per-repo MCP server registration (`issues -C ~/path/to/repo
-  mcp`), not global multi-project or sticky; Claude Code only; async/start +
-  poll model, not one blocking worktree call; MCP tools do not create issue
-  labels (`approved`/`local-wip`), state lives in `~/.issue-runner`; 0★ and
-  days old.
+  mcp`), not a single global multi-project MCP server with session-cwd project
+  selection; Claude Code only; async/start + poll model, not one blocking
+  worktree call; MCP tools do not create issue labels
+  (`approved`/`local-wip`), state lives in `~/.issue-runner`; 0★ and days old.
 
 ### `ranxianglei/ework` — multi-project issue board + worktree daemon, no MCP
 
@@ -380,8 +405,8 @@ hosted agents do too.
 - **Overlap:** features 1, 2, 3, and part of 4 at the daemon/board level;
   OpenCode runtime matches the local lane; multi-project issue feed and
   per-project settings are close to the proposed global queue + registry.
-- **Shortfalls:** no MCP server/global-chat resolver; browser board + message
-  bus architecture rather than cwd/sticky project chat; heavier stack
+- **Shortfalls:** no MCP server; browser board + message bus architecture
+  rather than an OpenCode session-cwd MCP server; heavier stack
   (Docker/Bun/web/mirror/router); **no license file** (cannot legally adopt
   without owner permission from author); Chinese-first documentation; merge
   behavior and draft-PR status not verified from docs; tiny project.
@@ -411,8 +436,8 @@ hosted agents do too.
   MergeLoop service; build lane opens a regular PR and the queue can auto-merge
   ("dark merge" governed by review + branch rules), unlike owner-confirmed
   merge; MCP build-lane protocol is claim/heartbeat async, not blocking; no
-  sticky project resolver; early and small; agent CLIs Claude Code/Codex, not
-  OpenCode.
+  local-project registry/session-cwd project selection; early and small; agent
+  CLIs Claude Code/Codex, not OpenCode.
 
 ### `lcorneliussen/taba` — multi-repo worktree collections (adjacent, feature 4)
 
@@ -426,7 +451,7 @@ hosted agents do too.
 - **Overlap:** feature 4 multi-repo task workspaces (per-repo worktrees in one
   task folder) and feature 1.
 - **Shortfalls:** no MCP server, no coding-agent queue/dispatch, no GitHub issue
-  claim/PR automation, no chat/sticky project resolution; small.
+  claim/PR automation, no session-scoped MCP project selection/registry; small.
 
 ### `djm204/frankenbeast` (long tail)
 
@@ -465,7 +490,7 @@ they are not local Mac/MCP/OpenCode runners.
   - Shortfalls: not local, not self-hosted, no owner-local worktree/runner;
     merge is reviewed/approved by humans in GitHub (branch protection), not an
     owner-confirmed MCP merge tool; cannot choose OpenCode worker profile or
-    local config; no sticky local project registry.
+    local config; no local project registry/session-scoped project selection.
 
 - **Google Jules** (proprietary; official docs/changelog).
   - URLs: <https://jules.google/docs/changelog/2025-06-26/>,
@@ -512,8 +537,8 @@ they are not local Mac/MCP/OpenCode runners.
   - Overlap: worktrees, headless agent in worktree, GitHub issue/PR trigger,
     PR creation.
   - Shortfalls: cloud/Actions-hosted not local Mac MCP runner; no label queue
-    or sticky project registry; merge is human/GitHub review; no single MCP
-    server exposing local `LocalRunner` semantics.
+    or local project registry/session-cwd selection; merge is human/GitHub
+    review; no single MCP server exposing local `LocalRunner` semantics.
 
 - **OpenAI Codex** (`openai/codex` + Codex Cloud docs).
   - URLs: <https://github.com/openai/codex>,
@@ -533,8 +558,8 @@ they are not local Mac/MCP/OpenCode runners.
   - Overlap: cloud task workspace → PR; built-in worktrees; PR review/fix;
     feature 1/2.
   - Shortfalls: cloud tasks start from ChatGPT/app/CLI, not a local MCP
-    dispatcher; no local Autopilot runner/permission model; no sticky project
-    resolution over local repos.
+    dispatcher; no local Autopilot runner/permission model; no local project
+    registry/session-cwd project selection over local repos.
 
 ---
 
@@ -561,11 +586,13 @@ they are not local Mac/MCP/OpenCode runners.
   server's current directory.
 - **Overlap:** features 1 + 2 (worktree per task, multi-agent dispatch,
   diff review, PR/merge) and a real MCP surface with context scoping.
-- **Shortfalls:** UI/kanban-centric, not a global chat/Telegram dispatcher;
+- **Shortfalls:** UI/kanban-centric, not a Telegram/OpenCode chat MCP dispatcher;
   GitHub issue queue not built in (local kanban issues; cloud issue tracking
   removed after sunset); MCP requires the Vibe Kanban app/backend running;
-  project context fetched per backend/cwd, not a sticky cross-project chat
-  registry; community-maintained after company shutdown.
+  project context is fetched by the server from the backend using its current
+  directory (same per-directory cwd idea as the proposal's default) but is
+  app-scoped, with no `list_projects` registry or per-session explicit project
+  switch for local repos; community-maintained after company shutdown.
 
 ### `ParadevAI/Paradev` (formerly Superset)
 
@@ -581,11 +608,12 @@ they are not local Mac/MCP/OpenCode runners.
   no OS sandboxing for worktrees.
 - **Overlap:** features 1, 2, and an MCP control-plane surface; multi-project
   grouping in UI.
-- **Shortfalls:** desktop app with project chosen in app/CLI, not one global
-  cwd-independent sticky chat; automations documented for PR events/Linear/
-  Slack rather than GitHub issue-label queue; MCP drives app sessions/terminals
-  rather than wrapping the Autopilot runner safety model; automations are paid;
-  no Telegram/owner-confirmed merge flow.
+- **Shortfalls:** desktop app with project chosen in app/CLI rather than
+  session-workspace cwd + explicit project argument from a global MCP server;
+  automations documented for PR events/Linear/Slack rather than GitHub
+  issue-label queue; MCP drives app sessions/terminals rather than wrapping the
+  Autopilot runner safety model; automations are paid; no
+  Telegram/owner-confirmed merge flow.
 
 ### `imbue-ai/sculptor`
 
@@ -602,7 +630,7 @@ they are not local Mac/MCP/OpenCode runners.
 - **Overlap:** features 1 + 2 (worktree workspaces, agent runs, PR creation),
   partial feature 5 (CI/conflict remediation stopped before merge).
 - **Shortfalls:** no MCP server, no GitHub issue-label queue, no global daemon
-  or sticky project resolution; Mac Apple Silicon/Linux only; very small
+  or session-cwd project selection; Mac Apple Silicon/Linux only; very small
   project; experimental.
 
 ### `Conductor`
@@ -641,7 +669,7 @@ they are not local Mac/MCP/OpenCode runners.
   multi-agent panes.
 - **Overlap:** adjacent agent terminal/UI with PR/branch awareness.
 - **Shortfalls:** README has no worktree creation/lifecycle, no issue queue,
-  agent dispatch API, merge gating, or project resolution; explicitly a
+  agent dispatch API, merge gating, or project selection/registry; explicitly a
   primitive/terminal, not an orchestrator.
 
 ### `terragon-labs/terragon-oss`
@@ -678,7 +706,8 @@ the local-lane workflow.
   visualization, run with `--project-dir`.
 - **Overlap:** task assignment over MCP, multi-agent coordination.
 - **Shortfalls:** no git worktrees, GitHub issue queue, PR/merge automation, or
-  project registry/sticky chat; not a coding-task runner.
+  multi-project registry/session-cwd selection (`--project-dir` is explicit);
+  not a coding-task runner.
 
 ### `lastmile-ai/mcp-agent`
 
@@ -714,15 +743,21 @@ the local-lane workflow.
   isolated CLI subagents and return final results.
 - **Overlap:** spawning other CLI agents as subagents; multi-model review.
 - **Shortfalls:** no worktree management, GitHub issue queue, PR/merge gating,
-  or multi-project chat resolution; not a task-runner pipeline.
+  or multi-project session selection; not a task-runner pipeline.
 
 ---
 
 ## 6. Cross-cutting findings
 
-### 6.1 Project resolution and multi-repo orchestration (feature 4 is the real gap)
+### 6.1 Project selection and multi-repo orchestration (standard per-session context, not a novelty)
 
-Primary protocol/client facts:
+Owner-clarified goal: default target project = the project of the current
+OpenCode session (session workspace/cwd); an explicit owner instruction or
+`project` argument/alias switches the current session to another project; the
+`projects_root` registry is only for `list_projects()` and alias
+resolution/hints, never silent guessing. This is session context, not a
+cwd-independent global chat or a persisted cross-repo sticky resolver. The
+surveyed tools confirm that per-session/per-call project selection is standard:
 
 - **MCP Roots** is the standard mechanism for clients to expose workspace roots
   to servers; a server can call `roots/list`; roots support multiple
@@ -738,28 +773,32 @@ Primary protocol/client facts:
   normalized `<server>_<tool>` name; execution timeout default is 12 hours
   (configurable):
   <https://opencode.ai/docs/mcp-servers/>.
-  This means a globally configured local MCP server may be started per
-  workspace directory (so process cwd is available) but pooling across
-  directories drops roots; the proposal's project-resolution assumptions
-  depend on the installed OpenCode version and pooling setting and were not
-  runtime-tested here.
+  This supports the proposal's default: a globally configured local MCP server
+  is started per workspace directory, so its cwd/launch directory already
+  identifies the session's project. **Pooling caveat:** a pooled server
+  (`pool: true`) has a fixed cwd and no roots, so it cannot use the session
+  workspace/cwd — do not pool across workspaces when relying on the session cwd
+  (or pass/persist the session's workspace explicitly). The probe on the
+  installed OpenCode version should confirm the per-workspace stdio cwd and
+  whether roots/session metadata are available; this was not runtime-tested
+  here.
 - **`cyanheads/git-mcp-server`** resolves repo root as `path` argument →
   persisted session working dir → MCP roots (when unique) → stdio launch dir —
-  a concrete, sensible precedence worth mirroring.
+  a concrete, standard precedence worth mirroring: explicit project argument →
+  session workspace/cwd → clear error (never a silent guess).
 - **Vibe Kanban MCP** loads context from `/api/containers/attempt-context`
   using the server's current directory and offers global vs orchestrator-scoped
-  tools (`get_context`, workspace/orchestrator-session IDs); this is app-scoped
-  context, not sticky multi-project selection from chat.
+  tools (`get_context`, workspace/orchestrator-session IDs) — app-scoped
+  per-directory context, the same general idea as session-cwd selection.
 - **Paradev/Vibe Kanban/ework** group multiple projects in their own UIs;
   **taba** models one task across multiple repositories via worktree
   collections; **Agent-MCP** takes `--project-dir`; **AlaeddineMessadi/opencode-mcp**
-  takes an absolute `directory` per project-scoped tool call.
-- No surveyed tool implements a **sticky project chosen once in chat, persisted
-  across sessions, resolved for cwd-independent dispatch and mutation** (and
-  especially not one that refuses silent guessing on ambiguity outside an app
-  UI). That part of the proposal is genuinely novel/underserved. The protocol
-  primitives (MCP roots, OpenCode per-directory local server/session ID
-  metadata, elicitation) exist to build it.
+  takes an absolute `directory` per project-scoped tool call. Explicit project
+  targeting is common; no surveyed tool implements the exact Autopilot
+  integration (a single globally installed MCP adapter over `LocalRunner` with
+  its runner guards). Treating the `projects_root` scan as a hint/list source
+  and refusing silent guessing is a sensible safety rule consistent with
+  `cyanheads`'s explicit precedence, not a novel capability.
 
 ### 6.2 Blocking execution over MCP vs async jobs/Tasks
 
@@ -846,23 +885,26 @@ tool.**
 
 - **Yes, mostly commoditized:** isolated worktree per task, headless coding
   agent execution in that worktree, issue label/mention/assignment → agent →
-  branch → PR, AI review + merge gating, and MCP wrappers around git/agents all
-  exist today in multiple open-source projects (`loope`, `issue-runner`,
-  `ework`, MergeLoop, HarflowMCP, Agent-Harness, Vibe Kanban, Paradev,
-  Sculptor, `cyanheads/git-mcp-server`) and hosted platforms (Copilot cloud
-  agent, Jules, Claude Code cloud/GitHub Actions, Codex Cloud, OpenHands).
-  The label-driven daemon with no database (`loope`) is particularly close to
-  the proposal's queue philosophy, and `issue-runner` is particularly close to
-  its MCP side.
+  branch → PR, AI review + merge gating, MCP wrappers around git/agents, and
+  per-session/per-call project selection (session cwd, explicit path/alias
+  argument, MCP roots) all exist today in multiple open-source projects
+  (`loope`, `issue-runner`, `ework`, MergeLoop, HarflowMCP, Agent-Harness, Vibe
+  Kanban, Paradev, Sculptor, `cyanheads/git-mcp-server`) and hosted platforms
+  (Copilot cloud agent, Jules, Claude Code cloud/GitHub Actions, Codex Cloud,
+  OpenHands). The label-driven daemon with no database (`loope`) is particularly
+  close to the proposal's queue philosophy, and `issue-runner` is particularly
+  close to its MCP side.
 - **No, not as one off-the-shelf component:** no surveyed tool provides a
-  single **global local MCP server** that (a) resolves the project from a global
-  chat/registry in a cwd-independent, sticky way with no silent guessing,
-  (b) wraps the Autopilot `LocalRunner` with its worktree/claim/label/
-  `AUTOPILOT_TASK_MODE`/worker-profile guarantees, (c) exposes the whole
-  dispatch→queue→issue→PR pipeline in one blocking MCP `worktree` call with
-  immediate structured outcome, (d) keeps owner-confirmed merge gating over
-  MCP, and (e) needs no per-project vendored framework. The surveyed projects
-  each cover subsets and none is a drop-in replacement.
+  single **global local MCP server** that (a) wraps the Autopilot `LocalRunner`
+  with its worktree/claim/label/`AUTOPILOT_TASK_MODE`/worker-profile
+  guarantees, (b) exposes the whole dispatch→queue→issue→PR pipeline in one
+  blocking MCP `worktree` call with immediate structured outcome, (c) keeps
+  owner-confirmed merge gating over MCP, and (d) needs no per-project vendored
+  framework. Its project selection — session workspace/cwd by default, explicit
+  project argument/alias switch, registry only for `projects_root` listing/
+  aliases — is standard/non-novel (cf. `cyanheads/git-mcp-server` precedence
+  and OpenCode per-directory local MCP behavior) and is not a differentiator.
+  The surveyed projects each cover subsets and none is a drop-in replacement.
 - **Maturity caveat:** the closest open-source matches for the MCP+issue+
   worktree+merge combination (`issue-runner`, `HarflowMCP`, `Agent-Harness`,
   `ework`, `loope`, MergeLoop build lane) are very small/0–29★ or early/pre-
@@ -883,31 +925,39 @@ tool.**
    (`issue-runner`), multi-project boards (`ework`), and cloud assignment
    (`Copilot`, `Jules`, `OpenHands`, Claude Actions).
 4. Merge queues/review/check/approval gates and permission/publish grants.
-5. MCP client primitives for project/roots/session context, elicitation, and
-   async Tasks; OpenCode per-directory local MCP servers and 12h default tool
-   timeout.
+5. Per-session/per-call project selection: default from the session workspace/
+   cwd (OpenCode per-directory local MCP server), explicit project path/alias
+   argument (`cyanheads/git-mcp-server` `path` arg, `AlaeddineMessadi/opencode-mcp`
+   `directory`, `Agent-MCP --project-dir`), plus MCP Roots and OpenCode
+   `_meta["ai.opencode/sessionID"]`/elicitation/12h tool timeout primitives.
+   The proposal's registry (`projects_root` scan for `list_projects()` and
+   aliases) is a convenience layer, not a novel selector.
 6. Multi-project / multi-repo grouping in desktop/CLI tools (Paradev, Vibe
    Kanban, taba, ework).
 
 **Genuinely novel or differentiated (the reason to build rather than adopt):**
-1. A single **cwd-independent, sticky project resolver** for a global chat
-   across repos, with a project registry/aliases and hard refusal to guess on
-   ambiguity (no surveyed tool; only primitives exist).
-2. A **global MCP surface wrapping the Autopilot runner's safety contract**
-   (`autopilot` ask profile vs `autopilot-worker` deny/task-mode, issue claim
-   via labels, stacked-base metadata, stale worktree/TTL handling, owner-
-   confirmed merge with draft/fork/check rules). Existing MCP dispatchers
-   implement their own lighter policies, not this one.
-3. **Blocking full-pipeline `worktree` MCP call** returning a structured
+1. A **thin/global MCP adapter over the Autopilot `LocalRunner` preserving its
+   safety contract** (`autopilot` ask profile vs `autopilot-worker`
+   deny/task-mode, issue claim via labels, stacked-base metadata, stale
+   worktree/TTL handling, owner-confirmed merge with draft/fork/check rules).
+   Existing MCP dispatchers implement their own lighter policies, not this one.
+2. **Blocking full-pipeline `worktree` MCP call** returning a structured
    outcome, with no async job store (existing tools favor async run IDs/Tasks/
    polling; `loope` has no MCP; `issue-runner` has async waits ≤300 s).
-4. **Single global install / no per-project vendoring** for the local lane and
-   the exact choice to keep the issue queue as the only durable state while
+3. **Single global install / no per-project vendoring** for the local lane
+   (one globally installed agent profile + CLI + MCP server, available in any
+   project session), keeping the issue queue as the only durable state while
    preserving the owner's Telegram/OpenCode workflow. (Architectural
    differentiator, not a feature that exists in any surveyed project.)
-5. The owner's cloud lane already covers issue → draft PR via GitHub Actions;
-   the local proposal's value is local-only unified tooling, not the workflow
-   concept itself.
+
+Project selection itself (session workspace/cwd by default; explicit project
+override/alias; registry only for `list_projects()`/aliases; clear error
+instead of silent guessing) is **standard/non-novel** — comparable to
+`cyanheads/git-mcp-server`'s precedence and OpenCode's per-directory local MCP
+behavior. It is session context, not a global sticky resolver across repos.
+The owner's cloud lane already covers issue → draft PR via GitHub Actions; the
+local proposal's value is local-only unified tooling, not the workflow concept
+itself.
 
 ### Adopt, plug into, or learn from instead of building from scratch?
 
@@ -916,7 +966,7 @@ The closest open-source candidates each fail a core requirement:
 
 | Candidate | Why not adopt wholesale | Best use |
 |---|---|---|
-| `issue-runner` | MCP server is per-repo, Claude-only, async, 0★, state in `~/.issue-runner`; no sticky projects | Borrow MCP tool names/approval/read-only-worker-session design and AI-review merge gate |
+| `issue-runner` | MCP server is per-repo, Claude-only, async, 0★, state in `~/.issue-runner`; no session-cwd multi-project selection or registry | Borrow MCP tool names/approval/read-only-worker-session design and AI-review merge gate |
 | `loope` | No MCP, Claude-only, one repo per daemon, no merge; last push Aug 2026 | Borrow label state machine, failure parking, no-DB daemon design |
 | `ework` | No MCP, browser-board architecture, no license file, heavier stack | Borrow multi-project queue/daemon/lease/recovery ideas |
 | `HarflowMCP` | Pre-release 0.0.10, 0★, no GitHub issue/PR workflow, 43 open items | Borrow per-action approvals, publish grant, task/worktree contracts |
@@ -929,12 +979,14 @@ The closest open-source candidates each fail a core requirement:
 
 **Recommendation:** build the thin MCP adapter over the existing `LocalRunner`
 rather than adopting a foreign orchestrator, but:
-- reuse OpenCode's per-workspace `cwd` + MCP `roots`/`_meta["ai.opencode/sessionID"]`
-  after an empirical probe on the installed OpenCode version (pooling changes
-  roots availability);
-- borrow the project-resolution precedence (`explicit project → session cwd /
-  roots → sticky alias/registry`) from `cyanheads/git-mcp-server` and the
-  proposal's no-silent-guess rule;
+- reuse OpenCode's per-workspace `cwd` (the default target project) + MCP
+  `roots`/`_meta["ai.opencode/sessionID"]` after an empirical probe on the
+  installed OpenCode version; do not set `pool: true` across workspaces when
+  relying on cwd/roots (a pooled server has a fixed cwd and no roots);
+- follow the standard project-resolution precedence (`explicit project
+  argument/alias → session cwd/workspace → roots → clear error`) modeled on
+  `cyanheads/git-mcp-server` and the proposal's no-silent-guess rule; use the
+  `projects_root` registry only for `list_projects()` and alias hints;
 - copy the MCP tool/approval design lessons from `issue-runner` (read-only
   worker sessions, destructive annotation, wait/poll convention) and
   `Harflow`/`Agent-Harness` (bounded grants, terminal-only approval, explicit
@@ -954,9 +1006,11 @@ rather than adopting a foreign orchestrator, but:
    elicitation/form rendering, tool permission `ask`/`deny` matching, and
    timeout/interrupt behavior for a long (simulate 180 min or configurable
    short) tool call. This directly resolves proposal §12 questions 1, 3, 4, 5.
-2. **Project registry design:** decide `autopilot.config.json` minimal schema vs
-   global registry (`projects_root` scan), sticky project store location, and
-   error behavior for ambiguous/missing project.
+2. **Project selection/registry design:** decide `autopilot.config.json`
+   minimal schema vs global registry (`projects_root` scan for
+   `list_projects()`/alias hints), how an explicit per-session project switch
+   is carried in chat/session context (not a global sticky store), and error
+   behavior for missing/unconfigured/ambiguous project.
 3. **Reuse candidate spike:** evaluate `cyanheads/git-mcp-server`'s worktree
    tool semantics (or OpenCode's native worktree tools) as an alternative to
    shelling out to `git worktree` in the adapter; compare with runner's branch/

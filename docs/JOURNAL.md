@@ -3,6 +3,34 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-25 — Revision: MCP survey aligned with owner-clarified local-lane goal
+
+- Revised
+  [`docs/research/2026-12-25-existing-mcp-worktree-orchestrators.md`](research/2026-12-25-existing-mcp-worktree-orchestrators.md)
+  and H-010 in `docs/HYPOTHESES.md` per owner clarification of
+  `docs/plans/2026-12-25-local-lane-mcp-server.md` (main checkout): the goal is
+  the local-lane flow available in any project session (default project =
+  session workspace/cwd; explicit project argument/alias switches the session;
+  `projects_root` registry only for `list_projects()` and aliases/hints), not a
+  cwd-independent global chat, automatic cross-repo routing, or a global sticky
+  project resolver.
+- Removed "cwd-independent sticky project resolution" from the novelty and
+  verdict/bottom-line/checklist/feature-4 wording; project selection is now
+  recorded as standard/non-novel per-session context (comparable to
+  `cyanheads/git-mcp-server` precedence `path` arg → session dir → roots →
+  launch dir and OpenCode per-directory local MCP servers). OpenCode pooling
+  caveat reworded to support the session-cwd default: don't set `pool: true`
+  across workspaces when relying on cwd/roots (pooled servers have fixed cwd
+  and no roots).
+- Novelty retained: thin global MCP adapter over `LocalRunner` preserving
+  Autopilot safety guards (`autopilot-worker`/task mode, label claim, stacked
+  base, owner-confirmed merge), blocking full-pipeline `worktree` MCP call
+  returning a structured result with no job store, and single global install
+  with no per-project vendoring. Survey facts, sources, star counts, and
+  2026-12-25 access dates are unchanged; no new web research.
+- Verified: docs-only change; `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+
 ## 2026-12-25 — Research survey: existing MCP servers and adjacent OSS tools
 
 - Surveyed off-the-shelf MCP servers and adjacent tools for the local-lane MCP
@@ -32,26 +60,30 @@ Both lanes and the human append entries. Newest first.
   local global-MCP/Telegram dispatchers. Named frameworks (`Agent-MCP`,
   `mcp-agent`, Task Master, PAL/Zen, `AlaeddineMessadi/opencode-mcp`,
   `reevesagents`) are adjacent building blocks, not the flow.
-- Novelty verdict: no surveyed tool combines (a) cwd-independent sticky project
-  resolution from one chat/registry with no silent guessing, (b) one global MCP
-  server preserving Autopilot runner guards (worker profile/task-mode, claim
-  labels, stacked bases, owner-confirmed merge), (c) blocking full-pipeline
-  `worktree` returning a structured result with no job store, and (d) global
+- Novelty verdict (revised 2026-12-25 — see newest revision entry above):
+  per-session project selection (session workspace/cwd default + explicit
+  project argument/alias, registry only for `list_projects()`/aliases) is
+  standard/non-novel; no surveyed tool combines (a) one global MCP adapter
+  preserving Autopilot runner guards (worker profile/task-mode, claim labels,
+  stacked bases, owner-confirmed merge), (b) blocking full-pipeline `worktree`
+  returning a structured result with no job store, and (c) global
   single-install/no per-project vendoring. OpenCode docs confirm local MCP
-  servers default `cwd` to the workspace, run per-directory unless `pool:true`,
-  pooled connections have no roots, `_meta["ai.opencode/sessionID"]` is sent,
-  elicitation and per-tool permission rules exist, default execution timeout
-  is 12h (needs empirical probe on installed version). MCP 2025-11-25 Tasks
-  exist for async, but existing orchestrators use async run IDs/polling.
+  servers default `cwd` to the workspace, run per-directory unless `pool:true`
+  (don't pool across workspaces when relying on cwd/roots; pooled connections
+  have no roots), `_meta["ai.opencode/sessionID"]` is sent, elicitation and
+  per-tool permission rules exist, default execution timeout is 12h (needs
+  empirical probe on installed version). MCP 2025-11-25 Tasks exist for async,
+  but existing orchestrators use async run IDs/polling.
 - Recommendation: build the thin MCP adapter over `LocalRunner`; borrow from
   `issue-runner` (MCP tool/approval/read-only worker sessions/AI-review merge
   gate), `loope` (label state machine/parking/no DB), `ework` (multi-project
   daemon/locks), `HarflowMCP`/`Agent-Harness` (publish/permission grants,
-  terminal-only approval/merge policy), `cyanheads/git-mcp-server` (roots/cwd
-  repo resolution + worktree tools), and `AlaeddineMessadi/opencode-mcp`
+  terminal-only approval/merge policy), `cyanheads/git-mcp-server` (project
+  resolution precedence + worktree tools), and `AlaeddineMessadi/opencode-mcp`
   (OpenCode project/Jobs bridging). Follow-ups suggested: empirical OpenCode
-  stdio MCP probe (cwd/roots/sessionID/ask-deny/timeout/interrupt), sticky
-  project registry design, worktree-op reuse spike, label-state parity mapping.
+  stdio MCP probe (per-workspace cwd/roots/sessionID/ask-deny/timeout/
+  interrupt), project selection/registry design (session context, not global
+  sticky store), worktree-op reuse spike, label-state parity mapping.
 - Verified: docs-only change; `scripts/autopilot check`,
   `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
