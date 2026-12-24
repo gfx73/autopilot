@@ -204,7 +204,7 @@ scripts/autopilot-local queue --issue 12   # same, flag form
 
 Defaults (model, interactive `default_agent`, strict headless `task_agent`
 (default `autopilot-worker`), timeout, branch prefix, label names, dispatch
-settings, Telegram bot notification preset and fork pin) come from
+settings, Telegram client settings and fork pin) come from
 `autopilot.config.json`; `AUTOPILOT_*` env vars and CLI flags override them.
 `agent.default_agent` selects the interactive/default chat agent (also
 `opencode.jsonc` `default_agent`); `agent.task_agent` selects the agent the
@@ -330,8 +330,10 @@ another task's branch instead of `origin/main`:
 
 The interactive orchestrator may merge a PR only when the owner explicitly
 asks to merge that specific PR in chat (for example «мержи PR #16» in natural
-language; in Telegram the bot fork's native `/merge 16` command with inline
-confirmation invokes the same runner command directly). Dispatched
+language). The Telegram bot fork has no native `/merge` command; a
+natural-language request reaches the interactive `autopilot` agent as ordinary
+chat, and the agent runs the runner command below only on that explicit
+request (with its permission-`ask` confirmation for risky actions). Dispatched
 task/worktree/queue runs, the cloud lane, and all automated flows never merge:
 the runner exports `AUTOPILOT_TASK_MODE=1` to agent processes, and `merge`
 refuses to run when that marker is set.
@@ -381,10 +383,11 @@ scripts/autopilot-local merge TARGET [--base BRANCH] [--squash] [--no-wait]
   project's own `AGENTS.md` interactive section stating that the interactive
   agent may run `scripts/autopilot-local merge ...` only for an explicit
   owner-requested PR merge, never in dispatched task mode/automated flows,
-  and never via raw `gh pr merge`. In Telegram the bot fork's native
-  `/merge <target>` command (inline confirmation) calls the same runner
-  command; it is available since fork release `v0.31.0-autopilot.1` (M3) and
-  never runs in task mode.
+  and never via raw `gh pr merge`. In Telegram there is no native `/merge`
+  command: natural-language merge requests reach the interactive `autopilot`
+  agent, which invokes the same runner command only on the owner's explicit
+  request for that PR (with permission-`ask` confirmation for risky actions)
+  and never runs in task mode.
 
 ### Branch deletion and stale-branch cleanup
 
@@ -721,16 +724,31 @@ awake and online; missed events coalesce into one catch-up run.
 The Python runner owns git/worktree/branch/PR/issue/queue/lock/merge
 orchestration and OpenCode headless execution; it never talks to Telegram,
 reads `TELEGRAM_*`/token files, calls the Bot API, or stores background job
-state. All Telegram transport, rendering, streaming, credentials and commands
-live in the TypeScript fork
+state. All Telegram transport, rendering, streaming, credentials and generic
+session features live in the TypeScript fork
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
 (package `@gfx73/opencode-telegram-bot`, bin `opencode-telegram-autopilot`),
 pinned by `telegram.bot_repo` and `telegram.bot_ref` in
 `autopilot.config.json` (defaults `gfx73/opencode-telegram-bot` and
-`v0.31.0-autopilot.3`). The fork includes owner-confirmed `/merge <target>`
-(inline confirmation; invokes `scripts/autopilot-local merge` in the selected
-project, never raw `gh pr merge`, never task mode). Setup
-(`scripts/setup-telegram-bot.sh`) installs/builds that pinned ref into
+`v0.31.0-autopilot.8`). The fork is a generic OpenCode client:
+
+- it consumes optional generic `sessionUi` metadata (`origin`, `interactive`,
+  `tags`), groups task sessions under their origin chats in the unified
+  `/sessions` and `/recent` browser, and shows read-only sessions from missing
+  folders with continuation blocked;
+- it suppresses permission/question prompts and background notifications for
+  sessions whose `sessionUi.interactive === false`;
+- it keeps generic owner-confirmed session deletion from `/sessions` and
+  `/recent`, live streaming, background notifications, and the usual upstream
+  commands (`/status`, `/sessions`, `/recent`, `/messages`, `/settings`, ...);
+- it has no Autopilot job monitoring/journal/config, no `AUTOPILOT_*` job env,
+  and no `/jobs`, `/job`, `/ship`, or `/merge` commands. Owner-confirmed PR
+  merges in Telegram are natural-language requests to the interactive
+  `autopilot` agent, which runs `scripts/autopilot-local merge <target>` after
+  the owner's explicit request (with permission-`ask` confirmation for risky
+  actions and never raw `gh pr merge`).
+
+Setup (`scripts/setup-telegram-bot.sh`) installs/builds that pinned ref into
 `~/.local/share/autopilot/opencode-telegram-bot` with a wrapper; launchd runs
 the wrapper (`KeepAlive`/`RunAtLoad`) and no longer uses the legacy global
 `@grinev/opencode-telegram-bot` package. The fork keeps the upstream app home
@@ -740,9 +758,10 @@ the wrapper (`KeepAlive`/`RunAtLoad`) and no longer uses the legacy global
 `telegram.token_file`/`chat_id_file` config keys are tolerated but
 ignored/unused by the runner. The owner's Mac cutover is complete
 (2026-12-23): the old npm bot was stopped, the fork is installed at
-`~/.local/share/autopilot/opencode-telegram-bot`, the app-home `.env` was
-merged with the `AUTOPILOT_*` keys, and launchd label
-`com.autopilot.framework.telegram-bot` is running. On that Mac
+`~/.local/share/autopilot/opencode-telegram-bot`, and launchd label
+`com.autopilot.framework.telegram-bot` is running (the app-home `.env` is
+merged in place; older `AUTOPILOT_*` job keys are no longer written by setup
+and are ignored by the bot). On that Mac
 `~/Library/LaunchAgents` is currently root-owned/unwritable, so the agent is
 loaded from the fallback `~/.config/autopilot/launchd/` directory and will not
 auto-load after reboot until the directory is fixed and the agent reinstalled:
@@ -780,10 +799,12 @@ scripts/install-launchd.sh bot
    error `run scripts/setup-telegram-bot.sh first` otherwise) and installs the
    `<label_prefix>.telegram-bot` plist pointing at the wrapper with `start`.
    `plutil -lint` must pass for the generated plist.
-4. Open the bot in Telegram, press Start, and verify `/status`, owner-confirmed
-   `/merge <target>`, and `/settings`; inline buttons approve interactive
-   permissions/questions. Do not commit `.env`, tokens, or passwords, and
-   never print or store chat ids/credentials in the repository.
+4. Open the bot in Telegram, press Start, and verify generic commands such as
+   `/status`, `/sessions`, `/recent`, `/messages`, and `/settings`; inline
+   buttons approve interactive permissions/questions. A natural-language task
+   or merge request goes to the interactive agent (`/merge`, `/jobs`, `/job`,
+   and `/ship` are not bot commands). Do not commit `.env`, tokens, or
+   passwords, and never print or store chat ids/credentials in the repository.
 
 ### Migrating from the legacy npm bot
 
@@ -804,8 +825,8 @@ old bot first:
    `scripts/install-launchd.sh bot`. Or run `scripts/setup-telegram-bot.sh`
    once (it installs the bot and replaces the same launchd label).
 3. Verify `launchctl list | grep <label_prefix>`, check the generated plist
-   passed `plutil -lint`, and test `/status` and `/merge <target>`
-   (confirmation → cancel/confirm) in Telegram. Keep the global
+   passed `plutil -lint`, and test `/status`, `/sessions`, `/recent`, and
+   `/settings` in Telegram. Keep the global
    `@grinev/opencode-telegram-bot@0.31.0` installed until the fork is verified.
 4. If `~/Library/LaunchAgents` is not writable (for example root-owned),
    `scripts/install-launchd.sh` falls back to `~/.config/autopilot/launchd/`
@@ -825,7 +846,8 @@ old bot first:
    point `ProgramArguments` back to `/opt/homebrew/bin/opencode-telegram start`,
    or rerun the previous framework's `scripts/setup-telegram-bot.sh`.
    `.env` is backed up as `.env.bak`; `settings.json` is untouched; upstream
-   ignores unknown `AUTOPILOT_*` `.env` keys and unknown `settings.json` keys.
+   and the fork ignore unknown `.env`/`settings.json` keys (including leftover
+   old `AUTOPILOT_*` job keys and legacy `showAutopilotJobs` settings).
 3. `launchctl bootstrap "gui/$(id -u)" <plist>` and confirm only one bot
    process is running. The fork install dir and `.prev` remain for re-attempt.
 
@@ -845,7 +867,7 @@ and needs no Node.
    ```jsonc
    "telegram": {
      "bot_repo": "gfx73/opencode-telegram-bot",   // default if omitted
-     "bot_ref": "v0.31.0-autopilot.3"             // default release tag
+     "bot_ref": "v0.31.0-autopilot.8"             // default release tag
      // projects_root, locale, task_limit, scheduled_timeout_minutes
    }
    ```
@@ -857,7 +879,9 @@ and needs no Node.
 4. **Run `scripts/setup-telegram-bot.sh`**; it installs/builds the pinned fork,
    merges the app-home `.env`, and unless `--no-install` runs
    `scripts/install-launchd.sh bot` (validated with `plutil -lint`).
-5. **Verify in Telegram** `/status` and owner-confirmed `/merge <target>`.
+5. **Verify in Telegram** `/status`, `/sessions`, `/recent`, `/messages`, and
+   `/settings` (and confirm a natural-language task request reaches the
+   interactive agent with its expected permissions).
 6. **Rollback:** follow "Rollback to the legacy bot" above — bootout the fork
    agent, restore the previous plist/setup, and confirm only one bot process
    runs.

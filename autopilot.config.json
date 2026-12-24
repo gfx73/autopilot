@@ -35,7 +35,7 @@
     "task_limit": 10,
     "scheduled_timeout_minutes": 180,
     "bot_repo": "gfx73/opencode-telegram-bot",
-    "bot_ref": "v0.31.0-autopilot.3"
+    "bot_ref": "v0.31.0-autopilot.8"
   },
   "docs": {
     "read": [

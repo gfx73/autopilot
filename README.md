@@ -55,8 +55,13 @@ autopilot.config.json      this repository's own config (self-hosted)
 The TypeScript Telegram bot fork lives in the separate public repository
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
 (MIT fork of `grinev/opencode-telegram-bot`, pinned release
-`v0.31.0-autopilot.3`); it is not vendored into projects. It owns all Telegram
-transport/streaming/credentials/commands; the Python runner never talks to
+`v0.31.0-autopilot.8`); it is not vendored into projects. It is a generic
+OpenCode Telegram client owning transport/streaming/credentials and generic
+session features (optional `sessionUi` metadata with origin/interactive/tags,
+grouped `/sessions`/`/recent` browser, read-only missing-folder sessions with
+blocked continuation, noninteractive permission/question/background
+suppression, owner-confirmed session deletion); it has no Autopilot
+job/merge/ship commands or job monitoring. The Python runner never talks to
 Telegram or reads bot credentials.
 
 The framework repository is **self-hosted**: the root files
@@ -179,16 +184,22 @@ Local worktree/queue runs never talk to Telegram or read bot credentials; the
 runner has no background job store or notification presets. The separate
 TypeScript Telegram bot fork
 [`gfx73/opencode-telegram-bot`](https://github.com/gfx73/opencode-telegram-bot)
-(release `v0.31.0-autopilot.3`, tarball + sha256) owns all Telegram transport,
-streaming, credentials, and commands (including owner-confirmed `/merge`).
-OpenCode v2 server endpoint and password come from the registered service file
+(release `v0.31.0-autopilot.8`, tarball + sha256) is a generic OpenCode client
+owning Telegram transport, streaming, credentials, optional `sessionUi`
+metadata, the unified `/sessions`/`/recent` browser, read-only missing-folder
+sessions, and `sessionUi.interactive === false` prompt/background suppression.
+It has no Autopilot job monitoring/journal/config or `AUTOPILOT_*` job env, and
+no `/jobs`, `/job`, `/ship`, or `/merge` commands; owner-requested merges are
+natural-language requests handled by the interactive `autopilot` agent via
+`scripts/autopilot-local merge`. OpenCode v2 server endpoint and password come
+from the registered service file
 or `AUTOPILOT_OPENCODE_*`/`opencode.*` overrides (CLI fallback documented;
 secrets are redacted and never printed). See
 [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#local-lane) and
 [`docs/AUTOPILOT.md`](docs/AUTOPILOT.md#telegram-control-optional).
 `scripts/setup-telegram-bot.sh` installs/builds the pinned fork
 (`telegram.bot_repo`/`telegram.bot_ref`, defaults
-`gfx73/opencode-telegram-bot`/`v0.31.0-autopilot.3`) under
+`gfx73/opencode-telegram-bot`/`v0.31.0-autopilot.8`) under
 `~/.local/share/autopilot/opencode-telegram-bot`, merges the bot app-home
 `.env`, and `scripts/install-launchd.sh bot` points launchd at its wrapper
 (`KeepAlive`/`RunAtLoad`); see the setup and migration runbook in
