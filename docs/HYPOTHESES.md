@@ -354,6 +354,78 @@ Status values: `proposed` → `running` → `validated` | `rejected` |
   timeout behavior without pooling across workspaces (proposal §12 open
   questions) before implementation.
 
+### H-012 — Adoption-first: official MCP Python SDK is the one clear new maintained dependency; no >10★ component replaces the LocalRunner label-queue/owner-merge contract
+- **Status:** validated (research scope: GitHub API/release/docs snapshot
+  2026-12-25; no third-party tools installed or executed, no runtime probe)
+- **Why it matters:** the owner asked for a fresh adoption-first pass on the
+  local-lane MCP server, explicitly **not** constrained by the current
+  repository's stdlib-only convention: prefer using maintained >10★
+  components/libraries/CLIs/MCP servers over reinventing the wheel, while
+  preserving the proposed global single-install, session-cwd project default,
+  issue-label-only queue, blocking `worktree`, and owner-confirmed merge.
+  This follows H-010 and critically supersedes the recommendation of the
+  earlier unmerged H-011 attempt (issue #52 / PR #53, not on `main`).
+- **Hypothesis:** maintained >10★ options exist for the MCP protocol layer, git/
+  worktree lifecycle, GitHub primitives, OpenCode control and full agent
+  platforms, but none implements the Autopilot label-queue → LocalRunner →
+  draft-PR → owner-confirm-merge contract; adopting the mature official MCP
+  Python SDK for the protocol layer and keeping existing OpenCode/`gh`/`git`
+  beats composing foreign MCP servers or orchestrators.
+- **Method:** primary-source survey accessed 2026-12-25: GitHub REST
+  metadata/releases/search, raw READMEs/docs/source and repository trees via
+  `gh api`; current OpenCode MCP docs and MCP Python SDK v2 docs fetched
+  directly; read-only review of `src/autopilot_lane/` (6,459 LOC) and prior
+  H-010/H-011 reports. Full report:
+  [`docs/research/2026-12-25-adoption-first-maintained-mcp-components.md`](research/2026-12-25-adoption-first-maintained-mcp-components.md).
+- **Result:** validated (2026-12-25). **Adopt:** official
+  `modelcontextprotocol/python-sdk` (25,245★, MIT, v2.4.1, Python ≥3.11;
+  `MCPServer` typed tools, first-class `Client`, in-memory tests, stdio/HTTP,
+  serves 2026-07-28 and legacy 2025 clients — matching OpenCode `auto`
+  protocol probing) in the global isolated install, never vendored into
+  projects; core `autopilot_lane` stays stdlib-only. Cost: large direct/
+  transitive tree (`pydantic`, `starlette`, `uvicorn`, `httpx2`,
+  `sse-starlette`, `jsonschema`, `pyjwt[crypto]`, `opentelemetry-api`, ...);
+  startup/memory for per-workspace stdio spawns is unmeasured. Keep existing
+  mature **OpenCode** 236,004★, **`gh`** 47,777★, **system git**; optional
+  read-only **`github-mcp-server`** 35,522★ v2.4.2 via `gh-mcp` 55★ for the
+  interactive agent only, never in the worker profile. **No drop-in >10★:** new
+  candidates evaluated and rejected as dependencies — `OrchestratorInc/agent-orchestrator`
+  16,176★ Apache-2.0 full Go/Electron/SQLite/cloud app with `ao mcp` session
+  tools (strong whole-product alternative, not a component), `awslabs/cli-agent-orchestrator`
+  2,034★ Python/FastAPI/FastMCP/tmux/SQLAlchemy platform (no label queue/draft
+  PR/owner merge), `chippingway/chipping-orchestrator` 19★ Python GitHub
+  issue→worktree→reviewed PR with never-auto-merge (closest >10★ label daemon;
+  no MCP/OpenCode/draft/owner-merge tool), `keli-wen/cospan` 338★ Node stdio
+  MCP cross-harness dispatcher (no OpenCode/GitHub/worktree/merge),
+  `slashman413/cowork` 12★ MCP task queue with own JSON inbox/job store,
+  `automagik-si/genie` 352★ SQLite/skills harness (default base `dev`,
+  refuses `main`), `mikeyobrien/ralph-orchestrator` 3,237★ per-workspace MCP
+  control plane. Worktree CLIs (worktrunk 13,123★, workmux 3,137★, treehouse
+  2,026★, dmux 1,835★, wtp 640★, git-wt 571★, git-twig 459★) and boards/
+  trackers (clara 1,399★, shift 1,418★, spec-kitty 1,796★, beads 29,838★,
+  Backlog.md 7,888★) add runtime/own state; `loope` 14★, `ework` 29★ (no
+  license), `mergeloop` 11★ early auto-merge, `FastMCP` 29,111★ overkill,
+  OpenCode MCP bridges 180★/16★ duplicate `opencode_server.py`. OpenCode
+  current docs confirm local MCP `cwd` workspace default, per-directory unless
+  `pool: true`, 12h default execution timeout, Code Mode default true,
+  permission matching `<server>_<tool>`, `_meta["ai.opencode/sessionID"]`;
+  MCP docs deprecate roots on every protocol version and 2026-07-28 removes
+  server-to-client `roots/list`, so project selection must not depend on
+  roots (cwd → explicit project arg/alias → clear error; `session_move` for
+  explicit switch). Remaining estimated scope: ~850–1,750 production LOC +
+  ~500–1,000 test LOC, reusing 6,459-LOC core.
+- **Decision:** adopt the official MCP Python SDK for the protocol layer in a
+  pinned global isolated install; pattern (b) thin adapter over existing
+  `LocalRunner`/`opencode_server.py` + OpenCode/`gh`/`git`; no pattern (a)
+  proxy/meta-MCP core; optional pattern (c) read-only GitHub MCP for
+  interactive context only; adopt no foreign orchestrator/queue/worktree CLI/
+  board/tracker/bridge as dependency; keep no job store/DB. Run the updated
+  empirical OpenCode + SDK probe (cwd/pool, Code Mode/permission `ask`/`deny`,
+  `_meta` sessionID, `session_move` + Telegram cache, blocking-call timeout/
+  cancel, SDK startup/memory) before implementation. Fallback to a
+  hand-written stdlib stdio JSON-RPC server only if measured startup/dependency
+  constraints justify it.
+
 ## Active hypotheses
 
 (none beyond the above)

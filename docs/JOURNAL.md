@@ -3,6 +3,46 @@
 Chronological log of autonomous runs, architectural decisions, and fixes.
 Both lanes and the human append entries. Newest first.
 
+## 2026-12-25 — Adoption-first survey: maintained >10★ MCP components vs local-lane MCP server
+
+- Fresh adoption-first research pass (issue #54) on
+  `docs/plans/2026-12-25-local-lane-mcp-server.md`, building on H-010 and
+  critically reviewing the earlier unmerged H-011 / PR #53 attempt (not on
+  `main`). Report:
+  [`docs/research/2026-12-25-adoption-first-maintained-mcp-components.md`](research/2026-12-25-adoption-first-maintained-mcp-components.md);
+  hypothesis `docs/HYPOTHESES.md` H-012.
+- Method: primary sources only — GitHub API metadata/releases/search, raw
+  README/docs/source/trees, current OpenCode MCP docs, MCP Python SDK v2
+  docs, read-only review of existing `src/autopilot_lane/` core; all accessed
+  2026-12-25. No third-party tools installed/executed, no runtime probe, no
+  code changes, no external side effects; star/release snapshot in appendix.
+- Key finding: **adopt the official MCP Python SDK** (`mcp` v2.4.1, 25,245★,
+  MIT) for the protocol layer in the single global isolated install (never
+  vendored; core stays stdlib-only); it serves 2026-07-28 + legacy clients and
+  matches OpenCode's `auto` protocol probing. Keep existing OpenCode/`gh`/`git`.
+  No maintained >10★ component supplies the label-queue → LocalRunner → draft
+  PR → owner-confirm-merge contract: `OrchestratorInc/agent-orchestrator`
+  (16,176★) is a full Go/Electron/SQLite/cloud app whose `ao mcp` exposes
+  session tools, not the contract; `awslabs/cli-agent-orchestrator` (2,034★)
+  is a FastAPI/FastMCP/tmux/DB platform; `chipping-orchestrator` (19★) is the
+  closest >10★ Python label-daemon (issue→worktree→reviewed PR, never
+  auto-merge) but lacks MCP/OpenCode/draft/owner-merge; `cospan` (338★),
+  `cowork` (12★), `genie` (352★), `ralph` (3,237★), worktree CLIs, boards/
+  trackers, and OpenCode MCP bridges add runtimes/own state and are overkill
+  or duplicate existing code. `github/github-mcp-server` (35,522★) is
+  optional read-only agent-side only, never in the worker profile.
+- OpenCode current docs update prior assumptions: local MCP servers default
+  `cwd` to the workspace and run per-directory unless `pool: true` (pooled
+  fixed cwd/no roots); execution timeout default 12h; Code Mode default true;
+  permission matching normalized `<server>_<tool>`; `_meta["ai.opencode/sessionID"]`
+  sent; protocol auto probes 2026-07-28 and falls back to legacy. MCP docs
+  deprecate roots on every protocol version and 2026-07-28 removes
+  server-to-client `roots/list` — project selection should rely on session
+  cwd + explicit project arg/alias + native `session_move`, not roots.
+  Remaining estimate ~850–1,750 prod + ~500–1,000 test LOC; probe first.
+- Verified: docs-only change; `scripts/autopilot check`,
+  `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+
 ## 2026-12-25 — Revision: MCP survey aligned with owner-clarified local-lane goal
 
 - Revised
